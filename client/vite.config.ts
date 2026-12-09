@@ -14,8 +14,16 @@ export default defineConfig(({ command, mode, isPreview }) => {
     server: {
       proxy: {
         '/api': {
-          target: 'http://localhost:5567',
+          target: 'http://localhost:8080',
           changeOrigin: true,
+          configure: (proxy) => {
+            proxy.on('error', (_err, _req, res) => {
+              if ('writeHead' in res && !res.headersSent) {
+                res.writeHead(502, { 'x-vite-proxy-error': '1' });
+                res.end();
+              }
+            });
+          },
         },
       },
     },

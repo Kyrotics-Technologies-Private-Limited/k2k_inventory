@@ -21,6 +21,9 @@ import ProductAnalysis from "./pages/admin/ProductAnalysis";
 import Reports from "./pages/admin/Reports";
 import CategoryManagement from "./pages/admin/CategoryManagement";
 import AdminCombos from "./pages/admin/AdminCombos";
+import {
+  VendorDirectory, VendorProfile, VendorEditor, VendorReceiptEditor, ProcurementDirectory, ProcurementEditor,
+} from "./pages/admin/AdminVendors";
 
 function App() {
   return (
@@ -139,6 +142,18 @@ function App() {
               </ProtectedRoute>
             }
           />
+
+          {/* Vendors */}
+          <Route path="vendors" element={<VendorDirectory />} />
+          <Route path="vendors/new" element={<VendorEditor />} />
+          <Route path="vendors/:vendorId" element={<VendorProfile />} />
+          <Route path="vendors/:vendorId/edit" element={<VendorEditor />} />
+          <Route path="vendors/:vendorId/procurement" element={<VendorReceiptEditor />} />
+          <Route path="vendors/:vendorId/receipts/new" element={<VendorReceiptEditor />} />
+
+          {/* Procurements */}
+          <Route path="procurements" element={<ProcurementDirectory />} />
+          <Route path="procurements/new" element={<ProcurementEditor />} />
 
           {/* Orders */}
           <Route
