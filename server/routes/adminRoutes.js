@@ -9,6 +9,9 @@ const requireAdmin = require('../middleware/requireAdmin');
 // All admin routes require authenticated administrator access
 router.use([firebaseAuth, requireAdmin]);
 
+router.use('/vendors', require('./vendorRoutes'));
+router.use('/procurements', require('./procurementRoutes'));
+
 // GET /api/admin/users
 router.get('/users', adminController.getAllUsers);
 

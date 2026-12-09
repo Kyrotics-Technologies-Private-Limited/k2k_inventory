@@ -5,9 +5,10 @@ import { auth } from '../firebase/firebase';
 import type { User } from 'firebase/auth';
 
 // Create axios instance
-const resolvedBaseUrl = import.meta.env.VITE_BACKEND_URL
+const remoteBaseUrl = import.meta.env.VITE_BACKEND_URL
   ? `${import.meta.env.VITE_BACKEND_URL}/api`
   : '/api';
+const resolvedBaseUrl = import.meta.env.DEV ? '/api' : remoteBaseUrl;
 
 const api = axios.create({
   baseURL: resolvedBaseUrl,
@@ -46,8 +47,20 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    const originalRequest = error.config;
-    
+    const originalRequest = error.config as InternalAxiosRequestConfig & { _remoteFallback?: boolean };
+
+    if (
+      import.meta.env.DEV &&
+      !originalRequest._remoteFallback &&
+      remoteBaseUrl !== '/api' &&
+      error.response?.status === 502 &&
+      error.response?.headers?.['x-vite-proxy-error'] === '1'
+    ) {
+      originalRequest._remoteFallback = true;
+      originalRequest.baseURL = remoteBaseUrl;
+      return api.request(originalRequest);
+    }
+
     if (error.response?.status === 401) {
       try {
         const user = auth.currentUser as User | null;
