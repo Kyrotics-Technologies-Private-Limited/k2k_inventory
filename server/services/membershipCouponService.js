@@ -60,17 +60,18 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
 function dateOnlyExpiry(now, validThrough) {
-  const anniversary = claimDeadline(new Date(now.getTime() + IST_OFFSET_MS));
-  const limit = new Date(Math.floor(anniversary.getTime() / DAY_MS) * DAY_MS - IST_OFFSET_MS);
-  if (validThrough == null || validThrough === '') return limit;
+  if (validThrough == null || validThrough === '') {
+    const anniversary = claimDeadline(new Date(now.getTime() + IST_OFFSET_MS));
+    return new Date(Math.floor(anniversary.getTime() / DAY_MS) * DAY_MS - IST_OFFSET_MS);
+  }
   const start = typeof validThrough === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(validThrough)
     ? new Date(validThrough + 'T00:00:00Z') : new Date(NaN);
   if (!Number.isFinite(start.getTime()) || start.toISOString().slice(0, 10) !== validThrough) {
     throw new CouponError(400, 'Choose a valid expiry date.');
   }
   const expiry = new Date(start.getTime() + DAY_MS - IST_OFFSET_MS);
-  if (expiry <= now || expiry > limit) {
-    throw new CouponError(400, 'Choose an expiry date between today and the three-month claim deadline.');
+  if (expiry <= now) {
+    throw new CouponError(400, 'Choose today or a future expiry date.');
   }
   return expiry;
 }

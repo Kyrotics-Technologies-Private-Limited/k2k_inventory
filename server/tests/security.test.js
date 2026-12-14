@@ -1122,7 +1122,11 @@ describe('Membership coupon administration', () => {
     const dated = await issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2026-12-12' }, 'admin', now);
     assert.equal(dated.expiresAt.toISOString(), '2026-12-12T18:30:00.000Z');
     assert.equal(dated.validThrough, '2026-12-12');
-    await assert.rejects(issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2027-03-09' }, 'admin', now), { status: 400 });
+    const later = await issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2027-03-09' }, 'admin', now);
+    assert.equal(later.validThrough, '2027-03-09');
+    assert.equal(later.expiresAt.toISOString(), '2027-03-09T18:30:00.000Z');
+    await assert.rejects(issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2026-01-01' }, 'admin', now), { status: 400 });
+    await assert.rejects(issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2027-02-30' }, 'admin', now), { status: 400 });
   });
 
   it('rejects invalid quantities and creates no records for inactive plans', async () => {
