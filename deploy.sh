@@ -39,6 +39,11 @@ FRONTEND_URL=$(gcloud run services describe "$FRONTEND_SERVICE" --region "$REGIO
 if [ "$TARGET" = "all" ] || [ "$TARGET" = "backend" ]; then
     echo ""
     echo "--- Deploying Backend: $BACKEND_SERVICE ---"
+    COUPON_SECRET="membership-coupon-encryption-key"
+    if ! SECRET_STATE="$(gcloud secrets versions describe 1 --secret "$COUPON_SECRET" --project "$PROJECT_ID" --format 'value(state)')" || [ "$SECRET_STATE" != "ENABLED" ]; then
+        echo "Production requires enabled version 1 of Secret Manager secret $COUPON_SECRET." >&2
+        exit 1
+    fi
     cd "$SCRIPT_DIR/server"
     gcloud run deploy "$BACKEND_SERVICE" \
         --source . \
@@ -46,6 +51,7 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "backend" ]; then
         --project "$PROJECT_ID" \
         --clear-base-image \
         --update-env-vars "NODE_ENV=production,APP_ENV=production,FIREBASE_PROJECT_ID=$PROJECT_ID,FIREBASE_STORAGE_BUCKET=$PROJECT_ID.firebasestorage.app,FRONTEND_URL=$FRONTEND_URL" \
+        --update-secrets "MEMBERSHIP_COUPON_ENCRYPTION_KEY=$COUPON_SECRET:1" \
         --quiet
 
     [[ "$BACKEND_URL" == "$(gcloud run services describe "$BACKEND_SERVICE" --region "$REGION" --project "$PROJECT_ID" --format 'value(status.url)')" ]]
