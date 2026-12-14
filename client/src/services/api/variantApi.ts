@@ -48,7 +48,7 @@ export const createVariant = async (
 export const updateVariant = async (
   productId: string,
   variantId: string,
-  updatedVariant: Variant
+  updatedVariant: Partial<Variant>
 ): Promise<Variant> => {
   try {
     const res = await api.put(

@@ -5,7 +5,8 @@ const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
 const ordersCollection = db.collection('orders');
 const usersCollection = db.collection('users');
-const { enrichOrderLineItem } = require('../services/orderItemSnapshotService');
+const { deductOrderStock, restoreOrderStock } = require('../services/checkoutStockService');
+const { StockError } = require('../services/warehouseStockService');
 
 // Helper
 const getTimestamp = () => admin.firestore.FieldValue.serverTimestamp();
@@ -17,33 +18,6 @@ function toISO(ts) {
   if (ts._seconds) return new Date(ts._seconds * 1000).toISOString();
   return ts;
 }
-
-// Helper function to restock inventory for order items
-const restockOrderItems = async (items) => {
-  if (!items || items.length === 0) return;
-  
-  for (const item of items) {
-    const { productId, variantId, quantity } = item;
-    
-    if (productId && variantId && quantity) {
-      const variantRef = db.collection('products').doc(productId).collection('variants').doc(variantId);
-      const variantDoc = await variantRef.get();
-      
-      if (variantDoc.exists) {
-        const variantData = variantDoc.data();
-        const currentStock = variantData.units_in_stock || 0;
-        const newStock = currentStock + quantity;
-        
-        await variantRef.update({
-          units_in_stock: newStock,
-          inStock: newStock > 0,
-          stockStatus: newStock > 0 ? 'in_stock' : 'out_of_stock',
-          updatedAt: getTimestamp(),
-        });
-      }
-    }
-  }
-};
 
 // Create a new order
 exports.createOrder = async (req, res) => {
@@ -58,55 +32,29 @@ exports.createOrder = async (req, res) => {
       payment_method = 'COD'
     } = req.body;
 
-    if (!items || items.length === 0) {
+    if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ message: 'No items in order.' });
     }
 
-    // Inventory update logic and fetch variant details
-    const enrichedItems = [];
-    for (const item of items) {
-      const { productId, variantId, quantity } = item;
-      const variantRef = db.collection('products').doc(productId).collection('variants').doc(variantId);
-      const variantDoc = await variantRef.get();
-      if (!variantDoc.exists) {
-        return res.status(404).json({ message: `Variant not found for product ${productId}` });
-      }
-      const variantData = variantDoc.data();
-      if (!variantData.inStock || variantData.units_in_stock < quantity) {
-        return res.status(400).json({ message: `Not enough stock for variant ${variantId}` });
-      }
-      
-      const enrichedItem = await enrichOrderLineItem(
-        { ...item, productId, variantId, quantity },
-        variantData,
-      );
-      enrichedItems.push(enrichedItem);
-      
-      const newStock = variantData.units_in_stock - quantity;
-      await variantRef.update({
-        units_in_stock: newStock,
-        inStock: newStock > 0,
-        stockStatus: newStock > 0 ? 'in_stock' : 'out_of_stock',
+    const docRef = ordersCollection.doc();
+    await db.runTransaction(async transaction => {
+      const inventory = await deductOrderStock(transaction, docRef, items, userId);
+      transaction.create(docRef, {
+        userId,
+        address_id: address_id ?? null,
+        total_amount,
+        payment_id: payment_id ?? null,
+        ...inventory,
+        shipping_method,
+        payment_method,
+        status: 'Placed',
+        createdAt: getTimestamp(),
         updatedAt: getTimestamp(),
       });
-    }
-
-    const newOrder = {
-      userId,
-      address_id,
-      total_amount,
-      payment_id,
-      items: enrichedItems,
-      shipping_method,
-      payment_method,
-      status: 'Placed',
-      createdAt: getTimestamp(),
-      updatedAt: getTimestamp(),
-    };
-
-    const docRef = await ordersCollection.add(newOrder);
+    });
     res.status(201).json({ message: 'Order placed successfully.', orderId: docRef.id });
   } catch (error) {
+    if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
     res.status(500).json({ message: 'Failed to place order.', error: error.message });
   }
 };
@@ -142,33 +90,29 @@ exports.cancelOrder = async (req, res) => {
     const { orderId } = req.params;
 
     const docRef = ordersCollection.doc(orderId);
-    const doc = await docRef.get();
-
-    if (!doc.exists || doc.data().userId !== userId) {
-      return res.status(404).json({ message: 'Order not found or unauthorized.' });
-    }
-
-    const currentStatus = doc.data().status;
-    if (currentStatus === 'Cancelled' || currentStatus === 'Delivered') {
-      return res.status(400).json({ message: `Order cannot be cancelled. Current status: ${currentStatus}` });
-    }
-
-    const orderData = doc.data();
-    
-    // Restock inventory for all items in the order exactly once
-    if (!orderData.restocked) {
-      await restockOrderItems(orderData.items);
-    }
-
-    await docRef.update({
-      status: 'Cancelled',
-      restocked: true,
-      restockedAt: getTimestamp(),
-      updatedAt: getTimestamp(),
+    await db.runTransaction(async transaction => {
+      const doc = await transaction.get(docRef);
+      if (!doc.exists || doc.data().userId !== userId) {
+        throw new StockError('Order not found or unauthorized.', 404);
+      }
+      const order = doc.data();
+      const status = order.status?.toLowerCase();
+      if (status === 'cancelled') return;
+      if (status === 'delivered' || status === 'returned') {
+        throw new StockError(`Order cannot be cancelled. Current status: ${order.status}`);
+      }
+      const review = !order.restocked && await restoreOrderStock(transaction, docRef, order, userId);
+      transaction.update(docRef, {
+        status: 'Cancelled',
+        restocked: true,
+        ...(!order.restocked ? { restockedAt: getTimestamp() } : {}),
+        ...(review ? { warehouseRestockReviewRequired: true } : {}),
+        updatedAt: getTimestamp(),
+      });
     });
-
     res.status(200).json({ message: 'Order cancelled successfully.' });
   } catch (error) {
+    if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
     res.status(500).json({ message: 'Failed to cancel order.', error: error.message });
   }
 };
@@ -271,57 +215,32 @@ exports.adminUpdateOrderStatus = async (req, res) => {
     const { status } = req.body;
 
     const orderRef = ordersCollection.doc(orderId);
-    const orderDoc = await orderRef.get();
-
-    if (!orderDoc.exists) {
-      return res.status(404).json({ message: "Order not found" });
+    if (typeof status !== 'string' || !['placed', 'processing', 'shipped', 'delivered', 'cancelled', 'returned'].includes(status.toLowerCase())) {
+      throw new StockError('Invalid order status.');
     }
-
-    const orderData = orderDoc.data();
-    const previousStatus = orderData.status;
-
-    // Create status-specific timestamp field name
-    const getStatusTimestampField = (status) => {
-      const statusLower = status.toLowerCase();
-      switch (statusLower) {
-        case 'placed':
-          return 'placedDate';
-        case 'processing':
-          return 'processingDate';
-        case 'shipped':
-          return 'shippedDate';
-        case 'delivered':
-          return 'deliveredDate';
-        case 'cancelled':
-          return 'cancelledDate';
-        case 'returned':
-          return 'returnedDate';
-        default:
-          return `${statusLower}Date`;
+    const nextStatus = status.toLowerCase();
+    const timestampField = `${nextStatus}Date`;
+    await db.runTransaction(async transaction => {
+      const orderDoc = await transaction.get(orderRef);
+      if (!orderDoc.exists) throw new StockError('Order not found', 404);
+      const order = orderDoc.data();
+      const previous = order.status?.toLowerCase();
+      const finalStatuses = ['cancelled', 'returned'];
+      const restock = finalStatuses.includes(nextStatus);
+      if (finalStatuses.includes(previous) && !restock) {
+        throw new StockError('A cancelled or returned order cannot be reopened.', 409);
       }
-    };
+      if (previous === nextStatus && restock) return;
 
-    // Prepare update object with status and timestamp (MUST be declared before restock block)
-    const updateData = {
-      status,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    };
-
-    // If status is being changed to 'Cancelled' or 'Returned' and it was not previously restocked
-    const isRestockStatus = ['cancelled', 'returned'].includes(status.toLowerCase());
-    const wasRestockStatus = ['cancelled', 'returned'].includes((previousStatus || '').toLowerCase());
-    if (isRestockStatus && !wasRestockStatus && !orderData.restocked) {
-      await restockOrderItems(orderData.items);
-      updateData.restocked = true;
-      updateData.restockedAt = admin.firestore.FieldValue.serverTimestamp();
-    }
-
-    // Add status-specific timestamp
-    const timestampField = getStatusTimestampField(status);
-    updateData[timestampField] = admin.firestore.FieldValue.serverTimestamp();
-
-    // Update the order status with status-specific timestamp
-    await orderRef.update(updateData);
+      const update = { status, updatedAt: getTimestamp(), [timestampField]: getTimestamp() };
+      if (restock && !order.restocked && !finalStatuses.includes(previous)) {
+        const review = await restoreOrderStock(transaction, orderRef, order, req.user.uid);
+        update.restocked = true;
+        update.restockedAt = getTimestamp();
+        if (review) update.warehouseRestockReviewRequired = true;
+      }
+      transaction.update(orderRef, update);
+    });
 
     // If delivered, generate invoice PDF, upload to Firebase Storage, and save URL
 if (status.toLowerCase() === 'delivered') {
@@ -542,9 +461,10 @@ if (status.toLowerCase() === 'delivered') {
     res.status(200).json({ 
       message: "Order status updated successfully",
       statusUpdated: status,
-      timestampField: timestampField
+      timestampField
     });
   } catch (error) {
+    if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
     res.status(500).json({ message: "Failed to update order status", error: error.message });
   }
 };

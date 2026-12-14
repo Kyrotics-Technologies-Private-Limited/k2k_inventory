@@ -490,7 +490,10 @@ const AdminOrderDetailsPage: React.FC = () => {
             <div>
               <p className="text-sm font-semibold text-red-800">This order was cancelled</p>
               <p className="text-xs text-red-600">
-                Cancelled on {formatFullDate(order.cancelledDate || order.updated_at)}. Reserved items have been restocked to inventory.
+                Cancelled on {formatFullDate(order.cancelledDate || order.updated_at)}.{" "}
+                {order.warehouseRestockReviewRequired
+                  ? "Check the physical stock returned for this pre-cutover order and reconcile it in Stock Management."
+                  : "Reserved items have been restocked to inventory."}
               </p>
             </div>
           </div>

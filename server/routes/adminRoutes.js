@@ -11,6 +11,7 @@ router.use([firebaseAuth, requireAdmin]);
 
 router.use('/vendors', require('./vendorRoutes'));
 router.use('/procurements', require('./procurementRoutes'));
+router.use('/stock', require('./stockRoutes'));
 
 // GET /api/admin/users
 router.get('/users', adminController.getAllUsers);

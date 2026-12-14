@@ -1,5 +1,6 @@
 const express = require('express');
 const { db } = require('../firebase/firebase-config');
+const { automaticReceiptMaterial, postMovement, StockError } = require('../services/warehouseStockService');
 const {
   documentId,
   RequestError,
@@ -34,6 +35,12 @@ function procurementFields(body) {
     throw new RequestError('Enter a positive quantity.');
   }
   const unit = option(body.unit, 'unit', ['kg', 'g', 'litres', 'ml', 'pieces', 'packs', 'cases']);
+  if (/\bmust[au]rd[\s-]+(?:seeds?[\s-]+)?oil\b/i.test(product)) {
+    throw new RequestError('Select Mustard Seed for procurement. Record mustard oil through production.');
+  }
+  if (unit !== 'kg' && automaticReceiptMaterial({ product, unit: 'kg' }) === 'mustardSeed') {
+    throw new RequestError('Record mustard seed procurement in kg.');
+  }
   const ratePerUnit = money(body.ratePerUnit, 'Rate per unit');
   const transportationCost = money(body.transportationCost === '' || body.transportationCost == null ? 0 : body.transportationCost, 'Transportation cost');
   const gstMode = option(body.gstMode, 'GST option', ['Including GST', 'Excluding GST', 'GST Not Applicable']);
@@ -94,14 +101,24 @@ async function createForVendor(vendorId, req) {
   const fields = procurementFields(body);
   const file = attachment(body.attachment);
   const vendor = await getRecord(vendors.doc(vendorId), 'Vendor not found.');
-  return createRecord(procurements, req, {
+  const record = {
     ...fields,
     vendorId,
     vendorName: vendor.name || '',
     vendorCategory: vendor.category || '',
     attachment: file,
     attachmentName: file?.name || '',
-  });
+  };
+  const material = automaticReceiptMaterial(record.items[0]);
+  const postReceipt = material ? async (transaction, procurementId, actorId) => {
+    try {
+      await postMovement({ type: 'receipt', material, procurementId }, actorId, transaction, record);
+    } catch (error) {
+      if (error instanceof StockError) throw new RequestError(error.message, error.status);
+      throw error;
+    }
+  } : undefined;
+  return createRecord(procurements, req, record, postReceipt);
 }
 
 async function listForVendor(vendorId) {

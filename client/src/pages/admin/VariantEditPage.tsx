@@ -107,8 +107,10 @@ const VariantEditPage: React.FC = () => {
         price: Number(formData.price) || 0,
         originalPrice: Number(formData.originalPrice) || 0,
         discount: Number(formData.discount) || 0,
-        inStock: formData.inStock,
-        units_in_stock: Number(formData.units_in_stock) || 0,
+        ...(!variant?.warehouseStock && {
+          inStock: formData.inStock,
+          units_in_stock: Number(formData.units_in_stock) || 0,
+        }),
       };
       await variantApi.updateVariant(productId!, variantId!, variantData);
       navigate(`/admin/products/${productId}/variants`, { 
@@ -174,6 +176,7 @@ const VariantEditPage: React.FC = () => {
               <input
                 type="text"
                 name="weight"
+                readOnly={Boolean(variant.warehouseStock)}
                 value={formData.weight || ""}
                 onChange={handleInputChange}
                 placeholder="e.g., 500g, 1kg"
@@ -231,6 +234,7 @@ const VariantEditPage: React.FC = () => {
               <input
                 type="text"
                 name="units_in_stock"
+                readOnly={Boolean(variant.warehouseStock)}
                 value={formData.units_in_stock === "" ? "0" : formData.units_in_stock}
                 onChange={handleInputChange}
                 className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500"
@@ -240,6 +244,7 @@ const VariantEditPage: React.FC = () => {
           <div className="flex items-center">
             <input
                 name="inStock"
+                disabled={Boolean(variant.warehouseStock)}
               type="checkbox"
                 checked={formData.inStock}
               onChange={handleInputChange}

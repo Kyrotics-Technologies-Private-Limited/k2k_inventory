@@ -1,4 +1,4 @@
-const { FieldValue } = require('../firebase/firebase-config');
+const { db, FieldValue } = require('../firebase/firebase-config');
 
 const attachmentLimit = 512 * 1024;
 const documentId = /^[a-zA-Z0-9-]{20,36}$/;
@@ -85,10 +85,22 @@ async function getRecord(ref, errorMessage) {
   return snapshot.data();
 }
 
-async function createRecord(collection, req, fields) {
+async function createRecord(collection, req, fields, beforeCreate) {
   const id = field(req.body.requestId, 'submission ID', { required: true, pattern: requestId });
   const ref = collection.doc(id);
   const createdBy = req.user.uid;
+  if (beforeCreate) {
+    await db.runTransaction(async transaction => {
+      const existing = await transaction.get(ref);
+      if (existing.exists) {
+        if (existing.data().createdBy !== createdBy) throw new RequestError('Submission already exists.', 409);
+        return;
+      }
+      await beforeCreate(transaction, id, createdBy);
+      transaction.create(ref, { ...fields, createdBy, createdAt: FieldValue.serverTimestamp() });
+    });
+    return id;
+  }
   try {
     await ref.create({ ...fields, createdBy, createdAt: FieldValue.serverTimestamp() });
   } catch (error) {

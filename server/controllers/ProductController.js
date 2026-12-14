@@ -245,6 +245,10 @@ exports.patchProductStatus = async (req, res) => {
 exports.deleteProduct = async (req, res) => {
   try {
     const { id } = req.params;
+    const { mappings } = require('../services/warehouseVariantMapping');
+    if ([...mappings.keys()].some(path => path.startsWith(`products/${id}/variants/`))) {
+      return res.status(409).json({ error: 'This product has variants linked to warehouse stock.' });
+    }
     try {
       await markTraceabilityRootDeletedForProduct(id);
     } catch (markErr) {

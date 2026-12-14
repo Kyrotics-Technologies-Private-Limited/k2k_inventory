@@ -10,6 +10,7 @@ export interface Variant {
   gstPercentage?: number; // GST percentage for tax calculation
   inStock: boolean;
   units_in_stock: number;
+  warehouseStock?: { item: string; bottles: number };
   createdAt?: Date;
   updatedAt?: Date;
 }

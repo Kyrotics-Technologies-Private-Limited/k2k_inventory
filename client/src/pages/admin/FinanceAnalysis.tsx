@@ -27,6 +27,7 @@ interface Variant {
   weight: string;
   price: number;
   units_in_stock: number;
+  warehouseStock?: { bottles: number };
 }
 
 interface RevenueDataPoint {
@@ -119,7 +120,8 @@ const FinanceAnalysis: React.FC = () => {
         setOrders(ords);
 
         // Inventory value from variants
-        const invValue = vars.reduce((t: number, v: Variant) => t + v.price * v.units_in_stock, 0);
+        const invValue = vars.reduce((t: number, v: Variant) =>
+          v.warehouseStock && v.warehouseStock.bottles > 1 ? t : t + v.price * v.units_in_stock, 0);
         setTotalInventoryValue(invValue);
 
         // Revenue trend data

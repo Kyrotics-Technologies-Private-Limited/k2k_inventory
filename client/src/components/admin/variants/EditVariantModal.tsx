@@ -140,9 +140,11 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
     }
 
     try {
+      const { units_in_stock, inStock, ...editable } = formData;
       const updatedVariant = await variantApi.updateVariant(productId, variant.id, {
         id: variant.id,
-        ...formData,
+        ...editable,
+        ...(!variant.warehouseStock && { units_in_stock, inStock }),
         price: Number(formData.price) || 0,
         originalPrice: Number(formData.originalPrice) || 0,
         discount: Number(formData.discount) || 0,
@@ -214,6 +216,7 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
                   <input
                     type="number"
                     name="weightNumber"
+                    readOnly={Boolean(variant.warehouseStock)}
                     value={formData.weightNumber || ""}
                     onChange={handleInputChange}
                     min="0"
@@ -230,6 +233,7 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
                   <label className="block text-sm font-medium text-gray-700 mb-1">Unit</label>
                   <select
                     name="weightUnit"
+                    disabled={Boolean(variant.warehouseStock)}
                     value={formData.weightUnit}
                     onChange={handleInputChange}
                     className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500"
@@ -347,6 +351,7 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
                   <input
                     type="number"
                     name="units_in_stock"
+                    readOnly={Boolean(variant.warehouseStock)}
                     value={formData.units_in_stock}
                     onChange={handleInputChange}
                     min="0"
@@ -358,6 +363,7 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
                   <input
                     type="checkbox"
                     name="inStock"
+                    disabled={Boolean(variant.warehouseStock)}
                     id="inStockEdit"
                     checked={formData.inStock}
                     onChange={handleInputChange}
