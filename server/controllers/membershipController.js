@@ -108,77 +108,13 @@ exports.updateMembership = async (req, res) => {
   }
 };
 
-// Buy membership (for a user)
-exports.buyMembership = async (req, res) => {
-  try {
-    const targetUserId = req.body.userId || req.user?.uid;
-    const { membershipId } = req.body;
+function membershipDate(value) {
+  if (value && typeof value.toDate === 'function') value = value.toDate();
+  if (typeof value === 'string') value = new Date(value);
+  return value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
+}
 
-    // Cross-user authorization check
-    if (req.user && !req.user.isAdmin && targetUserId !== req.user.uid) {
-      return res.status(403).json({ error: 'Forbidden - Cannot buy membership for another user' });
-    }
-
-    if (!targetUserId || !membershipId) {
-      return res.status(400).json({ error: 'userId and membershipId are required' });
-    }
-    
-    // Get membership details
-    const membershipDoc = await db.collection('membership').doc(membershipId).get();
-    if (!membershipDoc.exists) {
-      return res.status(404).json({ error: 'Membership not found' });
-    }
-    
-    const membershipData = membershipDoc.data();
-    if (membershipData.isActive === false) {
-      return res.status(400).json({ error: 'This membership plan is currently disabled and unavailable for purchase.' });
-    }
-    const expiryDate = new Date();
-    expiryDate.setMonth(expiryDate.getMonth() + (membershipData.duration || 1));
-    
-    await db.collection('users').doc(targetUserId).collection('memberships').doc(membershipId).set({
-      active: true,
-      purchasedAt: new Date(),
-      expiresAt: expiryDate,
-      membershipType: membershipData.type,
-      discountPercentage: membershipData.discountPercentage
-    });
-    
-    res.status(200).json({ 
-      message: 'Membership purchased successfully',
-      expiresAt: expiryDate
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-};
-
-// Cancel membership (for a user)
-exports.cancelMembership = async (req, res) => {
-  try {
-    const targetUserId = req.body.userId || req.user?.uid;
-    const { membershipId } = req.body;
-
-    // Cross-user authorization check
-    if (req.user && !req.user.isAdmin && targetUserId !== req.user.uid) {
-      return res.status(403).json({ error: 'Forbidden - Cannot cancel membership for another user' });
-    }
-
-    if (!targetUserId || !membershipId) {
-      return res.status(400).json({ error: 'userId and membershipId are required' });
-    }
-
-    await db.collection('users').doc(targetUserId).collection('memberships').doc(membershipId).update({
-      active: false,
-      cancelledAt: new Date()
-    });
-    res.status(200).json({ message: 'Membership cancelled successfully' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-};
-
-// Get user's active memberships
+// Read membership state from the canonical user document.
 exports.getUserMemberships = async (req, res) => {
   try {
     const { userId } = req.params;
@@ -195,17 +131,35 @@ exports.getUserMemberships = async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
     
-    const userData = userDoc.data();
-    
-    // Check if user is a member
-    if (userData.isMember) {
-      // If you want to return the user's membership info
-      const membership = { id: userDoc.id, ...userData };
-      res.status(200).json([membership]);
-    } else {
-      // User is not a member
-      res.status(200).json([]);
-    }
+    const user = userDoc.data();
+    const isMember = (user.isMember ?? user.isKpMember) === true;
+    const refundReview = req.user.isAdmin && user.membershipRefundReview?.status === 'needs_review'
+      ? user.membershipRefundReview : null;
+    if (!isMember && !user.membershipType && !refundReview) return res.status(200).json([]);
+
+    const membershipStart = membershipDate(user.membershipStart);
+    const membershipEnd = membershipDate(user.membershipEnd);
+    const active = isMember && membershipEnd !== null && membershipEnd.getTime() > Date.now();
+    const discount = user.discountPercentage;
+    return res.status(200).json([{
+      id: userId,
+      isMember,
+      active,
+      membershipType: user.membershipType ?? null,
+      membershipStart,
+      membershipEnd,
+      discountPercentage: active && Number.isFinite(discount) && discount >= 0 && discount <= 100 ? discount : 0,
+      uvm: user.uvm ?? null,
+      membershipSource: user.membershipSource ?? null,
+      membershipPaymentId: user.membershipPaymentId ?? null,
+      membershipRazorpayOrderId: user.membershipRazorpayOrderId ?? null,
+      membershipLastActivatedAt: membershipDate(user.membershipLastActivatedAt),
+      refundReview: refundReview ? {
+        refundId: refundReview.refundId,
+        paymentId: refundReview.paymentId,
+        matchesCurrentPayment: refundReview.paymentId === user.membershipPaymentId,
+      } : null,
+    }]);
   } catch (error) {
     console.error("Error in getUserMemberships:", error);
     res.status(500).json({ error: error.message });

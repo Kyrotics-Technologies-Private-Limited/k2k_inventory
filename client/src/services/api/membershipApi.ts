@@ -56,37 +56,14 @@ export const membershipApi = {
     }
   },
 
-  // Buy membership (for a user)
-  buyMembership: async (userId: string, membershipId: string): Promise<any> => {
-    try {
-      const response = await api.post('/membership/buy', { userId, membershipId });
-      return response.data;
-    } catch (error) {
-      console.error('Error buying membership:', error);
-      throw error;
-    }
-  },
-
-  // Cancel membership (for a user)
-  cancelMembership: async (userId: string, membershipId: string): Promise<any> => {
-    try {
-      const response = await api.post('/membership/cancel', { userId, membershipId });
-      return response.data;
-    } catch (error) {
-      console.error('Error cancelling membership:', error);
-      throw error;
-    }
-  },
-
-  // Get user's active memberships
+  // Get user's recorded membership state
   getUserMemberships: async (userId: string): Promise<UserMembership[]> => {
     try {
       const response = await api.get(`/membership/user/${userId}`);
-      console.log("response", response);
       return response.data;
     } catch (error) {
       console.error('Error getting user memberships:', error);
-      return [];
+      throw error;
     }
   },
 };

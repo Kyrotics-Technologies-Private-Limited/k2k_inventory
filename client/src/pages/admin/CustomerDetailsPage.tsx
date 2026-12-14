@@ -65,12 +65,7 @@ interface Customer {
   [key: string]: any;
 }
 
-interface MembershipDetails {
-  isActive: boolean;
-  type: string;
-  expiresAt: any;
-  discountPercentage: number;
-}
+type MembershipDetails = Awaited<ReturnType<typeof membershipApi.getUserMemberships>>[number];
 
 // Format date like: "Nov 02, 2026"
 const formatOrderDate = (val: any): string => {
@@ -116,6 +111,7 @@ const CustomerDetailsPage: React.FC = () => {
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [orders, setOrders] = useState<CustomerOrder[]>([]);
   const [membership, setMembership] = useState<MembershipDetails | null>(null);
+  const [membershipUnavailable, setMembershipUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isAuthChecked, setIsAuthChecked] = useState(false);
@@ -214,53 +210,13 @@ const CustomerDetailsPage: React.FC = () => {
       setCustomer(fetchedCustomer);
       setOrders(fetchedOrders);
 
-      // 3. Fetch membership status specifically
       try {
-        const userMemberships = await membershipApi.getUserMemberships(customerId!);
-        if (Array.isArray(userMemberships) && userMemberships.length > 0) {
-          const activeMem = userMemberships.find((m: any) => {
-            if (!m.isMember) return false;
-            if (!m.membershipEnd) return true;
-            const endD = m.membershipEnd?._seconds
-              ? new Date(m.membershipEnd._seconds * 1000)
-              : new Date(m.membershipEnd);
-            return endD > new Date();
-          });
-
-          if (activeMem) {
-            setMembership({
-              isActive: true,
-              type: activeMem.membershipType || "Kishanparivar Member",
-              expiresAt: activeMem.membershipEnd,
-              discountPercentage: activeMem.discountPercentage || 5,
-            });
-          } else {
-            setMembership({
-              isActive: false,
-              type: userMemberships[0]?.membershipType || "Non-Member",
-              expiresAt: userMemberships[0]?.membershipEnd || null,
-              discountPercentage: 0,
-            });
-          }
-        } else {
-          // Check from customer root doc
-          const isMem = Boolean(fetchedCustomer.isMember);
-          const endD = fetchedCustomer.membershipEnd
-            ? fetchedCustomer.membershipEnd?._seconds
-              ? new Date(fetchedCustomer.membershipEnd._seconds * 1000)
-              : new Date(fetchedCustomer.membershipEnd)
-            : null;
-          const isStillValid = !endD || endD > new Date();
-
-          setMembership({
-            isActive: isMem && isStillValid,
-            type: fetchedCustomer.membershipType || (isMem ? "Kishanparivar Member" : "Non-Member"),
-            expiresAt: fetchedCustomer.membershipEnd || null,
-            discountPercentage: fetchedCustomer.discountPercentage || (isMem ? 5 : 0),
-          });
-        }
-      } catch (memErr) {
-        console.warn("Could not check user memberships:", memErr);
+        const [record] = await membershipApi.getUserMemberships(customerId!);
+        setMembership(record ?? null);
+        setMembershipUnavailable(false);
+      } catch {
+        setMembership(null);
+        setMembershipUnavailable(true);
       }
 
       // 4. Resolve product images for all items
@@ -464,7 +420,7 @@ const CustomerDetailsPage: React.FC = () => {
     );
   }
 
-  const isMemberActive = membership?.isActive;
+  const isMemberActive = membership?.active;
 
   return (
     <div className="container mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 max-w-6xl">
@@ -543,7 +499,7 @@ const CustomerDetailsPage: React.FC = () => {
             </div>
             <div>
               <span className="text-xs text-gray-400 block font-medium">Lifetime Spend</span>
-              <span className="text-xl font-bold text-emerald-700">₹{customerStats.totalSpent.toLocaleString("en-IN")}</span>
+              <span className="text-xl font-bold text-emerald-700">{"\u20B9"}{customerStats.totalSpent.toLocaleString("en-IN")}</span>
             </div>
             <div>
               <span className="text-xs text-gray-400 block font-medium">Delivered</span>
@@ -572,14 +528,14 @@ const CustomerDetailsPage: React.FC = () => {
                   isMemberActive ? "bg-emerald-600 text-white" : "bg-gray-200 text-gray-700"
                 }`}
               >
-                {isMemberActive ? "Active" : "Inactive"}
+                {membershipUnavailable ? "Unavailable" : isMemberActive ? "Active" : "Inactive"}
               </span>
             </div>
 
             <div className="space-y-1.5 text-xs sm:text-sm">
               <div className="flex justify-between">
                 <span className="text-gray-500">Tier / Type:</span>
-                <span className="font-semibold text-gray-900">{membership?.type || "Standard Customer"}</span>
+                <span className="font-semibold text-gray-900">{membership?.membershipType || (membership?.isMember ? "Kishan Parivar Member" : "Standard Customer")}</span>
               </div>
 
               {isMemberActive && (
@@ -587,20 +543,39 @@ const CustomerDetailsPage: React.FC = () => {
                   <div className="flex justify-between">
                     <span className="text-gray-500">Member Discount:</span>
                     <span className="font-semibold text-emerald-700">
-                      {membership?.discountPercentage ? `${membership.discountPercentage}% OFF` : "Exclusive Member Pricing"}
+                      {membership?.discountPercentage ?? 0}%
                     </span>
                   </div>
 
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Membership Expiry:</span>
-                    <span className="font-semibold text-gray-900">
-                      {membership?.expiresAt ? formatProfileDate(membership.expiresAt) : "Active (Perpetual / Ongoing)"}
-                    </span>
-                  </div>
                 </>
               )}
 
-              {!isMemberActive && (
+              {[
+                ["Membership Start", membership?.membershipStart && formatProfileDate(membership.membershipStart)],
+                ["Membership Expiry", membership?.membershipEnd && formatProfileDate(membership.membershipEnd)],
+                ["UVM", membership?.uvm],
+                ["Source", membership?.membershipSource],
+                ["Last Activation", membership?.membershipLastActivatedAt && formatProfileDate(membership.membershipLastActivatedAt)],
+                ["Payment Reference", membership?.membershipPaymentId || membership?.membershipRazorpayOrderId],
+              ].map(([label, value]) => value && (
+                <div key={label} className="flex justify-between gap-2">
+                  <span className="text-gray-500">{label}</span>
+                  <span className="font-semibold text-gray-900 break-all">{value}</span>
+                </div>
+              ))}
+              {membership?.refundReview && (
+                <div className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">
+                  <p className="font-semibold">Membership refund needs review</p>
+                  <p>{membership.refundReview.matchesCurrentPayment ? "Current membership payment" : "Earlier or unmatched membership payment"}</p>
+                  <p className="break-all">Refund {membership.refundReview.refundId}</p>
+                  <p className="break-all">Payment {membership.refundReview.paymentId}</p>
+                </div>
+              )}
+              {membershipUnavailable && (
+                <p className="text-xs text-gray-500">Membership details could not be loaded.</p>
+              )}
+
+              {!isMemberActive && !membershipUnavailable && (
                 <p className="text-xs text-gray-500 pt-1">
                   This customer is not subscribed to an active membership plan.
                 </p>
@@ -825,7 +800,7 @@ const CustomerDetailsPage: React.FC = () => {
                               </div>
 
                               <p className="text-xs text-gray-500 mt-0.5">
-                                Qty: {qty} • {item.variant_name || item.weight || "100 g"}
+                                Qty: {qty} {"\u2022"} {item.variant_name || item.weight || "100 g"}
                               </p>
                             </div>
                           </div>
@@ -833,7 +808,7 @@ const CustomerDetailsPage: React.FC = () => {
                           {/* Center: Price (Matching Screenshot) */}
                           <div className="md:px-8">
                             <span className="text-base sm:text-lg font-bold text-gray-900">
-                              ₹{itemTotal.toLocaleString("en-IN")}
+                              {"\u20B9"}{itemTotal.toLocaleString("en-IN")}
                             </span>
                           </div>
 
@@ -893,7 +868,7 @@ const CustomerDetailsPage: React.FC = () => {
 
                       <div className="md:px-8">
                         <span className="text-base sm:text-lg font-bold text-gray-900">
-                          ₹{orderTotal.toLocaleString("en-IN")}
+                          {"\u20B9"}{orderTotal.toLocaleString("en-IN")}
                         </span>
                       </div>
 
