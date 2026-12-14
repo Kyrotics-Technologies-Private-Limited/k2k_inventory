@@ -1,19 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { toast } from "react-toastify";
 import {
-  FiAlertCircle,
-  FiCheckCircle,
-  FiDownload,
-  FiInfo,
-  FiLoader,
-  FiPlus,
-  FiRefreshCw,
-  FiSearch,
-  FiSlash,
-  FiTag,
-  FiX,
-} from "react-icons/fi";
+  CircleAlert,
+  CircleCheck,
+  Download,
+  Info,
+  LoaderCircle,
+  Plus,
+  RefreshCw,
+  Search,
+  Ban,
+  Tag,
+  X,
+} from "lucide-react";
 import type { Membership } from "../../../types/MembershipSettings";
 import ConfirmationModal from "../../common/ConfirmationModal";
 import {
@@ -43,6 +43,7 @@ const formatDateTime = (value: string | null) =>
     ? new Date(value).toLocaleString("en-IN", {
         dateStyle: "medium",
         timeStyle: "short",
+        timeZone: "Asia/Kolkata",
       })
     : "—";
 
@@ -62,7 +63,6 @@ function groupByBatch(coupons: Coupon[]) {
   return batches;
 }
 
-
 export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
   const [planId, setPlanId] = useState("");
   const [quantity, setQuantity] = useState("10");
@@ -71,6 +71,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [page, setPage] = useState<CouponPage>({ items: [], nextCursor: null });
   const [busy, setBusy] = useState(true);
+  const actionInProgress = useRef(false);
   const [error, setError] = useState("");
   const [openBatch, setOpenBatch] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
@@ -105,6 +106,8 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
   };
 
   const run = async (action: () => Promise<unknown>, fallback: string) => {
+    if (busy || actionInProgress.current) return;
+    actionInProgress.current = true;
     setBusy(true);
     setError("");
     setNotice("");
@@ -115,6 +118,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
       setError(message);
       toast.error(message);
     } finally {
+      actionInProgress.current = false;
       setBusy(false);
     }
   };
@@ -164,10 +168,12 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
 
   const generate = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const count = Number(quantity);
+    if (!selectedPlanId || !Number.isInteger(count) || count < 1 || count > 100) return;
     void run(async () => {
       const result = await issueCoupons({
-        planId,
-        quantity: Number(quantity),
+        planId: selectedPlanId,
+        quantity: count,
         validThrough: validThrough || undefined,
       });
       toast.success(`Generated ${result.codes.length} coupons (Batch #${result.batchNumber}).`);
@@ -199,8 +205,12 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
         ),
       }));
       setNotice(count ? `Disabled ${count} unused coupons in the batch.` : "No active coupons remained to disable.");
-      await reload();
-    }, "Could not refresh the batch status. Try refreshing the list.");
+      try {
+        await reload();
+      } catch {
+        setError("The batch was disabled, but the list could not refresh. Use Refresh to try again.");
+      }
+    }, "Could not disable the batch. Refresh the list to see its latest status.");
   };
 
   const confirmDisableCoupon = () => {
@@ -211,7 +221,9 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
       await disableCoupon(id);
       setPage((previous) => ({
         ...previous,
-        items: previous.items.map((coupon) => (coupon.id === id ? { ...coupon, status: "disabled" } : coupon)),
+        items: previous.items.map((coupon) =>
+          coupon.id === id ? { ...coupon, status: "disabled", code: null } : coupon
+        ),
       }));
       setNotice("Coupon disabled.");
       toast.success("Coupon disabled successfully.");
@@ -219,6 +231,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
   };
 
   const activePlans = plans.filter((plan) => plan.isActive !== false && plan.duration === 12);
+  const selectedPlanId = activePlans.some((plan) => plan.id === planId) ? planId : "";
   const queryLower = searchTerm.trim().toLowerCase();
   const coupons = page.items.filter((coupon) => {
     const statusOk = filter === "all" || coupon.status === filter;
@@ -232,7 +245,13 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
   const disableTarget = page.items.find((c) => c.id === disableTargetId) ?? null;
 
   const batches = groupByBatch(coupons);
-  const selectedBatch = openBatch ? batches.get(openBatch) : undefined;
+  const selectedBatchKey = openBatch && batches.has(openBatch)
+    ? openBatch
+    : batches.keys().next().value;
+  const selectedBatch = selectedBatchKey ? batches.get(selectedBatchKey) : undefined;
+  const hasActiveBatchCoupons = selectedBatchKey && page.items.some(
+    (coupon) => batchKey(coupon) === selectedBatchKey && coupon.status === "active"
+  );
 
   return (
     <section id="membership-coupons" className="space-y-6">
@@ -241,7 +260,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 bg-gray-50/50 px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 border border-blue-100">
-              <FiTag className="h-5 w-5" aria-hidden="true" />
+              <Tag className="h-5 w-5" aria-hidden="true" />
             </div>
             <div>
               <h2 className="text-base font-bold text-gray-800">Issue Membership Coupons</h2>
@@ -255,7 +274,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
         <form className="p-6 space-y-5" onSubmit={generate}>
           {activePlans.length === 0 && (
             <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-              <FiAlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
                 No active 12-month membership plans are available. Create or activate a plan under the{" "}
                 <strong>Plans</strong> tab to issue coupons.
@@ -271,7 +290,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
               <select
                 id="coupon-plan"
                 className={`${fieldClass} cursor-pointer`}
-                value={planId}
+                value={selectedPlanId}
                 onChange={(event) => setPlanId(event.target.value)}
                 required
               >
@@ -313,18 +332,18 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
 
           <div className="flex flex-wrap items-center justify-between gap-4 border-t border-gray-100 pt-4">
             <p className="inline-flex items-center gap-1.5 text-xs text-gray-500">
-              <FiInfo className="h-4 w-4 text-gray-400 shrink-0" aria-hidden="true" />
+              <Info className="h-4 w-4 text-gray-400 shrink-0" aria-hidden="true" />
               <span>Coupons expire at midnight IST after the valid-through date. A successful claim gives one year of membership.</span>
             </p>
             <button
               type="submit"
               className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors"
-              disabled={busy || !planId}
+              disabled={busy || !selectedPlanId}
             >
               {busy ? (
-                <FiLoader className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
               ) : (
-                <FiPlus className="h-4 w-4" aria-hidden="true" />
+                <Plus className="h-4 w-4" aria-hidden="true" />
               )}
               Generate Coupons
             </button>
@@ -340,7 +359,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                 className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800"
               >
                 <div className="flex items-center gap-2">
-                  <FiCheckCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <CircleCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{notice}</span>
                 </div>
                 <button
@@ -349,7 +368,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                   aria-label="Dismiss notice"
                   className="rounded p-1 text-emerald-700 hover:bg-emerald-100 cursor-pointer"
                 >
-                  <FiX className="h-4 w-4" />
+                  <X className="h-4 w-4" />
                 </button>
               </div>
             )}
@@ -360,7 +379,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                 className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700"
               >
                 <div className="flex items-center gap-2">
-                  <FiAlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <CircleAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{error}</span>
                 </div>
                 <button
@@ -369,7 +388,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                   aria-label="Dismiss error"
                   className="rounded p-1 text-red-700 hover:bg-red-100 cursor-pointer"
                 >
-                  <FiX className="h-4 w-4" />
+                  <X className="h-4 w-4" />
                 </button>
               </div>
             )}
@@ -387,15 +406,15 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                 {coupons.length}
               </span>
             </h3>
-            <p className="mt-0.5 text-xs text-gray-500">
-              Track coupon batches, expiration dates, and customer redemptions.
-            </p>
+            {page.nextCursor && (
+              <p className="mt-0.5 text-xs text-gray-500">Search and filters apply to loaded coupons.</p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             <label className="relative min-w-[210px] flex-1 sm:flex-initial">
               <span className="sr-only">Search loaded coupons</span>
-              <FiSearch
+              <Search
                 aria-hidden="true"
                 className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"
               />
@@ -413,7 +432,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                   aria-label="Clear coupon search"
                   className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-gray-400 hover:text-gray-600 cursor-pointer"
                 >
-                  <FiX className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               )}
             </label>
@@ -438,7 +457,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
               disabled={busy}
               onClick={() => void run(() => reload(), "Could not refresh coupons.")}
             >
-              <FiRefreshCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+              <RefreshCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
               Refresh
             </button>
           </div>
@@ -448,7 +467,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
           <div className="flex justify-end border-t border-gray-200 px-6 py-3">
             <button type="button" disabled={busy} onClick={() => exportBatches()}
               className="inline-flex items-center gap-2 rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800 disabled:opacity-50">
-              <FiDownload aria-hidden="true" />
+              <Download className="h-4 w-4" aria-hidden="true" />
               Export all batches
             </button>
           </div>
@@ -457,8 +476,8 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
           <div role="group" aria-label="Coupon batches"
             className="flex flex-wrap gap-2 border-t border-gray-200 bg-gray-50 px-6 pt-3">
             {[...batches].map(([key, batch]) => (
-              <button key={key} type="button" aria-pressed={openBatch === key}
-                className={`rounded-t-lg border px-4 py-2.5 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-700 ${openBatch === key
+              <button key={key} type="button" aria-pressed={selectedBatchKey === key}
+                className={`rounded-t-lg border px-4 py-2.5 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-700 ${selectedBatchKey === key
                   ? "border-green-700 bg-green-700 text-white"
                   : "border-green-200 bg-white text-green-800 hover:bg-green-50"}`}
                 onClick={() => setOpenBatch(key)}>
@@ -467,22 +486,22 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
             ))}
           </div>
         )}
-        {selectedBatch && openBatch ? (
+        {selectedBatch && selectedBatchKey ? (
         <div className="border-t border-gray-200">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 px-6 py-3">
             <h3 className="text-sm font-semibold text-gray-900">
               {selectedBatch[0].batchNumber ? `Batch ${selectedBatch[0].batchNumber}` : "Unnumbered batch"}
             </h3>
             <div className="flex flex-wrap gap-2">
-              <button type="button" disabled={busy || !selectedBatch[0].batchId}
+              <button type="button" disabled={busy || !selectedBatch[0].batchId || (!hasActiveBatchCoupons && !page.nextCursor)}
                 onClick={() => setBatchToDisable(selectedBatch[0])}
                 className="inline-flex items-center gap-2 rounded-lg border border-red-200 px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50">
-                <FiSlash aria-hidden="true" />
+                <Ban className="h-4 w-4" aria-hidden="true" />
                 Disable batch
               </button>
-              <button type="button" disabled={busy} onClick={() => exportBatches(openBatch)}
+              <button type="button" disabled={busy} onClick={() => exportBatches(selectedBatchKey)}
                 className="inline-flex items-center gap-2 rounded-lg border border-green-200 px-3 py-2 text-sm font-semibold text-green-800 hover:bg-green-50 disabled:opacity-50">
-                <FiDownload aria-hidden="true" />
+                <Download className="h-4 w-4" aria-hidden="true" />
                 Export batch
               </button>
             </div>
@@ -516,7 +535,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                 <tr className="hover:bg-gray-50 transition-colors" key={coupon.id}>
                   <td className="whitespace-nowrap px-6 py-4">
                     <span className="rounded bg-gray-100 px-2 py-0.5 font-mono text-xs font-semibold text-gray-800 border border-gray-200">
-                      {coupon.code ?? "Full code unavailable"}
+                      {coupon.code ?? (coupon.codeLast4 ? `•••• ${coupon.codeLast4}` : "Unavailable")}
                     </span>
                   </td>
                   <td className="whitespace-nowrap px-6 py-4 font-medium text-gray-900">
@@ -545,7 +564,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                         disabled={busy}
                         onClick={() => setDisableTargetId(coupon.id)}
                       >
-                        <FiSlash className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Ban className="h-3.5 w-3.5" aria-hidden="true" />
                         Disable
                       </button>
                     ) : (
@@ -561,7 +580,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
 
         ) : (
           <p className="border-t border-gray-200 px-6 py-8 text-center text-sm text-gray-500">
-            {batches.size ? "Select a batch to view its coupons." : busy ? "Loading coupons…" : "No matching coupons found."}
+            {busy ? "Loading coupons…" : error && !page.items.length ? "Use Refresh to load coupons." : "No matching coupons found."}
           </p>
         )}
 
@@ -578,7 +597,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                 disabled={busy}
                 onClick={() => void run(() => reload(page.nextCursor ?? undefined), "Could not load more coupons.")}
               >
-                {busy && <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                {busy && <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                 Load more
               </button>
             )}

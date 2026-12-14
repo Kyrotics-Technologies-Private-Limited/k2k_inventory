@@ -1,4 +1,6 @@
 {
     "CodeGPT.apiKey": "CodeGPT Plus Beta",
-    "zencoder.enableRepoIndexing": true
+    "zencoder.enableRepoIndexing": true,
+    "typescript.tsdk": "client/node_modules/typescript/lib",
+    "typescript.enablePromptUseWorkspaceTsdk": true
 }
