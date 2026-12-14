@@ -16,7 +16,9 @@ class CouponError extends Error {
 }
 
 function asDate(value) {
-  return value?.toDate?.() ?? value ?? null;
+  if (value && typeof value.toDate === 'function') value = value.toDate();
+  if (typeof value === 'string') value = new Date(value);
+  return value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
 }
 
 // Redemption must trim and uppercase the printed code before computing this hash.
@@ -59,34 +61,61 @@ function decryptCouponCode(encrypted, hash) {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
+function validThroughExpiry(validThrough) {
+  if (typeof validThrough !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(validThrough)) return null;
+  const date = new Date(validThrough + 'T00:00:00Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== validThrough) return null;
+  return new Date(date.getTime() + DAY_MS - IST_OFFSET_MS);
+}
+
 function dateOnlyExpiry(now, validThrough) {
   if (validThrough == null || validThrough === '') {
     const anniversary = claimDeadline(new Date(now.getTime() + IST_OFFSET_MS));
     return new Date(Math.floor(anniversary.getTime() / DAY_MS) * DAY_MS - IST_OFFSET_MS);
   }
-  const start = typeof validThrough === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(validThrough)
-    ? new Date(validThrough + 'T00:00:00Z') : new Date(NaN);
-  if (!Number.isFinite(start.getTime()) || start.toISOString().slice(0, 10) !== validThrough) {
+  const expiry = validThroughExpiry(validThrough);
+  if (!expiry) {
     throw new CouponError(400, 'Choose a valid expiry date.');
   }
-  const expiry = new Date(start.getTime() + DAY_MS - IST_OFFSET_MS);
   if (expiry <= now) {
     throw new CouponError(400, 'Choose today or a future expiry date.');
   }
   return expiry;
 }
 
-function couponExpiry(coupon) {
-  const created = asDate(coupon.createdAt);
-  const previous = asDate(coupon.expiresAt);
-  if (coupon.validThrough) return previous;
-  const deadline = created ? claimDeadline(created) : null;
-  return previous && (!deadline || previous < deadline) ? previous : deadline;
+function earliestDate(...dates) {
+  let earliest = null;
+  for (const date of dates) {
+    if (date && (!earliest || date < earliest)) earliest = date;
+  }
+  return earliest;
 }
 
-function couponStatus(coupon, now) {
-  const expiry = couponExpiry(coupon);
-  return coupon.status === 'active' && expiry && expiry <= now ? 'expired' : coupon.status;
+function couponExpiry(coupon, batch = null) {
+  const candidates = [];
+  for (const record of [coupon, batch]) {
+    if (!record) continue;
+    if (record.validThrough) {
+      const printed = validThroughExpiry(record.validThrough);
+      if (!printed) return null;
+      candidates.push(printed);
+    }
+    const stored = asDate(record.expiresAt);
+    if (stored) candidates.push(stored);
+  }
+  if (!coupon.validThrough && !batch?.validThrough) {
+    const created = asDate(coupon.createdAt ?? batch?.createdAt);
+    if (created) candidates.push(claimDeadline(created));
+  }
+  return earliestDate(...candidates);
+}
+
+function couponStatus(coupon, now, batch = null) {
+  if (coupon.status !== 'active') return coupon.status;
+  if (coupon.validThrough && !validThroughExpiry(coupon.validThrough)) return 'expired';
+  if (batch?.validThrough && !validThroughExpiry(batch.validThrough)) return 'expired';
+  const expiry = couponExpiry(coupon, batch);
+  return expiry && expiry <= now ? 'expired' : 'active';
 }
 
 function generateCouponCodes(quantity) {
@@ -169,23 +198,26 @@ async function listCoupons(db, cursor, now = new Date()) {
   const groups = await Promise.all(page.map(batch => batch.data().couponStorage === 'nested'
     ? batch.ref.collection(COUPONS).get()
     : db.collection(COUPONS).where('batchId', '==', batch.id).get()));
-  const items = groups.flatMap(group => group.docs).map((doc) => {
-    const coupon = doc.data();
-    const status = couponStatus(coupon, now);
-    return {
-      id: doc.id,
-      planName: coupon.planName,
-      batchId: coupon.batchId ?? null,
-      batchNumber: coupon.batchNumber ?? null,
-      codeLast4: coupon.codeLast4,
-      status,
-      code: status === 'active' && coupon.encryptedCode ? decryptCouponCode(coupon.encryptedCode, coupon.codeHash) : null,
-      expiresAt: couponExpiry(coupon),
-      validThrough: coupon.validThrough ?? null,
-      createdAt: asDate(coupon.createdAt),
-      redeemedAt: asDate(coupon.redeemedAt),
-      redeemedByUid: coupon.redeemedByUid ?? null,
-    };
+  const items = groups.flatMap((group, index) => {
+    const batchData = page[index].data();
+    return group.docs.map((doc) => {
+      const coupon = doc.data();
+      const status = couponStatus(coupon, now, batchData);
+      return {
+        id: doc.id,
+        planName: coupon.planName,
+        batchId: coupon.batchId ?? null,
+        batchNumber: coupon.batchNumber ?? null,
+        codeLast4: coupon.codeLast4,
+        status,
+        code: status === 'active' && coupon.encryptedCode ? decryptCouponCode(coupon.encryptedCode, coupon.codeHash) : null,
+        expiresAt: couponExpiry(coupon, batchData),
+        validThrough: coupon.validThrough ?? batchData?.validThrough ?? null,
+        createdAt: asDate(coupon.createdAt),
+        redeemedAt: asDate(coupon.redeemedAt),
+        redeemedByUid: coupon.redeemedByUid ?? null,
+      };
+    });
   });
   return { items, nextCursor: docs.length > PAGE_SIZE ? page.at(-1).id : null };
 }
@@ -199,7 +231,9 @@ async function disableCoupon(db, id, adminId, now = new Date()) {
     const coupon = nested ? db.collection(BATCHES).doc(nested.batchId).collection(COUPONS).doc(nested.couponId) : legacyRef;
     const snapshot = nested ? await tx.get(coupon) : legacy;
     if (!snapshot.exists) throw new CouponError(404, 'Coupon not found.');
-    const status = couponStatus(snapshot.data(), now);
+    const batchId = nested?.batchId ?? snapshot.data().batchId;
+    const batchSnap = typeof batchId === 'string' && batchId ? await tx.get(db.collection(BATCHES).doc(batchId)) : null;
+    const status = couponStatus(snapshot.data(), now, batchSnap?.data?.());
     if (status === 'disabled') return;
     if (status !== 'active') throw new CouponError(409, 'Only active, unused coupons can be disabled.');
     tx.update(coupon, { status: 'disabled', disabledAt: now, disabledBy: adminId });
@@ -212,11 +246,12 @@ async function disableBatch(db, id, adminId, now = new Date()) {
   return db.runTransaction(async tx => {
     const parent = await tx.get(batch);
     if (!parent.exists) throw new CouponError(404, 'Coupon batch not found.');
-    const coupons = parent.data().couponStorage === 'nested'
+    const parentData = parent.data();
+    const coupons = parentData.couponStorage === 'nested'
       ? batch.collection(COUPONS)
       : db.collection(COUPONS).where('batchId', '==', id);
     const { docs } = await tx.get(coupons);
-    const active = docs.filter(doc => couponStatus(doc.data(), now) === 'active');
+    const active = docs.filter(doc => couponStatus(doc.data(), now, parentData) === 'active');
     for (const doc of active) {
       tx.update(doc.ref, { status: 'disabled', disabledAt: now, disabledBy: adminId });
     }

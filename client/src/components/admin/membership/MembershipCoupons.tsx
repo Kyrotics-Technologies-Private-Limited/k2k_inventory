@@ -50,6 +50,17 @@ const formatDateTime = (value: string | null) =>
 type CouponPage = Awaited<ReturnType<typeof getCoupons>>;
 type Coupon = CouponPage["items"][number];
 
+function formatValidThrough(coupon: Coupon): string {
+  if (coupon.validThrough) {
+    const validCutoff = Date.parse(`${coupon.validThrough}T18:30:00.000Z`);
+    const expiresMs = coupon.expiresAt ? Date.parse(coupon.expiresAt) : NaN;
+    if (Number.isFinite(validCutoff) && (!Number.isFinite(expiresMs) || expiresMs >= validCutoff)) {
+      return coupon.validThrough;
+    }
+  }
+  return formatDateTime(coupon.expiresAt);
+}
+
 const batchKey = (coupon: Coupon) => coupon.batchId ?? coupon.batchNumber ?? "legacy";
 
 function groupByBatch(coupons: Coupon[]) {
@@ -421,7 +432,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
               <span className="sr-only">Search loaded coupons</span>
               <Search
                 aria-hidden="true"
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"
               />
               <input
                 type="text"
@@ -471,7 +482,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
         {page.items.length > 0 && (
           <div className="flex justify-end border-t border-gray-200 px-6 py-3">
             <button type="button" disabled={busy} onClick={() => exportBatches()}
-              className="inline-flex items-center gap-2 rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800 disabled:opacity-50">
+              className="inline-flex items-center gap-2 rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800 disabled:opacity-50 cursor-pointer transition-colors">
               <Download className="h-4 w-4" aria-hidden="true" />
               Export all batches
             </button>
@@ -482,7 +493,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
             className="flex flex-wrap gap-2 border-t border-gray-200 bg-gray-50 px-6 pt-3">
             {[...batches].map(([key, batch]) => (
               <button key={key} type="button" aria-pressed={selectedBatchKey === key}
-                className={`rounded-t-lg border px-4 py-2.5 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-700 ${selectedBatchKey === key
+                className={`rounded-t-lg border px-4 py-2.5 text-sm font-semibold cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-700 ${selectedBatchKey === key
                   ? "border-green-700 bg-green-700 text-white"
                   : "border-green-200 bg-white text-green-800 hover:bg-green-50"}`}
                 onClick={() => setOpenBatch(key)}>
@@ -500,12 +511,12 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
             <div className="flex flex-wrap gap-2">
               <button type="button" disabled={busy || !selectedBatch[0].batchId || (!hasActiveBatchCoupons && !page.nextCursor)}
                 onClick={() => setBatchToDisable(selectedBatch[0])}
-                className="inline-flex items-center gap-2 rounded-lg border border-red-200 px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50">
+                className="inline-flex items-center gap-2 rounded-lg border border-red-200 px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 cursor-pointer transition-colors">
                 <Ban className="h-4 w-4" aria-hidden="true" />
                 Disable batch
               </button>
               <button type="button" disabled={busy} onClick={() => exportBatches(selectedBatchKey)}
-                className="inline-flex items-center gap-2 rounded-lg border border-green-200 px-3 py-2 text-sm font-semibold text-green-800 hover:bg-green-50 disabled:opacity-50">
+                className="inline-flex items-center gap-2 rounded-lg border border-green-200 px-3 py-2 text-sm font-semibold text-green-800 hover:bg-green-50 disabled:opacity-50 cursor-pointer transition-colors">
                 <Download className="h-4 w-4" aria-hidden="true" />
                 Export batch
               </button>
@@ -556,7 +567,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
                     </span>
                   </td>
                   <td className="whitespace-nowrap px-6 py-4 text-gray-700">
-                    {coupon.validThrough ?? formatDateTime(coupon.expiresAt)}
+                    {formatValidThrough(coupon)}
                   </td>
                   <td className="px-6 py-4 text-gray-700">
                     {formatDateTime(coupon.redeemedAt)}

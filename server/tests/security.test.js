@@ -1185,4 +1185,41 @@ describe('Membership coupon administration', () => {
     assert.equal(listed.items[0].status, 'disabled');
   });
 
+  it('treats a coupon as expired when either validThrough or expiresAt (or its batch deadline) has passed', async () => {
+    const db = couponDb();
+    db.records.set('membershipCouponBatches/one', {
+      createdAt: new Date('2026-12-01T00:00:00Z'),
+      validThrough: '2026-12-31',
+      expiresAt: new Date('2026-12-31T18:30:00Z'),
+      couponStorage: 'nested',
+    });
+    // Case 1: validThrough shortened to Dec 08 while expiresAt stayed Dec 31
+    db.records.set('membershipCouponBatches/one/membershipCoupons/byValidThrough', {
+      batchId: 'one', status: 'active', validThrough: '2026-12-08', expiresAt: new Date('2026-12-31T18:30:00Z'),
+    });
+    // Case 2: expiresAt shortened to Dec 09 09:00Z while validThrough stayed Dec 31
+    db.records.set('membershipCouponLookup/byExpiresAt', { batchId: 'one', couponId: 'byExpiresAt' });
+    db.records.set('membershipCouponBatches/one/membershipCoupons/byExpiresAt', {
+      batchId: 'one', status: 'active', validThrough: '2026-12-31', expiresAt: new Date('2026-12-09T09:00:00Z'),
+    });
+    // Case 3: parent batch expiresAt shortened earlier than nested coupon
+    db.records.set('membershipCouponBatches/two', {
+      createdAt: new Date('2026-12-01T00:00:00Z'),
+      validThrough: '2026-12-31',
+      expiresAt: new Date('2026-12-09T09:00:00Z'),
+      couponStorage: 'nested',
+    });
+    db.records.set('membershipCouponBatches/two/membershipCoupons/byBatch', {
+      batchId: 'two', status: 'active', validThrough: '2026-12-31', expiresAt: new Date('2026-12-31T18:30:00Z'),
+    });
+
+    const { items } = await listCoupons(db, undefined, now);
+    const byId = Object.fromEntries(items.map(c => [c.id, c]));
+    assert.equal(byId.byValidThrough.status, 'expired');
+    assert.equal(byId.byExpiresAt.status, 'expired');
+    assert.equal(byId.byBatch.status, 'expired');
+    await assert.rejects(disableCoupon(db, 'byExpiresAt', 'admin', now), { status: 409 });
+    assert.equal(await disableBatch(db, 'one', 'admin', now), 0);
+  });
+
 });
