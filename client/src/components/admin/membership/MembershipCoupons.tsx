@@ -325,8 +325,13 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
               <label htmlFor="coupon-expiry-date" className={labelClass}>Valid through (IST)</label>
               <input id="coupon-expiry-date" className={fieldClass} type="date"
                 min={new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date())}
-                value={validThrough} onChange={event => setValidThrough(event.target.value)} />
-              <p className="mt-1 text-xs text-gray-500">Leave blank for the default three-month deadline.</p>
+                value={validThrough} onChange={event => setValidThrough(event.target.value)}
+                aria-describedby={validThrough ? undefined : "coupon-expiry-default"} />
+              {!validThrough && (
+                <p id="coupon-expiry-default" className="mt-1 text-xs text-gray-500">
+                  Leave blank for the default three-month deadline.
+                </p>
+              )}
             </div>
           </div>
 
