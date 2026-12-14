@@ -5,8 +5,9 @@ import { validateClientEnv } from './src/services/firebase/env'
 
 // https://vite.dev/config/
 export default defineConfig(({ command, mode, isPreview }) => {
+  const env = loadEnv(mode, process.cwd())
   if (command === 'build' || (!isPreview && !process.env.VITEST)) {
-    validateClientEnv(mode, loadEnv(mode, process.cwd()))
+    validateClientEnv(mode, env)
   }
 
   return {
@@ -14,7 +15,7 @@ export default defineConfig(({ command, mode, isPreview }) => {
     server: {
       proxy: {
         '/api': {
-          target: 'http://localhost:8080',
+          target: env.VITE_BACKEND_URL || 'http://127.0.0.1:8080',
           changeOrigin: true,
           configure: (proxy) => {
             proxy.on('error', (_err, _req, res) => {
