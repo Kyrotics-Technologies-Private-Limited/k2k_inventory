@@ -72,15 +72,7 @@ const CustomersManagement: React.FC = () => {
             try {
               const userMemberships = await membershipApi.getUserMemberships(user.uid || user.id);
 
-              // Check if user has an active membership based on isMember and membershipEnd
-              const activeMembership = userMemberships.find(m =>
-                m.isMember &&
-                m.membershipEnd &&
-                // Handle both Firestore Timestamp and Date objects
-                (('_seconds' in m.membershipEnd) ?
-                  new Date(m.membershipEnd._seconds * 1000) > new Date() :
-                  new Date(m.membershipEnd) > new Date())
-              );
+              const activeMembership = userMemberships.find(m => m.active && m.membershipEnd);
 
               return {
                 id: user.uid || user.id,
@@ -93,13 +85,11 @@ const CustomersManagement: React.FC = () => {
                 lastOrder: user.lastOrder || null,
                 status: user.status || "active",
                 location: user.location || "",
-                membership: activeMembership ? {
-                  type: activeMembership.membershipType || activeMembership.membershipType,
-                  active: true, // Set to true since we've verified it's active
-                  expiresAt: ('_seconds' in activeMembership.membershipEnd) ?
-                    new Date(activeMembership.membershipEnd._seconds * 1000) :
-                    new Date(activeMembership.membershipEnd),
-                  discountPercentage: activeMembership.discountPercentage || 0
+                membership: activeMembership?.membershipEnd ? {
+                  type: activeMembership.membershipType || "Kishan Parivar Member",
+                  active: true,
+                  expiresAt: new Date(activeMembership.membershipEnd),
+                  discountPercentage: activeMembership.discountPercentage,
                 } : undefined
 
               };

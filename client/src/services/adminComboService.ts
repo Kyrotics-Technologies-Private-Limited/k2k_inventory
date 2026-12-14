@@ -1,4 +1,5 @@
 import { db } from "./firebase/firebase";
+import api from "./api/api";
 import {
   collection,
   doc,
@@ -78,17 +79,21 @@ const COMBOS_COLLECTION = "combos";
 const PRODUCTS_COLLECTION = "products";
 
 /**
- * Fetch all combos from Firestore
+ * Fetch all combos through the Inventory admin API
  */
 export async function getAllCombos(): Promise<ComboDocument[]> {
-  const combosRef = collection(db, COMBOS_COLLECTION);
-  const snapshot = await getDocs(combosRef);
+  const { data: combos } = await api.get<(Partial<ComboDocument> & {
+    id: string;
+    title?: string;
+    comboPrice?: number;
+    kpMemberPrice?: number;
+    originalTotalPrice?: number;
+  })[]>("/admin/combos");
 
-  return snapshot.docs.map((docSnap) => {
-    const data = docSnap.data();
+  return combos.map((data) => {
     const units = typeof data.units_in_stock === "number" ? data.units_in_stock : 0;
     return {
-      id: docSnap.id,
+      id: data.id,
       name: data.name || data.title || "",
       slug: data.slug || "",
       description: data.description || "",
@@ -114,8 +119,8 @@ export async function getAllCombos(): Promise<ComboDocument[]> {
       rank: typeof data.rank === "number" ? data.rank : undefined,
       badges: Array.isArray(data.badges) ? data.badges : [],
       healthBadges: Array.isArray(data.healthBadges) ? data.healthBadges : [],
-      createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : "",
-      updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : "",
+      createdAt: data.createdAt ?? "",
+      updatedAt: data.updatedAt ?? "",
     };
   });
 }

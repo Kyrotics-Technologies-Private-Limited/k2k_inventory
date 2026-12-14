@@ -36,6 +36,7 @@ export const AdminCombos: React.FC = () => {
   const [productsList, setProductsList] = useState<ProductSnapshot[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState(false);
   const [formLoading, setFormLoading] = useState<boolean>(false);
 
   // Filters & Search
@@ -54,6 +55,7 @@ export const AdminCombos: React.FC = () => {
   const loadData = async () => {
     try {
       setLoading(true);
+      setLoadError(false);
       const [combosData, productsData, categoriesData] = await Promise.all([
         getAllCombos(),
         getProductsForPicker().catch(() => []),
@@ -64,6 +66,7 @@ export const AdminCombos: React.FC = () => {
       setCategories(categoriesData);
     } catch (err) {
       console.error("Error loading combo data:", err);
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -246,7 +249,11 @@ export const AdminCombos: React.FC = () => {
       ) : filteredCombos.length === 0 ? (
         <div className="bg-white rounded-lg shadow border border-gray-200 p-12 text-center text-gray-500">
           <Layers className="w-10 h-10 text-gray-400 mx-auto mb-2" />
-          <p className="text-gray-600 font-medium">No combo offers match your filter.</p>
+          <p className="text-gray-600 font-medium">
+            {loadError ? "Could not load combos." : "No combo offers match your filter."}
+          </p>
+          {loadError && <button type="button" className="mt-2 text-sm font-semibold text-blue-700 underline"
+            onClick={() => void loadData()}>Try again</button>}
         </div>
       ) : (
         (() => {

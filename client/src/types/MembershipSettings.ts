@@ -36,11 +36,18 @@ export interface UserMembership {
   id: string;
   active: boolean;
   isMember: boolean;
-  membershipEnd: Date | { _seconds: number; _nanoseconds: number };
-  purchasedAt: Date;
-  expiresAt: Date;
-  membershipType: string;
+  membershipStart: string | null;
+  membershipEnd: string | null;
+  membershipType: string | null;
   discountPercentage: number;
-  isActive?: boolean;
-  cancelledAt?: Date;
+  uvm: string | null;
+  membershipSource: string | null;
+  membershipPaymentId: string | null;
+  membershipRazorpayOrderId: string | null;
+  membershipLastActivatedAt: string | null;
+  refundReview: {
+    refundId: string;
+    paymentId: string;
+    matchesCurrentPayment: boolean;
+  } | null;
 }

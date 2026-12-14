@@ -1,6 +1,24 @@
 // server/controllers/adminController.js
 const { auth, db } = require('../firebase/firebase-config');
 
+exports.getAllCombos = async (req, res) => {
+  try {
+    const snapshot = await db.collection('combos').get();
+    return res.json(snapshot.docs.map(doc => {
+      const data = doc.data();
+      return {
+        ...data,
+        id: doc.id,
+        createdAt: toISO(data.createdAt),
+        updatedAt: toISO(data.updatedAt),
+      };
+    }));
+  } catch (error) {
+    console.error('Error fetching admin combos:', error.message);
+    return res.status(500).json({ error: 'Could not load inventory combos.' });
+  }
+};
+
 // Fetch all users from Firestore 'users' collection
 exports.getAllUsers = async (req, res) => {
   try {

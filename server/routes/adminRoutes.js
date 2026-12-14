@@ -11,6 +11,7 @@ router.use([firebaseAuth, requireAdmin]);
 
 // GET /api/admin/users
 router.get('/users', adminController.getAllUsers);
+router.get('/combos', adminController.getAllCombos);
 
 // GET /api/admin/customers/:customerId - Get customer details with order history
 router.get('/customers/:customerId', adminController.getCustomerWithOrders);

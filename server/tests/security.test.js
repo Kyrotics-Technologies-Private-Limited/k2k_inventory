@@ -4,6 +4,7 @@ const { EventEmitter } = require('node:events');
 
 // Set testing environment flags before requiring modules
 process.env.APP_ENV = 'testing';
+process.env.MEMBERSHIP_COUPON_ENCRYPTION_KEY = '01'.repeat(32);
 process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
 process.env.FIREBASE_STORAGE_BUCKET = 'univillage-testing-a640c.firebasestorage.app';
 process.env.PORT = '8089';
@@ -28,6 +29,22 @@ db.collection = (colName) => ({
       }
       if (colName === 'users' && docId === 'verified_firestore_admin') {
         return { exists: true, data: () => ({ role: 'admin', isAdmin: true }) };
+      }
+      if (colName === 'users' && ['canonical_member', 'legacy_member', 'expired_member', 'cust_normal_123'].includes(docId)) {
+        return {
+          exists: true,
+          data: () => ({
+            ...(docId === 'legacy_member' ? { isKpMember: true } : { isMember: true }),
+            membershipType: 'quarterly',
+            membershipStart: '2020-01-01T00:00:00.000Z',
+            membershipEnd: { toDate: () => new Date(docId === 'expired_member' ? 0 : '2099-01-01') },
+            discountPercentage: 12,
+            uvm: 'test-uvm',
+            membershipPaymentId: 'test-payment',
+            membershipRefundReview: { status: 'needs_review', refundId: 'test-refund', paymentId: 'older-payment' },
+            email: 'private@example.test',
+          }),
+        };
       }
       if (colName === 'products') {
         return { exists: true, data: () => ({ name: 'Test Product', status: 'active' }) };
@@ -650,15 +667,83 @@ describe('PHASE 2A: Advanced Authorization and Privilege Escalation Prevention T
     assert.match(res.body.error, /Administrator privileges required/);
   });
 
-  it('valid customer token attempting another user membership returns 403 Forbidden', async () => {
+  it('serves Inventory combos only to admins', async () => {
+    const url = '/api/admin/combos';
+    assert.equal((await dispatch(app, { url })).status, 401);
+    const customer = await dispatch(app, { url, headers: { authorization: 'Bearer valid.customer.token' } });
+    assert.equal(customer.status, 403);
+    const admin = await dispatch(app, { url, headers: { authorization: 'Bearer valid.admin.token' } });
+    assert.equal(admin.status, 200);
+    assert.ok(Array.isArray(admin.body));
+  });
+
+  it('denies coupon administration to signed-in customers', async () => {
+    for (const [method, url] of [
+      ['GET', '/api/membership/coupons'],
+      ['POST', '/api/membership/coupons'],
+      ['POST', '/api/membership/coupons/id/disable'],
+      ['POST', '/api/membership/coupon-batches/id/disable'],
+    ]) {
+      const res = await dispatch(app, {
+        method, url, headers: { authorization: 'Bearer valid.customer.token' },
+      });
+      assert.equal(res.status, 403);
+    }
+  });
+
+  it('retired buy and cancel routes are unavailable even to admins', async () => {
+    for (const action of ['buy', 'cancel']) {
+      const res = await dispatch(app, {
+        method: 'POST',
+        url: '/api/membership/' + action,
+        headers: { authorization: 'Bearer valid.admin.token' },
+      });
+      assert.equal(res.status, 404);
+    }
+  });
+
+  it('blocks a customer from reading another user membership', async () => {
     const res = await dispatch(app, {
-      method: 'POST',
-      url: '/api/membership/buy',
+      method: 'GET',
+      url: '/api/membership/user/canonical_member',
       headers: { authorization: 'Bearer valid.customer.token' },
-      body: { userId: 'victim_user_456', membershipId: 'mem_1' },
     });
     assert.equal(res.status, 403);
-    assert.match(res.body.error, /Cannot buy membership for another user/);
+  });
+
+  it('returns canonical and legacy records with current eligibility and membership fields', async () => {
+    for (const id of ['canonical_member', 'legacy_member', 'expired_member']) {
+      const res = await dispatch(app, {
+        method: 'GET',
+        url: '/api/membership/user/' + id,
+        headers: { authorization: 'Bearer valid.admin.token' },
+      });
+      assert.equal(res.status, 200);
+      const [membership] = res.body;
+      assert.equal(membership.id, id);
+      assert.equal(membership.active, id !== 'expired_member');
+      assert.equal(membership.discountPercentage, id === 'expired_member' ? 0 : 12);
+      assert.equal(membership.uvm, 'test-uvm');
+      assert.equal(membership.membershipPaymentId, 'test-payment');
+      assert.equal(membership.email, undefined);
+    }
+  });
+
+  it('shows refund review to admins but hides it from the membership owner', async () => {
+    const url = '/api/membership/user/cust_normal_123';
+    const adminRes = await dispatch(app, {
+      method: 'GET', url, headers: { authorization: 'Bearer valid.admin.token' },
+    });
+    assert.equal(adminRes.status, 200);
+    assert.deepEqual(adminRes.body[0].refundReview, {
+      refundId: 'test-refund', paymentId: 'older-payment', matchesCurrentPayment: false,
+    });
+
+    const customerRes = await dispatch(app, {
+      method: 'GET', url, headers: { authorization: 'Bearer valid.customer.token' },
+    });
+    assert.equal(customerRes.status, 200);
+    assert.equal(customerRes.body[0].refundReview, null);
   });
 
   it('user-controlled role or isAdmin body fields cannot cause privilege escalation', async () => {
@@ -941,3 +1026,159 @@ describe('PHASE 2: Admin Login Contract Tests', () => {
   });
 });
 
+
+describe('Membership coupon administration', () => {
+  const { issueCoupons, listCoupons, disableCoupon, disableBatch } = require('../services/membershipCouponService');
+  const now = new Date('2026-12-09T10:00:00Z');
+
+  function couponDb(plan = { type: 'yearly', duration: 12, discountPercentage: 10 }) {
+    const records = new Map([['membership/plan', plan]]);
+    let sequence = 0;
+    const snapshot = (key) => ({
+      id: key.split('/').at(-1), exists: records.has(key), data: () => records.get(key),
+      ref: db.collection(key.slice(0, key.lastIndexOf('/'))).doc(key.split('/').at(-1)),
+    });
+    const db = {
+      records,
+      collection(name) {
+        let after = null;
+        let size;
+        let filter;
+        const query = {
+          doc(id = 'id' + ++sequence) {
+            const path = name + '/' + id;
+            return { id, path, collection: name => db.collection(path + '/' + name), get: async () => snapshot(path) };
+          },
+          orderBy() { return this; },
+          where(field, op, value) { filter = doc => doc.data()[field] === value; return this; },
+          limit(limit) { size = limit; return this; },
+          startAfter(cursor) { after = cursor.id; return this; },
+          async get() {
+            const all = [...records.keys()].filter(key => key.slice(0, key.lastIndexOf('/')) === name).map(snapshot).filter(filter ?? (() => true));
+            return { docs: all.slice(after ? all.findIndex(doc => doc.id === after) + 1 : 0).slice(0, size) };
+          },
+        };
+        return query;
+      },
+      async runTransaction(callback) {
+        const writes = [];
+        const result = await callback({
+          get: ref => ref.get(),
+          create: (ref, data) => writes.push(() => records.set(ref.path, data)),
+          set: (ref, data) => writes.push(() => records.set(ref.path, data)),
+          update: (ref, data) => writes.push(() => records.set(ref.path, { ...records.get(ref.path), ...data })),
+        });
+        writes.forEach(write => write());
+        return result;
+      },
+    };
+    return db;
+  }
+
+  it('restricts listing, issuance, and disabling to authenticated admins', async () => {
+    for (const [method, path] of [
+      ['GET', '/api/membership/coupons'],
+      ['POST', '/api/membership/coupons'],
+      ['POST', '/api/membership/coupons/id/disable'],
+      ['POST', '/api/membership/coupon-batches/id/disable'],
+    ]) {
+      assert.equal((await dispatch(app, { method, url: path })).status, 401);
+    }
+  });
+
+  it('issues codes once, stores only verification material, and lists numbered batches with pagination', async () => {
+    const db = couponDb();
+    const result = await issueCoupons(db, { planId: 'plan', quantity: 51 }, 'admin', now);
+    assert.equal(result.batchNumber, '001');
+    assert.equal(result.expiresAt.toISOString(), '2027-03-08T18:30:00.000Z');
+    assert.equal(result.codes.length, 51);
+    assert.ok(result.codes.every(code => /^[A-HJ-NP-Z2-9]{8}$/.test(code)));
+    const batch = [...db.records].find(([key]) => key.startsWith('membershipCouponBatches/'))[1];
+    assert.equal(batch.count, 51);
+    assert.equal(batch.batchNumber, '001');
+    const rows = [...db.records].filter(([key]) => key.includes('/membershipCoupons/'));
+    assert.equal(rows.length, 51);
+    assert.equal(new Set(rows.map(([, row]) => row.codeHash)).size, 51);
+    for (const [key, row] of rows) {
+      assert.match(row.codeHash, /^[a-f0-9]{64}$/);
+      assert.match(row.codeLast4, /^[A-HJ-NP-Z2-9]{4}$/);
+      assert.equal(row.singleUse, true);
+      assert.deepEqual(row.planTerms, { type: 'yearly', discountPercentage: 10 });
+      assert.equal(key.split('/').at(-1), row.codeHash);
+      assert.ok(result.codes.every(code => !JSON.stringify(row).includes(code)));
+    }
+    const first = await listCoupons(db, undefined, now);
+    assert.equal(first.items.length, 51);
+    assert.equal(first.items[0].codeHash, undefined);
+    assert.equal(first.items[0].encryptedCode, undefined);
+    assert.equal(first.items[0].code, result.codes[0]);
+    assert.equal(first.items[0].status, 'active');
+    assert.equal(first.items[0].batchNumber, '001');
+    assert.equal(first.nextCursor, null);
+    assert.equal([...db.records.keys()].filter(key => key.startsWith('membershipCouponLookup/')).length, 51);
+    assert.equal([...db.records.keys()].some(key => key.startsWith('users/')), false);
+    const next = await issueCoupons(db, { planId: 'plan', quantity: 1 }, 'admin', now);
+    assert.equal(next.batchNumber, '002');
+    const dated = await issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2026-12-12' }, 'admin', now);
+    assert.equal(dated.expiresAt.toISOString(), '2026-12-12T18:30:00.000Z');
+    assert.equal(dated.validThrough, '2026-12-12');
+    await assert.rejects(issueCoupons(db, { planId: 'plan', quantity: 1, validThrough: '2027-03-09' }, 'admin', now), { status: 400 });
+  });
+
+  it('rejects invalid quantities and creates no records for inactive plans', async () => {
+    const db = couponDb({ type: 'yearly', duration: 12, discountPercentage: 10, isActive: false });
+    await assert.rejects(issueCoupons(db, { planId: 'plan', quantity: 101 }, 'admin', now), { status: 400 });
+    await assert.rejects(issueCoupons(db, { planId: 'plan', quantity: 1 }, 'admin', now), { status: 404 });
+    assert.equal(db.records.size, 1);
+  });
+
+  it('disables only active coupons and reports expiry and redemption', async () => {
+    const db = couponDb();
+    db.records.set('membershipCouponBatches/legacy', { createdAt: now });
+    db.records.set('membershipCoupons/live', { batchId: 'legacy', status: 'active' });
+    db.records.set('membershipCoupons/expired', { batchId: 'legacy', status: 'active', expiresAt: now });
+    db.records.set('membershipCoupons/used', { batchId: 'legacy', status: 'redeemed', redeemedAt: now, redeemedByUid: 'member' });
+    await disableCoupon(db, 'live', 'admin', now);
+    await disableCoupon(db, 'live', 'admin', now);
+    await assert.rejects(disableCoupon(db, 'expired', 'admin', now), { status: 409 });
+    await assert.rejects(disableCoupon(db, 'used', 'admin', now), { status: 409 });
+    const { items } = await listCoupons(db, undefined, now);
+    assert.deepEqual(items.map(coupon => coupon.status), ['disabled', 'expired', 'redeemed']);
+    assert.equal(items[2].redeemedByUid, 'member');
+  });
+  it('disables an entire batch without changing redeemed, expired, or unrelated coupons', async () => {
+    const db = couponDb();
+    const root = 'membershipCouponBatches/';
+    db.records.set(root + 'one', { couponStorage: 'nested' });
+    db.records.set(root + 'two', { couponStorage: 'nested' });
+    const prefix = root + 'one/membershipCoupons/';
+    db.records.set(prefix + 'active', { status: 'active' });
+    db.records.set(prefix + 'redeemed', { status: 'redeemed' });
+    db.records.set(prefix + 'expired', { status: 'active', expiresAt: now });
+    const unrelated = root + 'two/membershipCoupons/active';
+    db.records.set(unrelated, { status: 'active' });
+    assert.equal(await disableBatch(db, 'one', 'admin', now), 1);
+    assert.equal(await disableBatch(db, 'one', 'admin', now), 0);
+    assert.equal(db.records.get(prefix + 'active').status, 'disabled');
+    assert.equal(db.records.get(prefix + 'redeemed').status, 'redeemed');
+    assert.equal(db.records.get(prefix + 'expired').status, 'active');
+    assert.equal(db.records.get(unrelated).status, 'active');
+  });
+
+  it('migrates a legacy batch once and disables only its nested coupon', async () => {
+    const { migrateBatch } = require('../scripts/nestMembershipCoupons');
+    const db = couponDb();
+    const hash = 'ab'.repeat(32);
+    db.records.set('membershipCouponBatches/legacy', { createdAt: now, batchNumber: '001' });
+    db.records.set('membershipCoupons/old-id', { batchId: 'legacy', codeHash: hash, status: 'active' });
+    assert.equal(await migrateBatch(db, 'legacy'), 1);
+    assert.equal(await migrateBatch(db, 'legacy'), 0);
+    assert.equal(db.records.get('membershipCoupons/old-id').status, 'migrated');
+    assert.deepEqual(db.records.get('membershipCouponLookup/' + hash), { batchId: 'legacy', couponId: 'old-id' });
+    await disableCoupon(db, 'old-id', 'admin', now);
+    const listed = await listCoupons(db, undefined, now);
+    assert.equal(listed.items.length, 1);
+    assert.equal(listed.items[0].status, 'disabled');
+  });
+
+});
