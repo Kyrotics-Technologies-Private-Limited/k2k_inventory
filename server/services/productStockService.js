@@ -1,17 +1,8 @@
 const { db } = require('../firebase/firebase-config');
+const { physicalVariantUnits } = require('./warehouseVariantMapping');
 
 const PRODUCTS = 'products';
 const LOW_STOCK_THRESHOLD = 5;
-
-function getVariantUnits(variantData) {
-  if (typeof variantData.units_in_stock === 'number') {
-    return variantData.units_in_stock;
-  }
-  if (typeof variantData.quantity === 'number') {
-    return variantData.quantity;
-  }
-  return 0;
-}
 
 function deriveStockStatusFromTotalUnits(totalUnits) {
   if (totalUnits <= 0) return 'out_of_stock';
@@ -20,7 +11,7 @@ function deriveStockStatusFromTotalUnits(totalUnits) {
 }
 
 function deriveStockStatusFromVariants(variantDataList) {
-  const total = variantDataList.reduce((sum, v) => sum + getVariantUnits(v), 0);
+  const total = variantDataList.reduce((sum, v) => sum + physicalVariantUnits(v), 0);
   return deriveStockStatusFromTotalUnits(total);
 }
 

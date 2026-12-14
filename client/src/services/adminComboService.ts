@@ -8,7 +8,7 @@ import {
   deleteDoc,
   query,
   orderBy,
-  runTransaction,
+  updateDoc,
   serverTimestamp,
 } from "firebase/firestore";
 
@@ -45,8 +45,7 @@ export interface ComboDocument {
     banner?: string;
   };
   pricing: ComboPricingInput;
-  units_in_stock: number;
-  inStock: boolean;
+  availableUnits: number;
   items: ComboItemInput[];
   status: "active" | "draft" | "hidden";
   categoryIds?: string[];
@@ -57,6 +56,8 @@ export interface ComboDocument {
   createdAt?: string;
   updatedAt?: string;
 }
+
+export type ComboInput = Omit<ComboDocument, "id" | "availableUnits">;
 
 export interface StockHistoryEntry {
   id: string;
@@ -82,16 +83,19 @@ const PRODUCTS_COLLECTION = "products";
  * Fetch all combos through the Inventory admin API
  */
 export async function getAllCombos(): Promise<ComboDocument[]> {
-  const { data: combos } = await api.get<(Partial<ComboDocument> & {
-    id: string;
-    title?: string;
-    comboPrice?: number;
-    kpMemberPrice?: number;
-    originalTotalPrice?: number;
-  })[]>("/admin/combos");
+  const [{ data: combos }, { data: availabilityData }] = await Promise.all([
+    api.get<(Partial<ComboDocument> & {
+      id: string;
+      title?: string;
+      comboPrice?: number;
+      kpMemberPrice?: number;
+      originalTotalPrice?: number;
+    })[]>("/admin/combos"),
+    api.get<{ availability: { id: string; units: number }[] }>("/admin/stock/combo-availability"),
+  ]);
+  const available = new Map(availabilityData.availability.map((entry) => [entry.id, entry.units]));
 
   return combos.map((data) => {
-    const units = typeof data.units_in_stock === "number" ? data.units_in_stock : 0;
     return {
       id: data.id,
       name: data.name || data.title || "",
@@ -106,8 +110,7 @@ export async function getAllCombos(): Promise<ComboDocument[]> {
         savingsAmount: data.pricing?.savingsAmount ?? 0,
         gstPercentage: data.pricing?.gstPercentage ?? 5,
       },
-      units_in_stock: units,
-      inStock: units > 0,
+      availableUnits: available.get(data.id) ?? 0,
       items: Array.isArray(data.items) ? data.items : [],
       status: data.status || "active",
       categoryIds: Array.isArray(data.categoryIds) ? data.categoryIds : ["combo-packs"],
@@ -170,12 +173,10 @@ export async function getProductsForPicker(): Promise<ProductSnapshot[]> {
 /**
  * Create a new Combo document in Firestore
  */
-export async function createCombo(input: Omit<ComboDocument, "id">): Promise<string> {
+export async function createCombo(input: ComboInput): Promise<string> {
   const combosRef = collection(db, COMBOS_COLLECTION);
   const newComboRef = doc(combosRef);
   const comboId = newComboRef.id;
-
-  const units = typeof input.units_in_stock === "number" ? input.units_in_stock : 0;
 
   const comboData: Record<string, any> = {
     title: input.name,
@@ -194,9 +195,6 @@ export async function createCombo(input: Omit<ComboDocument, "id">): Promise<str
       savingsAmount: Number(input.pricing.savingsAmount) || 0,
       gstPercentage: Number(input.pricing.gstPercentage) || 5,
     },
-    units_in_stock: units,
-    stockStatus: units <= 0 ? "out_of_stock" : units <= 5 ? "low_stock" : "in_stock",
-    inStock: units > 0,
     items: input.items || [],
     status: input.status || "active",
     categoryIds: input.categoryIds || ["combo-packs"],
@@ -215,114 +213,18 @@ export async function createCombo(input: Omit<ComboDocument, "id">): Promise<str
 
   await setDoc(newComboRef, comboData);
 
-  if (units > 0) {
-    const historyRef = doc(collection(db, COMBOS_COLLECTION, comboId, "stockHistory"));
-    await setDoc(historyRef, {
-      changeType: "manual_adjustment",
-      previousStock: 0,
-      changeQuantity: units,
-      newStock: units,
-      referenceId: "admin_initial_creation",
-      timestamp: serverTimestamp(),
-    });
-  }
-
   return comboId;
 }
 
-/**
- * Update an existing Combo document and log stock changes atomically
- */
-export async function updateCombo(
-  comboId: string,
-  input: Partial<ComboDocument>,
-  adminUid: string = "admin"
-): Promise<void> {
-  const comboRef = doc(db, COMBOS_COLLECTION, comboId);
-
-  await runTransaction(db, async (transaction) => {
-    const comboSnap = await transaction.get(comboRef);
-    if (!comboSnap.exists()) {
-      throw new Error("Combo document does not exist");
-    }
-
-    const currentData = comboSnap.data();
-    const currentUnits = typeof currentData.units_in_stock === "number" ? currentData.units_in_stock : 0;
-
-    let stockChanged = false;
-    let newUnits = currentUnits;
-
-    if (typeof input.units_in_stock === "number" && input.units_in_stock !== currentUnits) {
-      stockChanged = true;
-      newUnits = input.units_in_stock;
-    }
-
-    const updates: Record<string, any> = {
-      ...input,
-      ...(input.name ? { title: input.name } : {}),
-      ...(input.pricing?.comboPrice !== undefined ? { comboPrice: input.pricing.comboPrice } : {}),
-      ...(input.pricing?.kpMemberPrice !== undefined ? { kpMemberPrice: input.pricing.kpMemberPrice } : {}),
-      ...(input.pricing?.originalTotalPrice !== undefined ? { originalTotalPrice: input.pricing.originalTotalPrice } : {}),
-      updatedAt: serverTimestamp(),
-    };
-    delete updates.id;
-
-    if (stockChanged) {
-      updates.units_in_stock = newUnits;
-      updates.inStock = newUnits > 0;
-      updates.stockStatus = newUnits <= 0 ? "out_of_stock" : newUnits <= 5 ? "low_stock" : "in_stock";
-    }
-
-    transaction.update(comboRef, updates);
-
-    if (stockChanged) {
-      const historyRef = doc(collection(db, COMBOS_COLLECTION, comboId, "stockHistory"));
-      transaction.set(historyRef, {
-        changeType: "manual_adjustment",
-        previousStock: currentUnits,
-        changeQuantity: newUnits - currentUnits,
-        newStock: newUnits,
-        referenceId: adminUid,
-        timestamp: serverTimestamp(),
-      });
-    }
-  });
-}
-
-/**
- * Quick adjust stock quantity
- */
-export async function quickAdjustStock(
-  comboId: string,
-  delta: number,
-  reason: string = "Quick stock adjustment",
-  adminUid: string = "admin"
-): Promise<void> {
-  const comboRef = doc(db, COMBOS_COLLECTION, comboId);
-
-  await runTransaction(db, async (transaction) => {
-    const comboSnap = await transaction.get(comboRef);
-    if (!comboSnap.exists()) throw new Error("Combo document not found");
-
-    const currentUnits = comboSnap.data().units_in_stock || 0;
-    const newUnits = Math.max(0, currentUnits + delta);
-
-    transaction.update(comboRef, {
-      units_in_stock: newUnits,
-      inStock: newUnits > 0,
-      stockStatus: newUnits <= 0 ? "out_of_stock" : newUnits <= 5 ? "low_stock" : "in_stock",
-      updatedAt: serverTimestamp(),
-    });
-
-    const historyRef = doc(collection(db, COMBOS_COLLECTION, comboId, "stockHistory"));
-    transaction.set(historyRef, {
-      changeType: "manual_adjustment",
-      previousStock: currentUnits,
-      changeQuantity: delta,
-      newStock: newUnits,
-      referenceId: `${adminUid}:${reason}`,
-      timestamp: serverTimestamp(),
-    });
+/** Update combo details and composition. */
+export async function updateCombo(comboId: string, input: Partial<ComboInput>): Promise<void> {
+  await updateDoc(doc(db, COMBOS_COLLECTION, comboId), {
+    ...input,
+    ...(input.name ? { title: input.name } : {}),
+    ...(input.pricing?.comboPrice !== undefined ? { comboPrice: input.pricing.comboPrice } : {}),
+    ...(input.pricing?.kpMemberPrice !== undefined ? { kpMemberPrice: input.pricing.kpMemberPrice } : {}),
+    ...(input.pricing?.originalTotalPrice !== undefined ? { originalTotalPrice: input.pricing.originalTotalPrice } : {}),
+    updatedAt: serverTimestamp(),
   });
 }
 

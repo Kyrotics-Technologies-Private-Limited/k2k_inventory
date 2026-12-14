@@ -1409,6 +1409,8 @@ function RadioCards<T extends string>({ legend, name, options, value, onChange }
   );
 }
 
+const mustardSeedOption = "raw:mustard-seed";
+
 function ReceiptForm({ vendor, vendors, returnTo }: {
   vendor?: Vendor;
   vendors?: VendorSummary[];
@@ -1441,7 +1443,8 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
     productApi.getAllProducts()
       .then(list => {
         if (!active) return;
-        const sorted = [...list].sort((a, b) => a.name.localeCompare(b.name));
+        const sorted = list.filter(product => !/\bmust[au]rd[\s-]+(?:seeds?[\s-]+)?oil\b|\bmustard[\s-]+seeds?\s*$/i.test(product.name))
+          .sort((a, b) => a.name.localeCompare(b.name));
         setProducts(sorted);
         setProductsLoading(false);
       })
@@ -1484,6 +1487,7 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
       : 0;
   const balanceDue = Math.round(Math.max(0, totalCost - paidNum) * 100) / 100;
   const fieldControl = `${input} h-11`;
+  const isMustardSeed = selectedProductId === mustardSeedOption;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1493,8 +1497,8 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
       return;
     }
     const chosenProduct = products.find(item => item.id === selectedProductId);
-    if (!chosenProduct) {
-      setError("Select a product from the catalog.");
+    if (!isMustardSeed && !chosenProduct) {
+      setError("Select a procurement item.");
       return;
     }
     setBusy(true);
@@ -1504,10 +1508,10 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
       await api.post(procurementApiPath, {
         vendorId: selectedVendorId,
         receivedDate: procurementDate,
-        product: chosenProduct.name,
-        productId: chosenProduct.id,
+        product: isMustardSeed ? "Mustard Seed" : chosenProduct?.name,
+        productId: chosenProduct?.id,
         quantity: Number(quantity),
-        unit,
+        unit: isMustardSeed ? "kg" : unit,
         ratePerUnit: Number(ratePerUnit),
         transportationCost: Number(transportationCost || 0),
         gstMode,
@@ -1529,7 +1533,7 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
       <div className="lg:col-span-8">
         <Section
           title="Procurement Entry"
-          subtitle="Select vendor, catalog item, quantity, GST, and payment status"
+          subtitle="Select vendor, procurement item, quantity, GST, and payment status"
           icon={<ClipboardList className="h-4 w-4" />}
           accent="blue"
         >
@@ -1565,20 +1569,17 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
               name="productId"
               value={selectedProductId}
               onChange={event => setSelectedProductId(event.target.value)}
-              disabled={productsLoading || products.length === 0}
               required
             >
               <option value="" disabled>
-                {productsLoading
-                  ? "Loading products…"
-                  : products.length === 0
-                    ? "No catalog products found"
-                    : "Select a product"}
+                Select an item
               </option>
+              <option value={mustardSeedOption}>Mustard Seed</option>
               {products.map(product => (
                 <option key={product.id} value={product.id}>{product.name}</option>
               ))}
             </select>
+            {productsLoading && <p className="mt-1 text-xs text-slate-500">Loading catalog products…</p>}
             {productsError && <p className="mt-1 text-xs text-rose-600">{productsError}</p>}
           </Field>
 
@@ -1601,7 +1602,8 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
             <select
               className={fieldControl}
               name="unit"
-              value={unit}
+              value={isMustardSeed ? "kg" : unit}
+              disabled={isMustardSeed}
               onChange={event => setUnit(event.target.value)}
               required
             >

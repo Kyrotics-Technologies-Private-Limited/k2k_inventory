@@ -92,6 +92,7 @@ export interface Order {
   updatedAt?: any;
   placedDate?: string;
   processingDate?: string;
+  warehouseRestockReviewRequired?: boolean;
   shippedDate?: string;
   deliveredDate?: string;
   cancelledDate?: string;

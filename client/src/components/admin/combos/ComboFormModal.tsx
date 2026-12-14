@@ -12,7 +12,7 @@ import {
   XMarkIcon,
   TrashIcon,
 } from "@heroicons/react/24/outline";
-import type { ComboDocument, ComboItemInput, ProductSnapshot } from "../../../services/adminComboService";
+import type { ComboDocument, ComboInput, ComboItemInput, ProductSnapshot } from "../../../services/adminComboService";
 import type { Category } from "../../../services/api/categoryApi";
 import { productApi } from "../../../services/api/productApi";
 
@@ -23,7 +23,7 @@ export interface ComboFormModalProps {
   selectedCombo: ComboDocument | null;
   productsList: ProductSnapshot[];
   categories: Category[];
-  onSubmit: (formData: Omit<ComboDocument, "id">) => Promise<void>;
+  onSubmit: (formData: ComboInput) => Promise<void>;
   formLoading: boolean;
 }
 
@@ -74,7 +74,6 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
   const [kpMemberPrice, setKpMemberPrice] = useState<number | "">("");
   const [originalTotalPrice, setOriginalTotalPrice] = useState<number>(0);
   const [gstPercentage, setGstPercentage] = useState<number>(5);
-  const [unitsInStock, setUnitsInStock] = useState<number>(10);
 
   // Constituent Items
   const [items, setItems] = useState<ComboItemInput[]>([]);
@@ -132,7 +131,6 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
       setKpMemberPrice(selectedCombo.pricing?.kpMemberPrice ?? "");
       setOriginalTotalPrice(selectedCombo.pricing?.originalTotalPrice ?? 0);
       setGstPercentage(selectedCombo.pricing?.gstPercentage ?? 5);
-      setUnitsInStock(selectedCombo.units_in_stock ?? 0);
 
       setItems(
         selectedCombo.items && selectedCombo.items.length > 0
@@ -164,7 +162,6 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
       setKpMemberPrice("");
       setOriginalTotalPrice(0);
       setGstPercentage(5);
-      setUnitsInStock(10);
 
       setItems([createEmptyRow()]);
 
@@ -327,7 +324,7 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
     const validItems = items.filter((it) => it.productId);
     const finalName = name.trim() || "Untitled Combo";
 
-    const payload: Omit<ComboDocument, "id"> = {
+    const payload: ComboInput = {
       name: finalName,
       slug: slug || `${finalName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")}-${Date.now()}`,
       description,
@@ -344,8 +341,6 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
         savingsAmount: Math.max((Number(originalTotalPrice) || 0) - (Number(comboPrice) || 0), 0),
         gstPercentage: Number(gstPercentage) || 5,
       },
-      units_in_stock: Number(unitsInStock) || 0,
-      inStock: (Number(unitsInStock) || 0) > 0,
       items: validItems,
       status,
       categoryIds,
@@ -720,21 +715,9 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
 
                         <div className="bg-white border border-gray-200 rounded-lg p-4 space-y-3">
                           <h3 className="text-xs font-bold text-gray-800 uppercase tracking-wider">
-                            Physical Inventory & Tax
+                            Tax
                           </h3>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-xs font-bold text-gray-800 mb-1">
-                                Dedicated Stock Units (`units_in_stock`)
-                              </label>
-                              <input
-                                type="number"
-                                min="0"
-                                value={unitsInStock}
-                                onChange={(e) => setUnitsInStock(Number(e.target.value))}
-                                className="w-full px-3 py-2 border-2 border-blue-500 rounded-md text-sm font-bold text-gray-900 bg-blue-50/20"
-                              />
-                            </div>
                             <div>
                               <label className={labelClass}>GST Percentage (%)</label>
                               <select
@@ -1168,7 +1151,7 @@ export const ComboFormModal: React.FC<ComboFormModalProps> = ({
                   <div className="shrink-0 border-t border-gray-200 bg-white px-5 py-3 flex items-center justify-between gap-3">
                     <p className="hidden sm:block text-xs text-gray-500">
                       {activeTab === "basics" && "Combo basics, ranking & categorization"}
-                      {activeTab === "pricing" && "Combo MRP, K2K membership discounts & stock"}
+                      {activeTab === "pricing" && "Combo MRP and K2K membership discounts"}
                       {activeTab === "items" && "Select constituent product variants"}
                       {activeTab === "media" && "Feature images & gallery banners"}
                       {activeTab === "badges" && "Product badges & health certifications"}

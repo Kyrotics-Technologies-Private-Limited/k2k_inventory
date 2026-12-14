@@ -21,6 +21,7 @@ import ProductAnalysis from "./pages/admin/ProductAnalysis";
 import Reports from "./pages/admin/Reports";
 import CategoryManagement from "./pages/admin/CategoryManagement";
 import AdminCombos from "./pages/admin/AdminCombos";
+import StockManagement from "./pages/admin/StockManagement";
 import {
   VendorDirectory, VendorProfile, VendorEditor, VendorReceiptEditor, ProcurementDirectory, ProcurementEditor,
 } from "./pages/admin/AdminVendors";
@@ -154,6 +155,7 @@ function App() {
           {/* Procurements */}
           <Route path="procurements" element={<ProcurementDirectory />} />
           <Route path="procurements/new" element={<ProcurementEditor />} />
+          <Route path="stock-management" element={<StockManagement />} />
 
           {/* Orders */}
           <Route

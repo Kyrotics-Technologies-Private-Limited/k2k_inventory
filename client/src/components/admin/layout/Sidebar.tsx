@@ -16,6 +16,7 @@ import {
   FiLayers,
   FiTruck,
   FiClipboard,
+  FiArchive,
 } from "react-icons/fi";
 import { useAdmin } from "../../../context/AdminContext";
 
@@ -83,6 +84,11 @@ const Sidebar = () => {
       path: "/admin/procurements",
       icon: <FiClipboard size={20} />,
       name: "Procurements",
+    },
+    {
+      path: "/admin/stock-management",
+      icon: <FiArchive size={20} />,
+      name: "Stock Management",
     },
     {
       path: "/admin/orders",

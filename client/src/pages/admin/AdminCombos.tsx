@@ -5,7 +5,6 @@ import {
   Edit2,
   Trash2,
   History,
-  TrendingUp,
   AlertTriangle,
   CheckCircle,
   Search,
@@ -18,12 +17,12 @@ import {
   createCombo,
   updateCombo,
   deleteCombo,
-  quickAdjustStock,
   getComboStockHistory,
   getProductsForPicker,
 } from "../../services/adminComboService";
 import type {
   ComboDocument,
+  ComboInput,
   StockHistoryEntry,
   ProductSnapshot,
 } from "../../services/adminComboService";
@@ -48,9 +47,6 @@ export const AdminCombos: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [historyDrawerCombo, setHistoryDrawerCombo] = useState<ComboDocument | null>(null);
   const [stockHistory, setStockHistory] = useState<StockHistoryEntry[]>([]);
-  const [quickAdjustCombo, setQuickAdjustCombo] = useState<ComboDocument | null>(null);
-  const [quickDelta, setQuickDelta] = useState<number>(5);
-  const [quickReason, setQuickReason] = useState<string>("Restock batch");
 
   const loadData = async () => {
     try {
@@ -80,8 +76,7 @@ export const AdminCombos: React.FC = () => {
   const standardCombosList = combos.filter((c) => !c.isSample);
   const totalCombos = standardCombosList.length;
   const activeCombos = standardCombosList.filter((c) => c.status === "active").length;
-  const outOfStockCount = standardCombosList.filter((c) => c.units_in_stock <= 0).length;
-  const totalInventoryUnits = standardCombosList.reduce((acc, c) => acc + c.units_in_stock, 0);
+  const outOfStockCount = standardCombosList.filter((c) => c.availableUnits <= 0).length;
   const sampleCombosCount = combos.filter((c) => Boolean(c.isSample)).length;
 
   const openModal = (combo?: ComboDocument) => {
@@ -89,7 +84,7 @@ export const AdminCombos: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleFormSubmit = async (payload: Omit<ComboDocument, "id">) => {
+  const handleFormSubmit = async (payload: ComboInput) => {
     setFormLoading(true);
     try {
       if (selectedCombo) {
@@ -104,17 +99,6 @@ export const AdminCombos: React.FC = () => {
       alert("Failed to save combo offer.");
     } finally {
       setFormLoading(false);
-    }
-  };
-
-  const handleQuickAdjustSubmit = async () => {
-    if (!quickAdjustCombo) return;
-    try {
-      await quickAdjustStock(quickAdjustCombo.id, quickDelta, quickReason);
-      setQuickAdjustCombo(null);
-      loadData();
-    } catch (err) {
-      console.error("Error adjusting stock:", err);
     }
   };
 
@@ -138,7 +122,7 @@ export const AdminCombos: React.FC = () => {
     const matchesSearch = c.name.toLowerCase().includes(searchQuery.toLowerCase());
     if (statusFilter === "active") return matchesSearch && c.status === "active" && !c.isSample;
     if (statusFilter === "draft") return matchesSearch && c.status === "draft" && !c.isSample;
-    if (statusFilter === "out_of_stock") return matchesSearch && c.units_in_stock <= 0 && !c.isSample;
+    if (statusFilter === "out_of_stock") return matchesSearch && c.availableUnits <= 0 && !c.isSample;
     if (statusFilter === "sample") return matchesSearch && Boolean(c.isSample);
     return matchesSearch;
   });
@@ -147,8 +131,8 @@ export const AdminCombos: React.FC = () => {
     <div className="p-6 bg-gray-50 min-h-screen text-gray-800 space-y-6">
       {/* Shared Page Header */}
       <PageHeader
-        title="Combo Inventory Manager"
-        description="Manage bundled physical inventory stocks, dual KP pricing, and audit trails."
+        title="Combos"
+        description="Manage offers and view availability based on their included variants."
         actions={
           <button
             onClick={() => openModal()}
@@ -160,7 +144,7 @@ export const AdminCombos: React.FC = () => {
       />
 
       {/* Metrics Dashboard Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white rounded-lg border border-gray-200 p-5 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Total Combos</span>
@@ -188,16 +172,6 @@ export const AdminCombos: React.FC = () => {
           </div>
           <div className="w-11 h-11 bg-amber-50 text-amber-600 rounded-lg flex items-center justify-center shrink-0">
             <AlertTriangle className="w-6 h-6" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-lg border border-gray-200 p-5 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Total Stock Units</span>
-            <p className="text-2xl font-bold text-gray-900 mt-1">{totalInventoryUnits.toLocaleString()}</p>
-          </div>
-          <div className="w-11 h-11 bg-purple-50 text-purple-600 rounded-lg flex items-center justify-center shrink-0">
-            <TrendingUp className="w-6 h-6" />
           </div>
         </div>
 
@@ -300,8 +274,8 @@ export const AdminCombos: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-gray-200 bg-white">
                       {items.map((combo) => {
-                        const isOutOfStock = combo.units_in_stock <= 0;
-                        const isLowStock = combo.units_in_stock > 0 && combo.units_in_stock <= 5;
+                        const isOutOfStock = combo.availableUnits <= 0;
+                        const isLowStock = combo.availableUnits > 0 && combo.availableUnits <= 5;
                         const mrp = combo.pricing.originalTotalPrice || combo.pricing.comboPrice || 0;
                         const regularPrice = combo.pricing.comboPrice || 0;
                         const memberPrice = combo.pricing.kpMemberPrice ?? regularPrice;
@@ -334,7 +308,7 @@ export const AdminCombos: React.FC = () => {
                                     )}
                                   </div>
                                   <div className="text-xs text-gray-500">
-                                    {combo.items.length} Included Component Items
+                                    {combo.items.map(item => `${item.quantity} × ${item.productName} ${item.variantName}`).join(", ")}
                                   </div>
                                 </div>
                               </div>
@@ -350,14 +324,9 @@ export const AdminCombos: React.FC = () => {
                                         : "bg-emerald-100 text-emerald-800"
                                     }`}
                                 >
-                                  {combo.units_in_stock} Units
+                                  {combo.availableUnits} available
                                 </span>
-                                <button
-                                  onClick={() => setQuickAdjustCombo(combo)}
-                                  className="text-xs bg-gray-100 hover:bg-gray-200 border border-gray-300 px-2 py-0.5 rounded text-gray-700 font-medium cursor-pointer"
-                                >
-                                  Adjust
-                                </button>
+
                               </div>
                             </td>
 
@@ -394,7 +363,7 @@ export const AdminCombos: React.FC = () => {
                               <div className="flex items-center justify-end gap-2">
                                 <button
                                   onClick={() => openStockHistory(combo)}
-                                  title="View Audit Trail"
+                                  title="View historical stock entries"
                                   className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors"
                                 >
                                   <History className="w-4 h-4" />
@@ -457,52 +426,6 @@ export const AdminCombos: React.FC = () => {
         onSubmit={handleFormSubmit}
         formLoading={formLoading}
       />
-
-      {/* Quick Adjust Stock Modal */}
-      {quickAdjustCombo && (
-        <div className="fixed inset-0 bg-gray-800/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white border border-gray-200 rounded-xl p-6 w-full max-w-sm shadow-xl text-gray-900">
-            <h3 className="font-bold text-base mb-1 text-gray-800">Adjust Inventory Stock</h3>
-            <p className="text-xs text-gray-500 mb-4">{quickAdjustCombo.name}</p>
-
-            <div className="flex flex-wrap items-center gap-2 mb-4">
-              {[-5, -1, 1, 5, 10, 25].map((d) => (
-                <button
-                  key={d}
-                  onClick={() => setQuickDelta(d)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${quickDelta === d ? "bg-blue-600 text-white" : "bg-gray-100 hover:bg-gray-200 text-gray-700"
-                    }`}
-                >
-                  {d > 0 ? `+${d}` : d}
-                </button>
-              ))}
-            </div>
-
-            <input
-              type="text"
-              placeholder="Reason (e.g., Weekly Restock)"
-              value={quickReason}
-              onChange={(e) => setQuickReason(e.target.value)}
-              className="w-full bg-white border border-gray-300 rounded-md p-2 text-xs text-gray-900 mb-4 focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-            />
-
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setQuickAdjustCombo(null)}
-                className="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded-md font-medium"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleQuickAdjustSubmit}
-                className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-md text-xs transition-colors"
-              >
-                Apply Adjustment
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Stock History Audit Drawer */}
       {historyDrawerCombo && (

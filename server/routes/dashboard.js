@@ -3,6 +3,7 @@ const router = express.Router();
 const admin = require("firebase-admin");
 const firebaseAuth = require("../middleware/firebaseAuth");
 const requireAdmin = require("../middleware/requireAdmin");
+const { physicalVariantUnits } = require("../services/warehouseVariantMapping");
 
 const db = admin.firestore();
 
@@ -241,7 +242,7 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
         if (variant.productId === productDoc.id) {
           // accumulate total stock per product
           if (typeof variant.units_in_stock === 'number') {
-            productTotalStock[productDoc.id] = (productTotalStock[productDoc.id] || 0) + variant.units_in_stock;
+            productTotalStock[productDoc.id] = (productTotalStock[productDoc.id] || 0) + physicalVariantUnits(variant);
           }
           // Consider out of stock if units_in_stock is 0 or falsy
           if (variant.units_in_stock === 0 || variant.units_in_stock === undefined || variant.units_in_stock === null) {
@@ -374,7 +375,7 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
       let totalStock = 0;
       allVariants.forEach((variant, vId) => {
         if (variant.productId === productId) {
-          const stock = typeof variant.units_in_stock === 'number' ? variant.units_in_stock : 0;
+          const stock = typeof variant.units_in_stock === 'number' ? physicalVariantUnits(variant) : 0;
           totalStock += stock;
           variants.push({
             id: vId,

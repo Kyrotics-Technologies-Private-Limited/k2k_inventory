@@ -1,4 +1,5 @@
 const { db } = require('../firebase/firebase-config');
+const { getWarehouseMapping } = require('../services/warehouseVariantMapping');
 
 // Create Variant
 exports.createVariant = async (req, res) => {
@@ -45,6 +46,7 @@ exports.createVariant = async (req, res) => {
 
     const inStock = units > 0;
     const { id, productId: _pId, ...dataToSave } = variantData;
+    delete dataToSave.warehouseStock;
 
     const variantRef = await productRef.collection('variants').add({
       ...dataToSave,
@@ -182,6 +184,15 @@ exports.updateVariant = async (req, res) => {
     }
 
     const { id, productId: _pId, ...fieldsToUpdate } = updateData;
+    delete fieldsToUpdate.warehouseStock;
+    if (getWarehouseMapping(productId, variantId)) {
+      if (['units_in_stock', 'inStock', 'stockStatus', 'quantity'].some(key => key in fieldsToUpdate)) {
+        return res.status(409).json({ error: 'Update this variant’s stock through Stock Management.' });
+      }
+      if (fieldsToUpdate.weight !== undefined && fieldsToUpdate.weight !== existingDoc.data().weight) {
+        return res.status(409).json({ error: 'The package size is linked to warehouse stock.' });
+      }
+    }
 
     // Validate units_in_stock only if explicitly provided; do not reset stock if omitted
     if (fieldsToUpdate.units_in_stock !== undefined) {
@@ -236,6 +247,9 @@ exports.updateVariant = async (req, res) => {
 exports.deleteVariant = async (req, res) => {
   try {
     const { productId, variantId } = req.params;
+    if (getWarehouseMapping(productId, variantId)) {
+      return res.status(409).json({ error: 'This variant is linked to warehouse stock.' });
+    }
 
     const variantRef = db
       .collection('products')
