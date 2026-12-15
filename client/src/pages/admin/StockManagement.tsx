@@ -279,10 +279,6 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
           {source?.orderId && <Link to={`/admin/orders/${source.orderId}`} className="block text-xs font-medium text-blue-700 hover:underline">
             View order
           </Link>}
-          {details.receivedKg !== undefined && <span className="block text-xs text-slate-600">{numberFormat.format(details.receivedKg)} kg received</span>}
-          {movement.type === "receipt" && details.conversion && <span className="block text-xs text-slate-600">
-            {formatQuantity(details.conversion.millilitres, "mL")} {details.conversion.method === "measured" ? "measured" : "converted"}
-          </span>}
           {details.oilGrams !== undefined && <span className="block text-xs text-slate-600">
             {formatQuantity(details.oilGrams, "g")} oil produced
           </span>}
@@ -363,7 +359,9 @@ export default function StockManagement() {
     }
   }
 
-  const visibleMovements = movements.filter(movement => movement.changes.some(change => pipeline.items.includes(change.item)));
+  const visibleMovements = movements.filter(
+    movement => movement.type !== "receipt" && movement.changes.some(change => pipeline.items.includes(change.item)),
+  );
   const latestProductionLot = visibleMovements
     .filter(movement => movement.type === "production" && movement.details.seedGrams !== undefined)
     .reduce<StockMovement | null>((latest, movement) => {
@@ -442,27 +440,27 @@ export default function StockManagement() {
         <>
           {isGhee ? (
             <div aria-label="Ghee warehouse balances" className="space-y-4">
-              <section aria-labelledby="ghee-flow-heading" className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <section aria-labelledby="ghee-flow-heading" className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <h2 id="ghee-flow-heading" className="text-sm font-bold uppercase tracking-wider text-amber-950">
-                      Ghee Stock Flow
+                      Ghee Stock Balances
                     </h2>
                     <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
                       Live Balances
                     </span>
                   </div>
                   <span className="text-xs font-medium text-slate-500">
-                    Unpackaged (kg) → Unpackaged (L) → Packed Bottles
+                    Current warehouse inventory by stock item
                   </span>
                 </div>
 
-                <div className="mt-4">
+                <div>
                   <div className="mb-2 flex items-center gap-2">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-amber-900">Unpackaged Ghee</h3>
                     <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">Bulk Stock</span>
                   </div>
-                  <dl className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_2.5rem_minmax(0,1fr)] sm:items-center sm:gap-x-0">
+                  <dl className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_2.25rem_minmax(0,1fr)] sm:items-center sm:gap-x-0">
                     <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-orange-200 border-l-4 border-l-orange-500 bg-orange-50/50 p-4 shadow-xs">
                       <div>
                         <dt className="flex flex-wrap items-center gap-2 text-sm font-semibold text-orange-950">
@@ -484,14 +482,16 @@ export default function StockManagement() {
                     </div>
 
                     <div aria-hidden="true" className="flex items-center justify-center gap-1.5 text-xs font-semibold text-amber-700 sm:hidden">
-                      <ArrowDown size={15} /> Converts to litres
+                      <ArrowDown size={15} /> Equivalent bulk volume in litres
                     </div>
 
-                    <div aria-hidden="true" className="hidden items-center sm:flex">
-                      <span className="flex-1 border-t-2 border-slate-300" />
-                      <svg width="8" height="12" viewBox="0 0 8 12" className="shrink-0 text-amber-500">
-                        <path d="M0 1 L7 6 L0 11 Z" fill="currentColor" />
-                      </svg>
+                    <div aria-hidden="true" className="hidden items-center justify-center sm:flex">
+                      <span
+                        title="Equivalent volume of the same unpackaged ghee stock"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-slate-200 bg-slate-50 text-xs font-bold text-slate-500"
+                      >
+                        =
+                      </span>
                     </div>
 
                     <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50/50 p-4 shadow-xs">
@@ -511,30 +511,10 @@ export default function StockManagement() {
                     </div>
                   </dl>
 
-                  <div aria-hidden="true" className="my-2 flex items-center justify-center gap-1.5 text-xs font-semibold text-indigo-700 sm:hidden">
-                    <ArrowDown size={15} /> Packs into retail bottles
-                  </div>
+                </div>
 
-                  <div aria-hidden="true" className="relative hidden h-20 sm:block">
-                    <span className="absolute left-[76%] top-0 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-amber-500" />
-                    <span className="absolute left-[76%] top-0 h-7 -translate-x-1/2 border-l-2 border-slate-300" />
-                    <span className="absolute bottom-1.5 left-[16.1%] right-[16.1%] top-7 rounded-t-xl border-l-2 border-r-2 border-t-2 border-slate-300" />
-                    <span className="absolute bottom-1.5 left-1/2 top-7 -translate-x-1/2 border-l-2 border-slate-300" />
-                    <span className="absolute left-1/2 top-7 z-10 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-indigo-200 bg-indigo-50 px-3 py-0.5 text-[11px] font-bold uppercase tracking-wider text-indigo-800">
-                      Packed Ghee · Retail Bottles
-                    </span>
-                    <svg width="12" height="8" viewBox="0 0 12 8" className="absolute bottom-0 left-[16.1%] -translate-x-1/2 text-sky-500">
-                      <path d="M1 0 H11 L6 7 Z" fill="currentColor" />
-                    </svg>
-                    <svg width="12" height="8" viewBox="0 0 12 8" className="absolute bottom-0 left-1/2 -translate-x-1/2 text-indigo-500">
-                      <path d="M1 0 H11 L6 7 Z" fill="currentColor" />
-                    </svg>
-                    <svg width="12" height="8" viewBox="0 0 12 8" className="absolute bottom-0 left-[83.9%] -translate-x-1/2 text-emerald-500">
-                      <path d="M1 0 H11 L6 7 Z" fill="currentColor" />
-                    </svg>
-                  </div>
-
-                  <div className="mb-2 flex items-center gap-2 sm:hidden">
+                <div>
+                  <div className="mb-2 flex items-center gap-2">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-950">Packed Ghee</h3>
                     <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">Retail Bottles</span>
                   </div>
