@@ -12,7 +12,6 @@ import {
 import api from "../../services/api/api";
 import * as XLSX from "xlsx";
 import { saveAs } from "file-saver";
-import { membershipApi } from "../../services/api/membershipApi";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
 
@@ -21,6 +20,8 @@ interface Customer {
   name: string;
   email: string;
   phone: string;
+  authMissing?: boolean;
+  historicalProfileIds: string[];
   joinDate: string;
   orders: number;
   totalSpent: number;
@@ -60,58 +61,45 @@ const CustomersManagement: React.FC = () => {
       setLoading(true);
       try {
         // Use absolute backend URL in dev if needed
-        const apiUrl = "/admin/users";
+        const apiUrl = "/admin/users?view=customers";
         const res = await api.get(apiUrl);
         if (!Array.isArray(res.data)) {
           throw new Error("API did not return an array of users");
         }
 
-        // Fetch membership data for each user
-        const usersWithMemberships: Customer[] = await Promise.all(
-          res.data.map(async (user: any) => {
-            try {
-              const userMemberships = await membershipApi.getUserMemberships(user.uid || user.id);
-
-              const activeMembership = userMemberships.find(m => m.active && m.membershipEnd);
-
-              return {
-                id: user.uid || user.id,
-                name: user.name || user.displayName || "",
-                email: user.email || "",
-                phone: user.phone || user.phoneNumber || "",
-                joinDate: user.joinDate || new Date().toISOString(),
-                orders: user.ordersCount || 0,
-                totalSpent: user.totalSpent || 0,
-                lastOrder: user.lastOrder || null,
-                status: user.status || "active",
-                location: user.location || "",
-                membership: activeMembership?.membershipEnd ? {
-                  type: activeMembership.membershipType || "Kishan Parivar Member",
-                  active: true,
-                  expiresAt: new Date(activeMembership.membershipEnd),
-                  discountPercentage: activeMembership.discountPercentage,
-                } : undefined
-
-              };
-            } catch (error) {
-              console.error(`Failed to fetch membership for user ${user.uid}:`, error);
-              return {
-                id: user.uid || user.id,
-                name: user.name || user.displayName || "",
-                email: user.email || "",
-                phone: user.phone || user.phoneNumber || "",
-                joinDate: user.joinDate || new Date().toISOString(),
-                orders: user.ordersCount || 0,
-                totalSpent: user.totalSpent || 0,
-                lastOrder: user.lastOrder || null,
-                status: user.status || "active",
-                location: user.location || "",
-                membership: undefined
-              };
-            }
-          })
-        );
-
+        // Older API instances may still return archived profiles in the list.
+        const ids = new Set(res.data.map(user => user.id));
+        const history = new Map<string, string[]>();
+        const visible = res.data.filter(user => {
+          const parent = user.adminArchivedUnder;
+          if (!parent || parent === user.id || !ids.has(parent) || user.authMissing === false) return true;
+          history.set(parent, [...(history.get(parent) || []), user.id]);
+          return false;
+        });
+        const usersWithMemberships: Customer[] = visible.map((user: any) => {
+          const expiresAt = new Date(user.membershipEndISO);
+          const active = (user.isMember ?? user.isKpMember) === true && expiresAt.getTime() > Date.now();
+          const discount = user.discountPercentage;
+          return {
+            id: user.id,
+            name: user.name || "Profile incomplete",
+            email: user.email || "",
+            phone: user.phone || "",
+            authMissing: user.authMissing,
+            historicalProfileIds: [...new Set<string>([...(user.historicalProfileIds || []), ...(history.get(user.id) || [])])],
+            joinDate: user.joinDate,
+            orders: user.ordersCount || 0,
+            totalSpent: user.totalSpent || 0,
+            lastOrder: user.lastOrder || null,
+            status: user.status || "active",
+            location: user.location || "",
+            membership: active ? {
+              type: user.membershipType || "Kishan Parivar Member",
+              active, expiresAt,
+              discountPercentage: Number.isFinite(discount) && discount >= 0 && discount <= 100 ? discount : 0,
+            } : undefined,
+          };
+        });
 
         setCustomers(usersWithMemberships);
       } catch (error) {
@@ -130,6 +118,8 @@ const CustomersManagement: React.FC = () => {
     new Date(b.joinDate).getTime() - new Date(a.joinDate).getTime()
   );
 
+  const phoneQuery = searchTerm.replace(/[\s()-]/g, "");
+  const localPhone = phoneQuery.match(/^(?:\+?91|0)?([6-9]\d{9})$/)?.[1];
   const filteredCustomers = sortedCustomers.filter((customer) => {
     // Apply revenue filter - only show customers who have placed orders and spent money
     const revenueMatch = !revenueFilter || (customer.orders > 0 && customer.totalSpent > 0);
@@ -137,7 +127,7 @@ const CustomersManagement: React.FC = () => {
     const matchesSearch =
       customer.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
       customer.email.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      customer.phone.includes(searchTerm);
+      (localPhone ? customer.phone === "+91" + localPhone : customer.phone.includes(phoneQuery));
     const matchesStatus =
       statusFilter === "all" || customer.status === statusFilter;
     const matchesMembership =
@@ -384,8 +374,16 @@ const CustomersManagement: React.FC = () => {
                               {customer.name}
                             </div>
                             <div className="text-sm text-gray-500">
-                              {customer.location}
+                              {customer.authMissing ? "No linked Firebase account" : customer.location}
                             </div>
+                            {customer.historicalProfileIds.map((id, index) => (
+                              <button key={id} type="button"
+                                className="block text-xs text-blue-600 hover:underline"
+                                onClick={() => viewCustomerDetails(id)}>
+                                View previous profile &amp; orders
+                                {customer.historicalProfileIds.length > 1 && ` (${index + 1})`}
+                              </button>
+                            ))}
                           </div>
                         </div>
                       </div>
@@ -402,7 +400,7 @@ const CustomersManagement: React.FC = () => {
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
                       <div className="text-sm text-gray-500">
-                        {new Date(customer.joinDate).toLocaleDateString()}
+                        {customer.joinDate ? new Date(customer.joinDate).toLocaleDateString() : "Unavailable"}
                       </div>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">

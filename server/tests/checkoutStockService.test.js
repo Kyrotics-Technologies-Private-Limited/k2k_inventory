@@ -69,6 +69,7 @@ function variant(productId, variantId, quantity) {
 
 beforeEach(() => {
   records.clear();
+  records.set('users/customer', { name: 'Owner', phone: '+15555550123' });
   for (const [id, quantity] of [['1L', 10], ['2L', 5], ['3L', 3]]) variant('oil', id, quantity);
   variant('ghee', '250', 3);
   variant('tea', 'regular', 4);
@@ -90,7 +91,7 @@ async function request(controller, body, params = {}) {
     status(code) { this.code = code; return this; },
     json(data) { this.data = data; return this; },
   };
-  await controller({ user: { uid: 'customer' }, body, params }, response);
+  await controller({ user: { uid: 'customer', claims: { phone_number: '+15555550123' } }, body, params }, response);
   return response;
 }
 
@@ -158,4 +159,92 @@ test('an admin return restores every line once, including ordinary variants', as
   }
   assert.equal(records.get('stockBalances/mustardOil1L').quantity, 10);
   assert.equal(records.get('products/tea/variants/regular').units_in_stock, 4);
+});
+
+test('direct order creation requires a complete account before stock changes', async () => {
+  for (const profile of [undefined, { name: '  ' }, { name: 'Owner', phone: '+15555550124' }]) {
+    records.set('users/customer', profile);
+    const response = await request(createOrder, { items: [oil('3L')], address: { name: 'Recipient' } });
+    assert.equal(response.code, 400);
+    assert.equal(response.data.code, 'profile_incomplete');
+    assert.equal(records.get('stockBalances/mustardOil1L').quantity, 10);
+  }
+});
+
+test('profile joins batch distinct owners and never infer the account from shipping', async () => {
+  const { account, profilesForOrders, verifiedPhones } = require('../services/customerIdentity');
+  const rows = [{ userId: 'customer', address: { name: 'Recipient' } }, { user_id: 'customer' }, { userId: 'missing' }];
+  const profiles = await profilesForOrders({
+    collection: db.collection,
+    getAll: async (...args) => {
+      assert.deepEqual(args.pop(), { fieldMask: ['name'] });
+      assert.equal(args.length, 2);
+      return args.map(ref => ({ id: ref.id, data: () => records.get(ref.path) }));
+    },
+  }, rows);
+  const phones = await verifiedPhones({ getUsers: async () => ({
+    users: [{ uid: 'customer', phoneNumber: '+15555550123' }],
+  }) }, ['customer']);
+  assert.equal(account(profiles.get('customer'), phones.get('customer')).name, 'Owner');
+  assert.equal(account(profiles.get('missing')).name, 'Profile missing');
+  assert.equal(account({ name: '   ' }).name, 'Profile incomplete');
+  assert.equal(account({ name: 'Owner', phone: 'untrusted' }).phone, null);
+  assert.equal(rows[0].address.name, 'Recipient');
+});
+
+test('missing profile returns mixed order history without borrowing delivery identity', async t => {
+  const { auth } = require('../firebase/firebase-config');
+  const { getCustomerWithOrders } = require('../controllers/adminController');
+  const collection = db.collection;
+  t.mock.method(auth, 'getUsers', async () => ({ users: [] }));
+  t.mock.method(db, 'collection', name => name !== 'orders' ? collection(name) : {
+    where: field => ({ get: async () => ({ docs: [{
+      id: field, data: () => ({ [field]: 'missing', address: { name: 'Recipient' }, items: [] }),
+    }] }) }),
+  });
+  const response = await request(getCustomerWithOrders, {}, { customerId: 'missing' });
+  assert.equal(response.data.customer.profileStatus, 'missing');
+  assert.equal(response.data.customer.name, 'Profile missing');
+  assert.equal(response.data.orders.length, 2);
+  assert.equal(response.data.orders[0].address.name, 'Recipient');
+});
+
+test('customer directory groups a retired UID only with a unique verified name and phone match', async t => {
+  const { auth } = require('../firebase/firebase-config');
+  const { getAllUsers } = require('../controllers/adminController');
+  const profiles = [
+    ['old', 'Same Name', '9123456789'],
+    ['current', 'Same  Name', '+919123456789'],
+    ['other', 'Different Name', '9123456789'],
+    ['unknown', 'Same Name', '9123456789'],
+  ];
+  const collection = db.collection;
+  t.mock.method(db, 'collection', name => name !== 'users' ? collection(name) : {
+    get: async () => ({ docs: profiles.map(([id, name, phone]) => ({ id, data: () => ({ name, phone }) })) }),
+  });
+  const users = [{ uid: 'current', phoneNumber: '+919123456789' }];
+  t.mock.method(auth, 'getUsers', async () => ({ users, notFound: [{ uid: 'old' }, { uid: 'other' }] }));
+  async function list(view) {
+    let result;
+    await getAllUsers({ query: { view } }, { json: rows => { result = rows; } });
+    return result;
+  }
+  const rows = await list('customers');
+  assert.deepEqual(rows.map(row => row.id), ['current', 'other', 'unknown']);
+  assert.deepEqual(rows[0].historicalProfileIds, ['old']);
+  assert.equal(rows[1].phone, null);
+  assert.equal((await list()).length, 4);
+  users.push({ uid: 'unknown', phoneNumber: '+919123456789' });
+  assert.equal((await list('customers')).length, 4);
+});
+
+test('Indian local aliases validate against the same verified account only', () => {
+  const { account } = require('../services/customerIdentity');
+  const verified = '+919123456789';
+  for (const phone of ['9123456789', '+91 9123456789', '919123456789', '09123456789', 9123456789]) {
+    const result = account({ name: 'Owner', phone }, verified);
+    assert.equal(result.profileStatus, 'complete');
+    assert.equal(result.phone, verified);
+  }
+  assert.equal(account({ name: 'Owner', phone: '9123456780' }, verified).profileStatus, 'incomplete');
 });

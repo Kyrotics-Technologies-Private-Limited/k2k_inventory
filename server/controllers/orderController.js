@@ -1,6 +1,7 @@
+const { account, ownerId, profilesForOrders, verifiedPhones } = require('../services/customerIdentity');
 const admin = require('firebase-admin');
 const PDFDocument = require('pdfkit');
-const { bucket } = require('../firebase/firebase-config');
+const { bucket, auth } = require('../firebase/firebase-config');
 const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
 const ordersCollection = db.collection('orders');
@@ -37,7 +38,9 @@ exports.createOrder = async (req, res) => {
     }
 
     const docRef = ordersCollection.doc();
-    await db.runTransaction(async transaction => {
+    const placed = await db.runTransaction(async transaction => {
+      const profile = (await transaction.get(usersCollection.doc(userId))).data();
+      if (account(profile, req.user.claims?.phone_number).profileStatus !== 'complete') return false;
       const inventory = await deductOrderStock(transaction, docRef, items, userId);
       transaction.create(docRef, {
         userId,
@@ -51,6 +54,10 @@ exports.createOrder = async (req, res) => {
         createdAt: getTimestamp(),
         updatedAt: getTimestamp(),
       });
+      return true;
+    });
+    if (!placed) return res.status(400).json({
+      code: 'profile_incomplete', message: 'Save your name and verify your account phone before continuing.',
     });
     res.status(201).json({ message: 'Order placed successfully.', orderId: docRef.id });
   } catch (error) {
@@ -174,31 +181,21 @@ exports.getAllOrdersForAdmin = async (req, res) => {
   try {
     const snapshot = await ordersCollection.orderBy('createdAt', 'desc').get();
 
-    // This part is crucial. It processes each order.
-    const orders = await Promise.all(snapshot.docs.map(async doc => {
-      const data = doc.data();
-      let username = 'N/A'; // A default name in case the user is not found
-
-      // Fetch the user's details using the userId from the order
-      if (data.userId) {
-        const userDoc = await usersCollection.doc(data.userId).get();
-        if (userDoc.exists) {
-          const userData = userDoc.data();
-          // Use the username, or fall back to the email, or a generic placeholder
-          username = userData.name || userData.email || 'Unknown User';
-        }
-      }
-
-      // Return the complete order object, now with the username included
+    const rows = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+    const profiles = await profilesForOrders(db, rows);
+    const orders = rows.map(data => {
+      const userId = ownerId(data);
+      const customerName = account(profiles.get(userId)).name;
       return {
-        id: doc.id,
         ...data,
-        username: username, // The username is added here
+        userId,
+        username: customerName,
+        customerName,
         created_at: toISO(data.createdAt),
         updated_at: toISO(data.updatedAt),
         status: data.status ? data.status.toLowerCase() : undefined
       };
-    }));
+    });
 
     res.status(200).json(orders);
   } catch (error) {
@@ -479,23 +476,10 @@ exports.adminGetOrderById = async (req, res) => {
     }
     const orderData = doc.data();
 
-    // Fetch user details if username or contact info is missing
-    let username = orderData.username;
-    let customerEmail = orderData.email;
-    let customerPhone = orderData.phone;
-    if (orderData.userId) {
-      try {
-        const userDoc = await usersCollection.doc(orderData.userId).get();
-        if (userDoc.exists) {
-          const uData = userDoc.data();
-          if (!username) username = uData.name || uData.displayName || uData.email || 'Customer';
-          if (!customerEmail) customerEmail = uData.email;
-          if (!customerPhone) customerPhone = uData.phone || uData.phoneNumber;
-        }
-      } catch (uErr) {
-        console.warn('Error fetching user info for admin order:', uErr.message);
-      }
-    }
+    const userId = ownerId(orderData);
+    const profile = userId ? (await usersCollection.doc(userId).get()).data() : undefined;
+    const phones = await verifiedPhones(auth, [userId]);
+    const customer = account(profile, phones.get(userId));
 
     // Enrich items with original product images and details if missing
     let items = Array.isArray(orderData.items) ? orderData.items : [];
@@ -540,9 +524,12 @@ exports.adminGetOrderById = async (req, res) => {
     const order = {
       id: doc.id,
       ...orderData,
-      username: username || orderData.username || 'Customer',
-      customerEmail: customerEmail || orderData.customerEmail,
-      customerPhone: customerPhone || orderData.customerPhone,
+      userId,
+      username: customer.name,
+      customerName: customer.name,
+      customerEmail: profile?.email || null,
+      customerPhone: customer.phone,
+      profileStatus: customer.profileStatus,
       items,
       created_at: toISO(orderData.createdAt),
       updated_at: toISO(orderData.updatedAt),

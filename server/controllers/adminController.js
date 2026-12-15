@@ -1,3 +1,4 @@
+const { account, verifiedPhones, customerDirectory } = require('../services/customerIdentity');
 // server/controllers/adminController.js
 const { auth, db } = require('../firebase/firebase-config');
 
@@ -23,8 +24,11 @@ exports.getAllCombos = async (req, res) => {
 exports.getAllUsers = async (req, res) => {
   try {
     const usersSnapshot = await db.collection('users').get();
+    const phones = await verifiedPhones(auth, usersSnapshot.docs.map(doc => doc.id));
+    const storedPhones = new Map();
     const users = usersSnapshot.docs.map(doc => {
       const data = doc.data();
+      storedPhones.set(doc.id, data.phone);
       // Convert Firestore Timestamp to ISO string if present
       let joinDate = data.createdAt || data.joinDate || null;
       if (joinDate && typeof joinDate.toDate === 'function') {
@@ -37,12 +41,15 @@ exports.getAllUsers = async (req, res) => {
         joinDate = null;
       }
       return {
-        id: doc.id,
         ...data,
+        id: doc.id,
+        uid: doc.id,
+        ...account(data, phones.get(doc.id)),
+        membershipEndISO: toISO(data.membershipEnd),
         joinDate, // always a string or null
       };
     });
-    res.json(users);
+    res.json(req.query?.view === 'customers' ? customerDirectory(users, storedPhones) : users);
   } catch (error) {
     console.error('Error fetching users from Firestore:', error);
     res.status(500).json({ error: 'Failed to fetch users', details: error.message });
@@ -66,23 +73,24 @@ exports.getCustomerWithOrders = async (req, res) => {
   try {
     // Fetch customer data
     const userDoc = await db.collection('users').doc(customerId).get();
-    if (!userDoc.exists) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-    const userData = userDoc.data();
+    const phones = await verifiedPhones(auth, [customerId]);
+    const userData = { ...userDoc.data(), ...account(userDoc.data(), phones.get(customerId)) };
     let joinDate = toISO(userData.createdAt || userData.joinDate);
 
-    // Fetch orders for this customer (check userId, and fallback to user_id if needed)
-    let ordersSnapshot = await db.collection('orders').where('userId', '==', customerId).get();
-    if (ordersSnapshot.empty) {
-      const altSnapshot = await db.collection('orders').where('user_id', '==', customerId).get();
-      if (!altSnapshot.empty) {
-        ordersSnapshot = altSnapshot;
+    // Include mixed legacy and current history, deduplicated by document ID.
+    const snapshots = await Promise.all(['userId', 'user_id'].map(field =>
+      db.collection('orders').where(field, '==', customerId).get()
+    ));
+    const documents = new Map();
+    for (const snapshot of snapshots) {
+      for (const doc of snapshot.docs) {
+        const data = doc.data();
+        if ((data.userId || data.user_id) === customerId) documents.set(doc.id, doc);
       }
     }
 
     const orders = await Promise.all(
-      ordersSnapshot.docs.map(async (doc) => {
+      [...documents.values()].map(async (doc) => {
         const orderData = doc.data();
         const createdAt = toISO(orderData.createdAt || orderData.created_at);
         const updatedAt = toISO(orderData.updatedAt || orderData.updated_at);
@@ -186,7 +194,7 @@ exports.getCustomerWithOrders = async (req, res) => {
     });
 
     res.json({
-      customer: { id: userDoc.id, ...userData, joinDate },
+      customer: { ...userData, id: customerId, uid: customerId, joinDate },
       orders,
     });
   } catch (error) {

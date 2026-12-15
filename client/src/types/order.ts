@@ -65,9 +65,10 @@ export interface Order {
   id: string;
   userId: string;
   username?: string;
+  profileStatus?: 'missing' | 'incomplete' | 'complete';
   customerName?: string;
-  customerEmail?: string;
-  customerPhone?: string;
+  customerEmail?: string | null;
+  customerPhone?: string | null;
   email?: string;
   phone?: string;
   address_id?: string;

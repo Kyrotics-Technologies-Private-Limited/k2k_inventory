@@ -50,6 +50,8 @@ interface CustomerOrder {
 }
 
 interface Customer {
+  profileStatus?: string;
+  authMissing?: boolean;
   id: string;
   name: string;
   email: string;
@@ -159,61 +161,18 @@ const CustomerDetailsPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      // 1. Fetch customer data and orders
-      let fetchedCustomer: Customer | null = null;
-      let fetchedOrders: CustomerOrder[] = [];
-
-      try {
-        const res = await api.get(`/admin/customers/${customerId}`);
-        if (res.data?.customer) {
-          fetchedCustomer = res.data.customer;
-        }
-        if (Array.isArray(res.data?.orders)) {
-          fetchedOrders = res.data.orders;
-        }
-      } catch (err: any) {
-        console.warn("api /admin/customers call failed, attempting fallback:", err);
-      }
-
-      // 2. Fallback search for orders if empty
-      if (fetchedOrders.length === 0) {
-        try {
-          const allOrders = await orderApi.getAllOrdersForAdmin();
-          const userOrders = allOrders.filter(
-            (o) => o.userId === customerId || (o as any).user_id === customerId
-          );
-          if (userOrders.length > 0) {
-            fetchedOrders = userOrders as CustomerOrder[];
-          }
-        } catch (oErr) {
-          console.warn("Failed to fallback search orders:", oErr);
-        }
-      }
-
-      if (!fetchedCustomer) {
-        if (fetchedOrders.length > 0) {
-          const sample = fetchedOrders[0];
-          fetchedCustomer = {
-            id: customerId!,
-            name: sample.address?.first_name
-              ? `${sample.address.first_name} ${sample.address.last_name || ""}`.trim()
-              : sample.username || sample.customerName || "Customer",
-            email: sample.address?.email || sample.customerEmail || "N/A",
-            phone: sample.address?.phone || sample.customerPhone || "N/A",
-            joinDate: sample.createdAt || sample.created_at || new Date().toISOString(),
-          };
-        } else {
-          throw new Error("Customer profile not found");
-        }
-      }
+      const res = await api.get(`/admin/customers/${customerId}`);
+      const fetchedCustomer: Customer = res.data.customer;
+      if (!fetchedCustomer) throw new Error("Customer profile unavailable");
+      const fetchedOrders: CustomerOrder[] = res.data.orders ?? [];
 
       setCustomer(fetchedCustomer);
       setOrders(fetchedOrders);
 
       try {
-        const [record] = await membershipApi.getUserMemberships(customerId!);
+        const [record] = fetchedCustomer.profileStatus === "missing" ? [] : await membershipApi.getUserMemberships(customerId!);
         setMembership(record ?? null);
-        setMembershipUnavailable(false);
+        setMembershipUnavailable(fetchedCustomer.profileStatus === "missing");
       } catch {
         setMembership(null);
         setMembershipUnavailable(true);
@@ -454,7 +413,7 @@ const CustomerDetailsPage: React.FC = () => {
 
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xl sm:text-2xl font-bold text-gray-900">{customer.name || "Customer"}</h2>
+                <h2 className="text-xl sm:text-2xl font-bold text-gray-900">{customer.name || "Profile unavailable"}</h2>
 
                 {/* Membership Status Badge */}
                 {isMemberActive ? (
@@ -471,6 +430,7 @@ const CustomerDetailsPage: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm text-gray-600 pt-0.5">
+                {customer.authMissing && <span>No linked Firebase account</span>}
                 {customer.email && (
                   <a href={`mailto:${customer.email}`} className="flex items-center gap-1.5 hover:text-blue-600">
                     <Mail className="w-3.5 h-3.5 text-gray-400" />
@@ -535,7 +495,7 @@ const CustomerDetailsPage: React.FC = () => {
             <div className="space-y-1.5 text-xs sm:text-sm">
               <div className="flex justify-between">
                 <span className="text-gray-500">Tier / Type:</span>
-                <span className="font-semibold text-gray-900">{membership?.membershipType || (membership?.isMember ? "Kishan Parivar Member" : "Standard Customer")}</span>
+                <span className="font-semibold text-gray-900">{membershipUnavailable ? "Unavailable" : membership?.membershipType || (membership?.isMember ? "Kishan Parivar Member" : "Standard Customer")}</span>
               </div>
 
               {isMemberActive && (
@@ -588,7 +548,7 @@ const CustomerDetailsPage: React.FC = () => {
             <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200/60">
               <span className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
                 <MapPin className="w-4 h-4 text-gray-500" />
-                <span>Customer Delivery Address</span>
+                <span>Latest Order Recipient</span>
               </span>
             </div>
 
@@ -596,8 +556,9 @@ const CustomerDetailsPage: React.FC = () => {
               {orders.length > 0 && orders[0].address ? (
                 <>
                   <p className="font-semibold text-gray-900">
-                    {[orders[0].address.first_name, orders[0].address.last_name].filter(Boolean).join(" ") || customer.name}
+                    {[orders[0].address.first_name, orders[0].address.last_name].filter(Boolean).join(" ") || orders[0].address.name || "Recipient unavailable"}
                   </p>
+                  {orders[0].address.phone && <p>{orders[0].address.phone}</p>}
                   <p>{orders[0].address.street || orders[0].address.address || ""}</p>
                   <p>
                     {[orders[0].address.city, orders[0].address.state].filter(Boolean).join(", ")}
@@ -608,7 +569,7 @@ const CustomerDetailsPage: React.FC = () => {
                   <p className="text-xs text-gray-500">{orders[0].address.country || "India"}</p>
                 </>
               ) : (
-                <p className="text-xs text-gray-400 italic py-2">No saved address found for this customer.</p>
+                <p className="text-xs text-gray-400 italic py-2">Delivery address unavailable.</p>
               )}
             </div>
           </div>

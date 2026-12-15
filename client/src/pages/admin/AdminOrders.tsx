@@ -239,9 +239,13 @@ const AdminOrdersPage: React.FC = () => {
     );
 
     const exportData = filteredOrders.map((order) => {
-      const fullAddress = order.address
-        ? `${order.address.first_name} ${order.address.last_name}, ${order.address.street}, ${order.address.city}, ${order.address.state}, ${order.address.postal_code}, ${order.address.country}, Phone: ${order.address.phone}`
-        : "";
+      const address = order.address;
+      const fullAddress = address ? [
+        [address.first_name, address.last_name].filter(Boolean).join(" ") || address.name,
+        address.street || address.address, address.city, address.state,
+        address.postal_code || address.pincode, address.country,
+        address.phone && "Phone: " + address.phone,
+      ].filter(Boolean).join(", ") : "";
 
       const row: Record<string, any> = {
         "Order ID": order.id,
@@ -529,7 +533,7 @@ const AdminOrdersPage: React.FC = () => {
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
                     <div className="text-sm text-gray-900">
-                      {order.username || order.userId.substring(0, 8) + "..."}
+                      {order.username || "Profile unavailable"}
                     </div>
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">

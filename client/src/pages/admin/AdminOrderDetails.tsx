@@ -782,7 +782,7 @@ const AdminOrderDetailsPage: React.FC = () => {
             <div className="flex items-center justify-between pb-4 border-b border-gray-100">
               <h3 className="text-base sm:text-lg font-bold text-gray-900 flex items-center gap-2">
                 <MapPin className="w-5 h-5 text-gray-500" />
-                <span>Delivery Address</span>
+                <span>Delivery Recipient and Address</span>
               </h3>
               {order.userId && (
                 <Link
@@ -799,29 +799,29 @@ const AdminOrderDetailsPage: React.FC = () => {
                 <p className="text-base font-bold text-gray-900">
                   {order.address?.first_name || order.address?.last_name
                     ? `${order.address.first_name || ""} ${order.address.last_name || ""}`.trim()
-                    : order.address?.name || order.username || order.customerName || "Customer"}
+                    : order.address?.name || "Recipient unavailable"}
                 </p>
 
-                {(order.address?.phone || order.customerPhone) && (
+                {order.address?.phone && (
                   <div className="flex items-center gap-2 text-sm text-gray-700 mt-1">
                     <Phone className="w-3.5 h-3.5 text-gray-400" />
                     <a
-                      href={`tel:${order.address?.phone || order.customerPhone}`}
+                      href={`tel:${order.address?.phone}`}
                       className="hover:text-blue-600 transition-colors font-medium"
                     >
-                      {order.address?.phone || order.customerPhone}
+                      {order.address?.phone}
                     </a>
                   </div>
                 )}
 
-                {(order.address?.email || order.customerEmail) && (
+                {order.address?.email && (
                   <div className="flex items-center gap-2 text-sm text-gray-700 mt-1">
                     <Mail className="w-3.5 h-3.5 text-gray-400" />
                     <a
-                      href={`mailto:${order.address?.email || order.customerEmail}`}
+                      href={`mailto:${order.address?.email}`}
                       className="hover:text-blue-600 transition-colors"
                     >
-                      {order.address?.email || order.customerEmail}
+                      {order.address?.email}
                     </a>
                   </div>
                 )}
@@ -1040,7 +1040,11 @@ const AdminOrderDetailsPage: React.FC = () => {
             <div className="text-xs text-gray-600 space-y-1.5">
               <div className="flex justify-between">
                 <span className="text-gray-400">Name:</span>
-                <span className="font-medium text-gray-900">{order.username || order.customerName || "Customer"}</span>
+                <span className="font-medium text-gray-900">{order.username || "Profile unavailable"}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-400">Verified phone:</span>
+                <span>{order.customerPhone || "Unavailable"}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-gray-400">User ID:</span>
@@ -1276,11 +1280,11 @@ const AdminOrderDetailsPage: React.FC = () => {
                 <div className="text-right">
                   <p className="font-bold text-gray-900">Bill To &amp; Ship To:</p>
                   <p className="font-semibold text-gray-800">
-                    {order.address?.first_name ? `${order.address.first_name} ${order.address.last_name || ""}` : order.address?.name || order.username || "Customer"}
+                    {order.address?.first_name ? `${order.address.first_name} ${order.address.last_name || ""}` : order.address?.name || "Recipient unavailable"}
                   </p>
                   <p>{order.address?.street || order.address?.address || ""}</p>
                   <p>{order.address?.city}, {order.address?.state} - {order.address?.postal_code || order.address?.pincode}</p>
-                  <p>{order.address?.phone || order.customerPhone || ""}</p>
+                  <p>{order.address?.phone || ""}</p>
                 </div>
               </div>
 
