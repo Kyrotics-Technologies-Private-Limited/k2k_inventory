@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Factory, X } from "lucide-react";
 import { postOilProduction, stockError } from "../../../services/api/stockApi";
+import ProductionLotFlow from "./ProductionLotFlow";
 
 const numberFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 3 });
 const fieldClass = "block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-200 disabled:bg-slate-50";
@@ -22,7 +23,7 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
   onPosted: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [lotId, setLotId] = useState("");
+  const operationId = useRef<string | null>(null);
   const [productionTime, setProductionTime] = useState("");
   const [mass, setMass] = useState({ seed: "", oil: "", cake: "" });
   const [busy, setBusy] = useState(false);
@@ -36,8 +37,7 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
   const validMass = [seedGrams, oilGrams, cakeGrams].every(Number.isSafeInteger)
     && seedGrams > 0 && oilGrams >= 0 && cakeGrams >= 0;
   const validVolume = Number.isSafeInteger(millilitres) && (oilGrams === 0 ? millilitres === 0 : millilitres > 0);
-  const canPost = /^[a-zA-Z0-9_-]{1,128}$/.test(lotId.trim()) && productionTime !== ""
-    && validMass && validVolume && seedGrams <= seedAvailable;
+  const canPost = productionTime !== "" && validMass && validVolume && seedGrams <= seedAvailable;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -46,17 +46,21 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
     setError("");
     setNotice("");
     try {
+      operationId.current ??= crypto.randomUUID();
       const { replayed } = await postOilProduction({
-        lotId: lotId.trim(), producedAt: `${productionTime}+05:30`,
-        seedGrams, oilGrams, cakeGrams,
+        operationId: operationId.current,
+        producedAt: `${productionTime}+05:30`,
+        seedGrams,
+        oilGrams,
+        cakeGrams,
       });
-      setNotice(replayed ? `Lot ${lotId.trim()} was already posted.` : `Production lot ${lotId.trim()} posted.`);
-      setLotId("");
+      operationId.current = null;
+      setNotice(replayed ? "Production lot was already posted." : "Production lot posted.");
       setProductionTime("");
       setMass({ seed: "", oil: "", cake: "" });
       onPosted();
     } catch (error) {
-      setError(stockError(error, "Unable to confirm the lot posting. Retry with the same lot ID and values."));
+      setError(stockError(error, "Unable to confirm the lot posting. Retry with the same values to check the original submission."));
     } finally {
       setBusy(false);
     }
@@ -105,19 +109,12 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
       </div>
       <div className="space-y-4 p-5">
         <fieldset disabled={busy} className="space-y-4" onChange={() => {
+          operationId.current = null;
           setError("");
           setNotice("");
         }}>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label className="space-y-1.5 text-sm font-medium text-slate-700">
-              <span>Lot ID</span>
-              <input required type="text" maxLength={128} value={lotId} className={fieldClass}
-                placeholder="e.g. MO-2026-001" onChange={event => setLotId(event.target.value)} />
-              {lotId && !/^[a-zA-Z0-9_-]{1,128}$/.test(lotId.trim()) && <span className="block text-xs text-rose-700">
-                Use letters, numbers, hyphens or underscores.
-              </span>}
-            </label>
-            <label className="space-y-1.5 text-sm font-medium text-slate-700">
+          <div className="max-w-sm">
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
               <span>Production date and time (IST)</span>
               <input required type="datetime-local" value={productionTime} className={fieldClass}
                 onChange={event => setProductionTime(event.target.value)} />
@@ -132,6 +129,25 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
               </label>
             ))}
           </div>
+          {validMass && validVolume && (
+            <div className="space-y-3 rounded-2xl border border-emerald-200 bg-slate-50/50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-emerald-950">
+                  Lot Production Preview
+                </span>
+                <span className="text-xs font-medium text-slate-500">
+                  Seed → Oil &amp; Cake (kg) → Oil (L)
+                </span>
+              </div>
+              <ProductionLotFlow
+                seedGrams={seedGrams}
+                oilGrams={oilGrams}
+                oilMillilitres={millilitres}
+                cakeGrams={cakeGrams}
+                gramsPerLitre={gramsPerLitre}
+              />
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div aria-live="polite" className="text-sm text-slate-600">
               {validMass && validVolume ? (

@@ -69,7 +69,8 @@ export async function postStockPacking(operationId: string, counts: Partial<Reco
 }
 
 export async function postOilProduction(lot: {
-  lotId: string;
+  operationId?: string;
+  lotId?: string;
   producedAt: string;
   seedGrams: number;
   oilGrams: number;
