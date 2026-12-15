@@ -107,7 +107,7 @@ function production(input) {
     throw new StockError('Zero oil yield must convert to zero mL.');
   }
   return {
-    source: { lotId: input.lotId },
+    ...(input.lotId ? { source: { lotId: input.lotId } } : {}),
     details: {
       producedAt: admin.firestore.Timestamp.fromDate(date),
       seedGrams,
@@ -182,7 +182,9 @@ function movementIdentity(input) {
       if (!['ghee', 'mustardSeed'].includes(input.material)) throw new StockError('Invalid receipt material.');
       return ['receipt', input.procurementId, quantity(input.line ?? 0, 'Receipt line', 0)];
     case 'production':
-      return ['production', identifier(input.lotId, 'lot ID')];
+      return input.lotId !== undefined
+        ? ['production', identifier(input.lotId, 'lot ID')]
+        : ['operation', identifier(input.operationId, 'operation ID')];
     case 'reversal':
       return ['reversal', identifier(input.movementId, 'movement ID')];
     default:

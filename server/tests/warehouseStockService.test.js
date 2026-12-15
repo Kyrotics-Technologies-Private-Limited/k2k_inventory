@@ -96,13 +96,18 @@ test('a new ghee procurement and its automatic conversion share a transaction', 
   assert.equal((await postMovement(input, 'admin')).replayed, true);
 });
 
-test('mustard oil production defaults to 910 grams per litre', async () => {
+test('mustard oil production defaults to 910 grams per litre and accepts operationId without lotId', async () => {
   records.set('stockBalances/mustardSeed', { quantity: 50000 });
-  await postMovement({
-    type: 'production', lotId: 'auto-conversion', producedAt: '2026-12-14T08:00+05:30',
+  const result = await postMovement({
+    type: 'production', operationId: 'op-prod-1', producedAt: '2026-12-14T08:00+05:30',
     seedGrams: 50000, oilGrams: 9100, cakeGrams: 38000,
   }, 'admin');
   assert.equal(records.get('stockBalances/mustardOilBulk').quantity, 10000);
+  assert.equal(records.get(`stockMovements/${result.id}`).source, null);
+  assert.equal((await postMovement({
+    type: 'production', operationId: 'op-prod-1', producedAt: '2026-12-14T08:00+05:30',
+    seedGrams: 50000, oilGrams: 9100, cakeGrams: 38000,
+  }, 'admin')).replayed, true);
 });
 
 test('a production lot records actual time and yields and reverses only once', async () => {

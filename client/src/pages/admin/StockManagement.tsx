@@ -3,9 +3,9 @@ import type { FormEvent } from "react";
 import {
   Archive,
   ArrowDown,
-  ArrowRight,
   Boxes,
   Droplets,
+  Factory,
   History,
   Info,
   Package,
@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import OilProductionForm from "../../components/admin/stock/OilProductionForm";
+import ProductionLotFlow from "../../components/admin/stock/ProductionLotFlow";
 import {
   getStockBalances, getStockMovements, postStockPacking, stockError,
 } from "../../services/api/stockApi";
@@ -42,7 +43,6 @@ interface Pipeline {
   items: StockItem[];
   packages: BottleItem[];
   bulk: StockItem;
-  steps: string[];
 }
 
 const pipelines: Record<"ghee" | "mustard-oil", Pipeline> = {
@@ -51,14 +51,12 @@ const pipelines: Record<"ghee" | "mustard-oil", Pipeline> = {
     items: ["gheeBulk", "ghee100", "ghee250", "ghee500"],
     packages: ["ghee100", "ghee250", "ghee500"],
     bulk: "gheeBulk",
-    steps: ["Vendor receipt in kg", "Unpackaged stock in litres", "Filled bottles by size", "Sales"],
   },
   "mustard-oil": {
     name: "Mustard Oil",
     items: ["mustardSeed", "mustardOilBulk", "mustardOil1L", "mustardOilCake"],
     packages: ["mustardOil1L"],
     bulk: "mustardOilBulk",
-    steps: ["Mustard seed receipt", "Production lot", "Unpackaged stock in litres", "Filled 1 L bottles", "Sales"],
   },
 };
 
@@ -122,11 +120,21 @@ function formatQuantity(quantity: number, unit: StockUnit) {
   return `${numberFormat.format(quantity / 1000)} ${unit === "g" ? "kg" : "L"}`;
 }
 
-function formatDate(timestamp: StockMovement["postedAt"]) {
-  const date = typeof timestamp === "string"
+function parseTimestamp(timestamp: StockMovement["postedAt"]) {
+  return typeof timestamp === "string"
     ? new Date(timestamp)
     : new Date(1000 * ("_seconds" in timestamp ? timestamp._seconds : timestamp.seconds));
+}
+
+function formatDate(timestamp: StockMovement["postedAt"]) {
+  const date = parseTimestamp(timestamp);
   return Number.isNaN(date.getTime()) ? "Unavailable" : dateFormat.format(date);
+}
+
+function timestampMs(timestamp?: StockMovement["postedAt"]) {
+  if (!timestamp) return 0;
+  const time = parseTimestamp(timestamp).getTime();
+  return Number.isNaN(time) ? 0 : time;
 }
 
 function PackingForm({ pipeline, available, refreshing, onPosted }: {
@@ -268,7 +276,6 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
           {movementLabels[movement.type] ?? movement.type}
         </span>
         <div className="mt-1 space-y-0.5">
-          {source?.lotId && <span className="block text-xs text-slate-600">Lot {source.lotId}</span>}
           {source?.orderId && <Link to={`/admin/orders/${source.orderId}`} className="block text-xs font-medium text-blue-700 hover:underline">
             View order
           </Link>}
@@ -357,6 +364,22 @@ export default function StockManagement() {
   }
 
   const visibleMovements = movements.filter(movement => movement.changes.some(change => pipeline.items.includes(change.item)));
+  const latestProductionLot = visibleMovements
+    .filter(movement => movement.type === "production" && movement.details.seedGrams !== undefined)
+    .reduce<StockMovement | null>((latest, movement) => {
+      if (!latest) return movement;
+      const movementTime = timestampMs(movement.details.producedAt) || timestampMs(movement.postedAt);
+      const latestTime = timestampMs(latest.details.producedAt) || timestampMs(latest.postedAt);
+      return movementTime > latestTime ? movement : latest;
+    }, null);
+  const latestLotOilMillilitres = latestProductionLot
+    ? (latestProductionLot.details.conversion?.millilitres
+      ?? latestProductionLot.changes.find(change => change.item === "mustardOilBulk")?.delta
+      ?? 0)
+    : 0;
+  const latestLotDensity = latestProductionLot?.details.conversion?.method === "factor"
+    ? Math.round(1_000_000 / latestProductionLot.details.conversion.millilitresPerKg)
+    : undefined;
   const balanceByItem = new Map(balances?.map(balance => [balance.item, balance]));
   const quantities = new Map(balances?.map(balance => [balance.item, balance.quantity]));
   const refreshData = () => {
@@ -412,35 +435,6 @@ export default function StockManagement() {
           );
         })}
       </nav>
-
-      <section aria-label={`${pipeline.name} pipeline`}
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-4 shadow-xs ${
-          isGhee
-            ? "border-amber-200 bg-amber-50/70"
-            : "border-emerald-200 bg-emerald-50/70"
-        }`}>
-        <ol className="flex flex-wrap items-center gap-x-2.5 gap-y-2 text-sm font-medium text-slate-700">
-          {pipeline.steps.map((step, index) => (
-            <li key={step} className="flex items-center gap-2.5">
-              {index > 0 && <ArrowRight aria-hidden="true" size={15} className={isGhee ? "text-amber-400" : "text-emerald-400"} />}
-              <span className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold ${
-                isGhee ? "bg-amber-200/80 text-amber-900" : "bg-emerald-200/80 text-emerald-900"
-              }`}>
-                {index + 1}
-              </span>
-              <span>{step}</span>
-            </li>
-          ))}
-        </ol>
-        <Link to="/admin/procurements"
-          className={`inline-flex items-center gap-1 rounded-lg bg-white px-3 py-1.5 text-sm font-semibold shadow-2xs ring-1 transition-colors ${
-            isGhee
-              ? "text-amber-700 ring-amber-200 hover:bg-amber-50"
-              : "text-emerald-700 ring-emerald-200 hover:bg-emerald-50"
-          }`}>
-          View procurements <ArrowRight size={14} />
-        </Link>
-      </section>
 
       {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}</p>}
       {loading && !balances && <p role="status" className="text-sm text-slate-600">Loading warehouse stock…</p>}
@@ -577,162 +571,134 @@ export default function StockManagement() {
             </div>
           ) : (
             <div aria-label={`${pipeline.name} warehouse balances`} className="space-y-4">
-              <section aria-labelledby="oil-flow-heading" className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <section aria-labelledby="oil-balances-heading" className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <h2 id="oil-flow-heading" className="text-sm font-bold uppercase tracking-wider text-emerald-950">
-                      Mustard Oil Stock Flow
+                    <h2 id="oil-balances-heading" className="text-sm font-bold uppercase tracking-wider text-emerald-950">
+                      Mustard Oil Stock Balances
                     </h2>
                     <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
                       Live Balances
                     </span>
                   </div>
                   <span className="text-xs font-medium text-slate-500">
-                    Seed → Oil &amp; Cake (kg) → Oil (L) → 1 L Bottles
+                    Current warehouse inventory by stock item
                   </span>
                 </div>
 
-                <dl className="flex flex-col gap-3 lg:grid lg:grid-cols-[minmax(0,1fr)_3rem_minmax(0,1fr)_2rem_minmax(0,1fr)_2rem_minmax(0,1fr)] lg:grid-rows-2 lg:items-stretch lg:gap-x-0 lg:gap-y-4">
-                  {/* Box 1: Mustard seed (kg) */}
-                  <div className="flex h-full items-start justify-between gap-2.5 rounded-2xl border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50/50 p-4 shadow-xs lg:col-start-1 lg:row-start-1 lg:row-span-2 lg:self-center lg:h-auto lg:min-h-[124px]">
-                    <div className="min-w-0">
-                      <dt className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-amber-950">
-                        <span>{items.mustardSeed.label}</span>
-                        <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[11px] font-bold text-amber-800">kg</span>
-                      </dt>
-                      <dd className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                        {formatQuantity(mustardSeedQty, "g")}
-                      </dd>
-                      <p className="mt-1 text-xs font-medium text-amber-700/90">Raw seed input</p>
+                <div>
+                  <div className="mb-2 flex items-center gap-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">Raw Seed &amp; By-Product</h3>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Independent Stocks</span>
+                  </div>
+                  <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50/50 p-4 shadow-xs">
+                      <div className="min-w-0">
+                        <dt className="flex flex-wrap items-center gap-2 text-sm font-semibold text-amber-950">
+                          <span>{items.mustardSeed.label}</span>
+                          <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800">Kilograms (kg)</span>
+                        </dt>
+                        <dd className="mt-2 text-3xl font-bold tabular-nums text-slate-900">
+                          {formatQuantity(mustardSeedQty, "g")}
+                        </dd>
+                        <p className="mt-1 text-xs font-medium text-amber-700/90">Available raw seed stock</p>
+                      </div>
+                      <span className="shrink-0 rounded-xl bg-amber-100 p-2.5 text-amber-700">
+                        <Sprout size={20} />
+                      </span>
                     </div>
-                    <span className="shrink-0 rounded-xl bg-amber-100 p-2 text-amber-700">
-                      <Sprout size={18} />
-                    </span>
-                  </div>
 
-                  {/* Desktop fork top connector: Seed -> Oil (kg) */}
-                  <div aria-hidden="true" className="relative hidden lg:col-start-2 lg:row-start-1 lg:block">
-                    <span className="absolute -bottom-[8px] left-0 w-1/2 border-t-2 border-slate-300" />
-                    <span className="absolute -bottom-[8px] left-1/2 right-1.5 top-1/2 rounded-tl-xl border-l-2 border-t-2 border-slate-300" />
-                    <svg width="8" height="12" viewBox="0 0 8 12" className="absolute right-0 top-1/2 -translate-y-1/2 text-emerald-500">
-                      <path d="M0 1 L7 6 L0 11 Z" fill="currentColor" />
-                    </svg>
-                  </div>
-
-                  {/* Desktop fork bottom connector: Seed -> Oil cake (kg) */}
-                  <div aria-hidden="true" className="relative hidden lg:col-start-2 lg:row-start-2 lg:block">
-                    <span className="absolute -top-[8px] bottom-1/2 left-1/2 right-1.5 rounded-bl-xl border-b-2 border-l-2 border-slate-300" />
-                    <svg width="8" height="12" viewBox="0 0 8 12" className="absolute bottom-1/2 right-0 translate-y-1/2 text-orange-500">
-                      <path d="M0 1 L7 6 L0 11 Z" fill="currentColor" />
-                    </svg>
-                  </div>
-
-                  {/* Mobile step indicator */}
-                  <div aria-hidden="true" className="flex items-center justify-center gap-1.5 text-xs font-semibold text-emerald-700 lg:hidden">
-                    <ArrowDown size={15} /> Produces oil &amp; oil cake
-                  </div>
-
-                  {/* Box 2: Mustard oil (kg) */}
-                  <div className="flex h-full min-h-[124px] items-start justify-between gap-2.5 rounded-2xl border border-emerald-200 border-l-4 border-l-emerald-500 bg-emerald-50/50 p-4 shadow-xs lg:col-start-3 lg:row-start-1">
-                    <div className="min-w-0">
-                      <dt className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-emerald-950">
-                        <span>Mustard oil</span>
-                        <span className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[11px] font-bold text-emerald-800">kg</span>
-                      </dt>
-                      <dd className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                        {oilBulkGrams !== null ? `≈ ${formatQuantity(oilBulkGrams, "g")}` : "—"}
-                      </dd>
-                      <p className="mt-1 text-xs font-medium text-emerald-700/90">
-                        {oilDensity !== undefined ? `@ ${numberFormat.format(oilDensity)} g/L` : "Density unavailable"}
-                      </p>
+                    <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-orange-200 border-l-4 border-l-orange-500 bg-orange-50/50 p-4 shadow-xs">
+                      <div className="min-w-0">
+                        <dt className="flex flex-wrap items-center gap-2 text-sm font-semibold text-orange-950">
+                          <span>{items.mustardOilCake.label}</span>
+                          <span className="rounded-md bg-orange-100 px-2 py-0.5 text-xs font-bold text-orange-800">Kilograms (kg)</span>
+                        </dt>
+                        <dd className="mt-2 text-3xl font-bold tabular-nums text-slate-900">
+                          {formatQuantity(oilCakeQty, "g")}
+                        </dd>
+                        <p className="mt-1 text-xs font-medium text-orange-700/90">Milling by-product in warehouse</p>
+                      </div>
+                      <span className="shrink-0 rounded-xl bg-orange-100 p-2.5 text-orange-700">
+                        <Boxes size={20} />
+                      </span>
                     </div>
-                    <span className="shrink-0 rounded-xl bg-emerald-100 p-2 text-emerald-700">
-                      <Scale size={18} />
-                    </span>
-                  </div>
+                  </dl>
+                </div>
 
-                  {/* Mobile step indicator */}
-                  <div aria-hidden="true" className="flex items-center justify-center gap-1.5 text-xs font-semibold text-teal-700 lg:hidden">
-                    <ArrowDown size={15} /> Converts to litres
+                <div>
+                  <div className="mb-2 flex items-center gap-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-900">Mustard Oil Inventory</h3>
+                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">Bulk &amp; Packed</span>
                   </div>
-
-                  {/* Desktop connector: Oil (kg) -> Oil (L) */}
-                  <div aria-hidden="true" className="hidden items-center lg:col-start-4 lg:row-start-1 lg:flex">
-                    <span className="flex-1 border-t-2 border-slate-300" />
-                    <svg width="8" height="12" viewBox="0 0 8 12" className="shrink-0 text-teal-500">
-                      <path d="M0 1 L7 6 L0 11 Z" fill="currentColor" />
-                    </svg>
-                  </div>
-
-                  {/* Box 4: Mustard oil (L) */}
-                  <div className="flex h-full min-h-[124px] items-start justify-between gap-2.5 rounded-2xl border border-teal-200 border-l-4 border-l-teal-500 bg-teal-50/50 p-4 shadow-xs lg:col-start-5 lg:row-start-1">
-                    <div className="min-w-0">
-                      <dt className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-teal-950">
-                        <span>Mustard oil</span>
-                        <span className="rounded-md bg-teal-100 px-1.5 py-0.5 text-[11px] font-bold text-teal-800">Litres (L)</span>
-                      </dt>
-                      <dd className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                        {formatQuantity(oilBulkQty, "mL")}
-                      </dd>
-                      <p className="mt-1 text-xs font-medium text-teal-700/90">Unpackaged bulk</p>
+                  <dl className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_2.25rem_minmax(0,1fr)_1rem_minmax(0,1fr)] lg:items-center lg:gap-x-0">
+                    <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-emerald-200 border-l-4 border-l-emerald-500 bg-emerald-50/50 p-4 shadow-xs">
+                      <div className="min-w-0">
+                        <dt className="flex flex-wrap items-center gap-2 text-sm font-semibold text-emerald-950">
+                          <span>Unpackaged oil</span>
+                          <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800">Kilograms (kg)</span>
+                        </dt>
+                        <dd className="mt-2 text-3xl font-bold tabular-nums text-slate-900">
+                          {oilBulkGrams !== null ? `≈ ${formatQuantity(oilBulkGrams, "g")}` : "—"}
+                        </dd>
+                        <p className="mt-1 text-xs font-medium text-emerald-700/90">
+                          {oilDensity !== undefined
+                            ? `Equivalent weight @ ${numberFormat.format(oilDensity)} g/L`
+                            : "Density unavailable"}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-xl bg-emerald-100 p-2.5 text-emerald-700">
+                        <Scale size={20} />
+                      </span>
                     </div>
-                    <span className="shrink-0 rounded-xl bg-teal-100 p-2 text-teal-700">
-                      <Droplets size={18} />
-                    </span>
-                  </div>
 
-                  {/* Mobile step indicator */}
-                  <div aria-hidden="true" className="flex items-center justify-center gap-1.5 text-xs font-semibold text-sky-700 lg:hidden">
-                    <ArrowDown size={15} /> Packs into 1 L bottles
-                  </div>
-
-                  {/* Desktop connector: Oil (L) -> 1 L bottles */}
-                  <div aria-hidden="true" className="hidden items-center lg:col-start-6 lg:row-start-1 lg:flex">
-                    <span className="flex-1 border-t-2 border-slate-300" />
-                    <svg width="8" height="12" viewBox="0 0 8 12" className="shrink-0 text-sky-500">
-                      <path d="M0 1 L7 6 L0 11 Z" fill="currentColor" />
-                    </svg>
-                  </div>
-
-                  {/* Box 5: Mustard oil · 1 L (bottles) */}
-                  <div className="flex h-full min-h-[124px] items-start justify-between gap-2.5 rounded-2xl border border-sky-200 border-t-4 border-t-sky-500 bg-sky-50/40 p-4 shadow-xs lg:col-start-7 lg:row-start-1">
-                    <div className="min-w-0">
-                      <dt className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-800">
-                        <span>Mustard oil</span>
-                        <span className="rounded-md bg-sky-100 px-1.5 py-0.5 text-[11px] font-bold text-sky-800">1 L bottles</span>
-                      </dt>
-                      <dd className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                        {formatQuantity(oilBottlesQty, "bottles")}
-                      </dd>
-                      <p className="mt-1 text-xs font-medium text-sky-700/90">Packed retail stock</p>
+                    <div aria-hidden="true" className="flex items-center justify-center gap-1.5 text-xs font-semibold text-teal-700 lg:hidden">
+                      <ArrowDown size={15} /> Equivalent bulk volume in litres
                     </div>
-                    <span className="shrink-0 rounded-xl bg-sky-100 p-2 text-sky-700">
-                      <PackageCheck size={18} />
-                    </span>
-                  </div>
-
-                  {/* Mobile divider for by-product */}
-                  <div aria-hidden="true" className="flex items-center justify-center gap-1.5 pt-1 text-xs font-semibold text-orange-700 lg:hidden">
-                    <ArrowDown size={15} /> By-product from mustard seed
-                  </div>
-
-                  {/* Box 3: Oil cake (kg) */}
-                  <div className="flex h-full min-h-[124px] items-start justify-between gap-2.5 rounded-2xl border border-orange-200 border-l-4 border-l-orange-500 bg-orange-50/50 p-4 shadow-xs lg:col-start-3 lg:row-start-2">
-                    <div className="min-w-0">
-                      <dt className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-orange-950">
-                        <span>{items.mustardOilCake.label}</span>
-                        <span className="rounded-md bg-orange-100 px-1.5 py-0.5 text-[11px] font-bold text-orange-800">kg</span>
-                      </dt>
-                      <dd className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                        {formatQuantity(oilCakeQty, "g")}
-                      </dd>
-                      <p className="mt-1 text-xs font-medium text-orange-700/90">Milling by-product</p>
+                    <div aria-hidden="true" className="hidden items-center justify-center lg:flex">
+                      <span
+                        title="Equivalent volume of the same unpackaged oil stock"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-slate-200 bg-slate-50 text-xs font-bold text-slate-500"
+                      >
+                        =
+                      </span>
                     </div>
-                    <span className="shrink-0 rounded-xl bg-orange-100 p-2 text-orange-700">
-                      <Boxes size={18} />
-                    </span>
-                  </div>
-                </dl>
+
+                    <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-teal-200 border-l-4 border-l-teal-500 bg-teal-50/50 p-4 shadow-xs">
+                      <div className="min-w-0">
+                        <dt className="flex flex-wrap items-center gap-2 text-sm font-semibold text-teal-950">
+                          <span>Unpackaged oil</span>
+                          <span className="rounded-md bg-teal-100 px-2 py-0.5 text-xs font-bold text-teal-800">Litres (L)</span>
+                        </dt>
+                        <dd className="mt-2 text-3xl font-bold tabular-nums text-slate-900">
+                          {formatQuantity(oilBulkQty, "mL")}
+                        </dd>
+                        <p className="mt-1 text-xs font-medium text-teal-700/90">Volume in bulk containers</p>
+                      </div>
+                      <span className="shrink-0 rounded-xl bg-teal-100 p-2.5 text-teal-700">
+                        <Droplets size={20} />
+                      </span>
+                    </div>
+
+                    <div aria-hidden="true" className="hidden lg:block" />
+
+                    <div className="flex h-full items-start justify-between gap-3 rounded-2xl border border-sky-200 border-t-4 border-t-sky-500 bg-sky-50/40 p-4 shadow-xs">
+                      <div className="min-w-0">
+                        <dt className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-800">
+                          <span>Mustard oil</span>
+                          <span className="rounded-md bg-sky-100 px-2 py-0.5 text-xs font-bold text-sky-800">1 L bottles</span>
+                        </dt>
+                        <dd className="mt-2 text-3xl font-bold tabular-nums text-slate-900">
+                          {formatQuantity(oilBottlesQty, "bottles")}
+                        </dd>
+                        <p className="mt-1 text-xs font-medium text-sky-700/90">Packed retail stock</p>
+                      </div>
+                      <span className="shrink-0 rounded-xl bg-sky-100 p-2.5 text-sky-700">
+                        <PackageCheck size={20} />
+                      </span>
+                    </div>
+                  </dl>
+                </div>
 
                 <p className="flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2 text-sm font-medium text-teal-900">
                   <Info size={16} className="shrink-0 text-teal-600" />
@@ -754,6 +720,51 @@ export default function StockManagement() {
               </div>
             ))}
           </div>
+
+          {selected === "mustard-oil" && (
+            <section
+              aria-labelledby="lot-production-flow-heading"
+              className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-lg bg-emerald-100 p-1.5 text-emerald-700">
+                    <Factory size={16} />
+                  </span>
+                  <h2 id="lot-production-flow-heading" className="text-sm font-bold uppercase tracking-wider text-emerald-950">
+                    Production Lot Flow
+                  </h2>
+                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
+                    Latest Lot
+                  </span>
+                  {latestProductionLot?.details.producedAt && (
+                    <span className="text-xs font-medium text-slate-500">
+                      Produced {formatDate(latestProductionLot.details.producedAt)}
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs font-medium text-slate-500">
+                  Seed → Oil &amp; Cake (kg) → Oil (L)
+                </span>
+              </div>
+
+              {latestProductionLot ? (
+                <ProductionLotFlow
+                  seedGrams={latestProductionLot.details.seedGrams ?? 0}
+                  oilGrams={latestProductionLot.details.oilGrams ?? 0}
+                  oilMillilitres={latestLotOilMillilitres}
+                  cakeGrams={latestProductionLot.details.cakeGrams ?? 0}
+                  gramsPerLitre={latestLotDensity}
+                />
+              ) : (
+                <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-3 text-sm text-slate-600">
+                  {dateFilter
+                    ? "No production lots on this date."
+                    : "No production lots in the movements loaded so far. Record a production lot or filter by production date to view its milling flow."}
+                </p>
+              )}
+            </section>
+          )}
 
           <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
             <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-blue-50/50 px-5 py-4">
