@@ -19,8 +19,8 @@ const {
 } = require('./procurementRoutes');
 
 const router = express.Router();
-const vendors = db.collection('vendors');
-const procurements = db.collection('procurements');
+const vendors = () => db.collection('vendors');
+const procurements = () => db.collection('procurements');
 const roles = ['Farmer', 'Aggregator', 'Local Supplier'];
 const businessTypes = [
   'Other',
@@ -92,18 +92,46 @@ function vendorFields(body) {
 
 function vendorRef(id) {
   if (!documentId.test(id)) throw new RequestError('Vendor not found.', 404);
-  return vendors.doc(id);
+  return vendors().doc(id);
+}
+
+async function setVendorStatus(id, body, actorId) {
+  const ref = vendorRef(id);
+  if (typeof body?.disabled !== 'boolean') {
+    throw new RequestError('Specify whether the vendor is disabled.', 400);
+  }
+  const disabled = body.disabled;
+  await db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists) throw new RequestError('Vendor not found.', 404);
+    transaction.update(ref, {
+      disabled,
+      disabledAt: disabled ? FieldValue.serverTimestamp() : null,
+      disabledBy: disabled ? actorId : null,
+      updatedAt: FieldValue.serverTimestamp(),
+      updatedBy: actorId,
+    });
+  });
+  return { id, disabled };
 }
 
 router.get('/', route(async (_req, res) => {
-  const snapshot = await vendors.orderBy('name').select('name', 'businessType', 'category', 'phone', 'role').get();
-  res.json(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+  const snapshot = await vendors().orderBy('name').select('name', 'businessType', 'category', 'phone', 'role', 'disabled').get();
+  const list = snapshot.docs.map(doc => {
+    const data = doc.data();
+    return { id: doc.id, ...data, disabled: Boolean(data.disabled) };
+  });
+  list.sort((a, b) => {
+    if (a.disabled !== b.disabled) return a.disabled ? 1 : -1;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+  res.json(list);
 }));
 
 router.get('/export', route(async (_req, res) => {
   const [vendorSnap, procurementSnap] = await Promise.all([
-    vendors.orderBy('name').get(),
-    procurements.select('vendorId', 'totalCost', 'paidAmount', 'balanceDue', 'paymentStatus').get(),
+    vendors().orderBy('name').get(),
+    procurements().select('vendorId', 'totalCost', 'paidAmount', 'balanceDue', 'paymentStatus').get(),
   ]);
   const statsByVendor = new Map();
   for (const doc of procurementSnap.docs) {
@@ -118,32 +146,50 @@ router.get('/export', route(async (_req, res) => {
     cur.balanceDue = Math.round((cur.balanceDue + due) * 100) / 100;
     statsByVendor.set(p.vendorId, cur);
   }
-  res.json(vendorSnap.docs.map(doc => {
-    const { certificate, createdBy, createdAt, updatedAt, ...fields } = doc.data();
+  const rows = vendorSnap.docs.map(doc => {
+    const {
+      certificate, createdBy, createdAt, updatedAt, updatedBy, disabledAt, disabledBy, ...fields
+    } = doc.data();
     const stats = statsByVendor.get(doc.id) || { count: 0, totalCost: 0, paidAmount: 0, balanceDue: 0 };
     return {
       ...fields,
       id: doc.id,
+      disabled: Boolean(fields.disabled),
       certificateName: certificate?.name || '',
       procurementCount: stats.count,
       totalProcurementCost: stats.totalCost,
       totalPaidAmount: stats.paidAmount,
       totalBalanceDue: stats.balanceDue,
     };
-  }));
+  });
+  rows.sort((a, b) => {
+    if (a.disabled !== b.disabled) return a.disabled ? 1 : -1;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+  res.json(rows);
 }));
 
 router.post('/', route(async (req, res) => {
   const body = req.body || {};
   const fields = vendorFields(body);
   const certificate = fields.category === 'Business' ? attachment(body.certificate) : null;
-  const id = await createRecord(vendors, req, { ...fields, certificate });
+  const id = await createRecord(vendors(), req, { ...fields, certificate });
   res.status(201).json({ id });
 }));
 
 router.get('/:id', route(async (req, res) => {
   const { certificate, createdBy, createdAt, ...fields } = await getRecord(vendorRef(req.params.id), 'Vendor not found.');
-  res.json({ ...fields, id: req.params.id, certificateName: certificate?.name || '' });
+  res.json({
+    ...fields,
+    id: req.params.id,
+    disabled: Boolean(fields.disabled),
+    certificateName: certificate?.name || '',
+  });
+}));
+
+router.patch('/:id/status', route(async (req, res) => {
+  const result = await setVendorStatus(req.params.id, req.body || {}, req.user.uid);
+  res.json(result);
 }));
 
 router.put('/:id', route(async (req, res) => {
@@ -189,3 +235,4 @@ router.get(['/:id/procurements/:procurementId/attachment', '/:id/receipts/:procu
 }));
 
 module.exports = router;
+module.exports.setVendorStatus = setVendorStatus;

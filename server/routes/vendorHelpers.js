@@ -121,6 +121,7 @@ function sendAttachment(res, file) {
 
 module.exports = {
   documentId,
+  requestId,
   RequestError,
   route,
   field,

@@ -23,7 +23,7 @@ import CategoryManagement from "./pages/admin/CategoryManagement";
 import AdminCombos from "./pages/admin/AdminCombos";
 import StockManagement from "./pages/admin/StockManagement";
 import {
-  VendorDirectory, VendorProfile, VendorEditor, VendorReceiptEditor, ProcurementDirectory, ProcurementEditor,
+  VendorDirectory, VendorProfile, VendorEditor, VendorReceiptEditor, ProcurementDirectory, ProcurementDetails, ProcurementEditor,
 } from "./pages/admin/AdminVendors";
 
 function App() {
@@ -155,6 +155,7 @@ function App() {
           {/* Procurements */}
           <Route path="procurements" element={<ProcurementDirectory />} />
           <Route path="procurements/new" element={<ProcurementEditor />} />
+          <Route path="procurements/:procurementId" element={<ProcurementDetails />} />
           <Route path="stock-management" element={<StockManagement />} />
 
           {/* Orders */}

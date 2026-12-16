@@ -3,19 +3,19 @@ import type { FormEvent, ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "react-toastify";
 import {
-  AlertCircle, ArrowLeft, Award, Building2, Calendar, Check, ClipboardList,
-  Download, FileSpreadsheet, FileText, Mail, MapPin, Package, PackagePlus, Pencil, Phone,
-  Plus, Search, ShieldCheck, Store, Upload, User, Users,
+  AlertCircle, ArrowLeft, Award, Ban, Building2, Calendar, Check, ClipboardList, CreditCard,
+  Download, ExternalLink, Eye, FileSpreadsheet, FileText, Mail, MapPin, Package, PackagePlus, Pencil, Phone,
+  Plus, Search, ShieldCheck, Store, Upload, User, Users, X,
 } from "lucide-react";
 import api from "../../services/api/api";
 import { productApi } from "../../services/api/productApi";
 import {
-  businessTypes, downloadVendorAttachment, exportExcelRows, gstModes, paymentStatuses,
-  procurementApiPath, procurementExcelColumns, readVendorAttachment, receiptUnitOptions,
+  businessTypes, downloadVendorAttachment, exportExcelRows, gstModes, paymentAttachmentPath, paymentStatuses,
+  procurementApiPath, procurementExcelColumns, procurementPath, readVendorAttachment, receiptUnitOptions,
   vendorApiPath, vendorError, vendorExcelColumns, vendorPath, vendorRoles,
 } from "../../services/api/vendorApi";
 import type {
-  GstMode, PaymentStatus, ProcurementExportRow, Vendor, VendorExportRow, VendorReceipt, VendorSummary,
+  GstMode, PaymentMode, PaymentStatus, ProcurementExportRow, ProcurementPayment, Vendor, VendorExportRow, VendorReceipt, VendorSummary,
 } from "../../services/api/vendorApi";
 import type { Product } from "../../types/index";
 import { extractGSTFromInclusivePrice, splitGST } from "../../utils/gstCalculations";
@@ -38,7 +38,7 @@ const sectionAccents = {
 
 type Accent = keyof typeof sectionAccents;
 
-function useVendorData<T>(path: string | undefined) {
+function useVendorData<T>(path: string | undefined, refreshKey = 0) {
   const [result, setResult] = useState<{ path: string; data?: T; error?: string }>();
   useEffect(() => {
     if (!path) return;
@@ -53,43 +53,48 @@ function useVendorData<T>(path: string | undefined) {
         }
       });
     return () => controller.abort();
-  }, [path]);
+  }, [path, refreshKey]);
   return result?.path === path ? result : undefined;
 }
 
-function Page({ title, subtitle, back, backLabel = "Back", icon, children, actions }: {
-  title: string;
+function Page({ title, titleBadge, subtitle, back, backLabel = "Back", icon, children, actions, compact }: {
+  title: ReactNode;
+  titleBadge?: ReactNode;
   subtitle?: string;
   back?: string;
   backLabel?: string;
   icon?: ReactNode;
   children: ReactNode;
   actions?: ReactNode;
+  compact?: boolean;
 }) {
   return (
-    <div className="mx-auto max-w-6xl space-y-6 pb-8">
+    <div className={`mx-auto max-w-6xl ${compact ? "space-y-3.5 pb-6" : "space-y-6 pb-8"}`}>
       {back && (
         <Link
           to={back}
-          className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-600 shadow-2xs transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+          className={`inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white font-medium text-slate-600 shadow-2xs transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 ${compact ? "px-3 py-1 text-xs" : "px-3.5 py-1.5 text-xs"}`}
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           {backLabel}
         </Link>
       )}
-      <header className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200/90 bg-gradient-to-r from-white via-white to-blue-50/60 p-5 shadow-xs sm:flex-row sm:items-center sm:px-6">
-        <div className="flex items-start gap-3.5 sm:items-center">
+      <header className={`flex flex-col justify-between gap-3 rounded-2xl border border-slate-200/90 bg-gradient-to-r from-white via-white to-blue-50/60 shadow-xs sm:flex-row sm:items-center ${compact ? "px-4 py-3" : "p-5 sm:px-6"}`}>
+        <div className="flex items-start gap-3 sm:items-center">
           {icon && (
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white shadow-sm shadow-blue-600/20">
+            <div className={`flex shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white shadow-sm shadow-blue-600/20 ${compact ? "h-9 w-9" : "h-11 w-11"}`}>
               {icon}
             </div>
           )}
           <div>
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">{title}</h1>
-            {subtitle && <p className="mt-0.5 text-sm text-slate-500">{subtitle}</p>}
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className={`font-bold tracking-tight text-slate-900 ${compact ? "text-lg sm:text-xl" : "text-xl sm:text-2xl"}`}>{title}</h1>
+              {titleBadge}
+            </div>
+            {subtitle && <p className="mt-0.5 text-xs sm:text-sm text-slate-500">{subtitle}</p>}
           </div>
         </div>
-        {actions && <div className="flex flex-wrap items-center gap-2.5">{actions}</div>}
+        {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
       </header>
       {children}
     </div>
@@ -193,6 +198,102 @@ function Attachment({ path, name }: { path: string; name: string }) {
   );
 }
 
+function detectAttachmentMime(bytes: Uint8Array, name: string) {
+  if (bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.length >= 5 &&
+      bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d) {
+    return "application/pdf";
+  }
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  return "";
+}
+
+function InvoicePreview({ path, name, compact }: { path: string; name: string; compact?: boolean }) {
+  const [state, setState] = useState<{ path: string; url?: string; mime?: string; error?: string }>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl = "";
+    api.get<Blob>(path, { responseType: "blob", signal: controller.signal })
+      .then(async ({ data }) => {
+        const buffer = await data.arrayBuffer();
+        if (controller.signal.aborted) return;
+        const mime = detectAttachmentMime(new Uint8Array(buffer), name);
+        objectUrl = URL.createObjectURL(new Blob([buffer], { type: mime || data.type || "application/octet-stream" }));
+        setState({ path, url: objectUrl, mime });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setState({ path, error: "Could not load invoice preview." });
+        }
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [path, name]);
+
+  const active = state?.path === path ? state : undefined;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Attachment path={path} name={name} />
+        {active?.url && (
+          <a
+            href={active.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+          >
+            <ExternalLink className="h-3.5 w-3.5 text-slate-500" />
+            Open full size
+          </a>
+        )}
+      </div>
+
+      {!active && (
+        <div role="status" className={`flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs text-slate-500 ${compact ? "py-4" : "py-6"}`}>
+          <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-blue-600" />
+          <span>Loading invoice preview…</span>
+        </div>
+      )}
+
+      {active?.error && (
+        <p className="text-xs text-slate-500">{active.error} Use the download button above to view it.</p>
+      )}
+
+      {active?.url && active.mime?.startsWith("image/") && (
+        <div className={`flex justify-center overflow-hidden rounded-xl border border-slate-200 bg-slate-100/70 ${compact ? "p-2" : "p-3"}`}>
+          <img
+            src={active.url}
+            alt={`Invoice ${name}`}
+            className={`${compact ? "max-h-64" : "max-h-[34rem]"} w-auto max-w-full rounded-lg bg-white object-contain shadow-2xs`}
+          />
+        </div>
+      )}
+
+      {active?.url && active.mime === "application/pdf" && (
+        <iframe
+          src={active.url}
+          title={`Invoice ${name}`}
+          className={`${compact ? "h-64" : "h-[34rem]"} w-full rounded-xl border border-slate-200 bg-white`}
+        />
+      )}
+    </div>
+  );
+}
+
 function categoryLabel(category: VendorSummary["category"]) {
   return category === "Business" ? "Business" : "Individual/Unregistered";
 }
@@ -221,12 +322,20 @@ export function VendorDirectory() {
   const businessCount = allVendors.filter(v => v.category === "Business").length;
   const individualCount = allVendors.length - businessCount;
 
-  const matches = result?.data?.filter(vendor => {
-    const label = categoryLabel(vendor.category);
-    if (filter !== "All" && label !== filter) return false;
-    return [vendor.name, vendor.businessType ?? "", vendor.phone].some(value => value.toLowerCase().includes(query)) ||
-      (phoneQuery && vendor.phone.replace(/\D/g, "").includes(phoneQuery));
-  });
+  const matches = result?.data
+    ?.filter(vendor => {
+      const label = categoryLabel(vendor.category);
+      if (filter !== "All" && label !== filter) return false;
+      return [vendor.name, vendor.businessType ?? "", vendor.phone].some(value => value.toLowerCase().includes(query)) ||
+        (phoneQuery && vendor.phone.replace(/\D/g, "").includes(phoneQuery));
+    })
+    .slice()
+    .sort((a, b) => {
+      const aDisabled = Boolean(a.disabled);
+      const bDisabled = Boolean(b.disabled);
+      if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
   const [exporting, setExporting] = useState(false);
 
   async function exportVendors() {
@@ -237,6 +346,12 @@ export function VendorDirectory() {
       const visibleIds = new Set(matches.map(v => v.id));
       const rows = data
         .filter(row => visibleIds.has(row.id))
+        .sort((a, b) => {
+          const aDisabled = Boolean(a.disabled);
+          const bDisabled = Boolean(b.disabled);
+          if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
+          return a.name.localeCompare(b.name);
+        })
         .map(row => ({
           ...vendorExcelColumns(row),
           "Total Procurements": row.procurementCount,
@@ -248,7 +363,16 @@ export function VendorDirectory() {
         toast.info("No vendors to export.");
         return;
       }
-      exportExcelRows(rows, "Vendors", "vendors");
+      exportExcelRows(rows, "Vendors", "vendors", {
+        primaryHeaderRgb: "1E3A8A",
+        secondaryHeaderRgb: "0F766E",
+        secondaryHeaderKeys: [
+          "Total Procurements",
+          "Total Procurement Cost (₹)",
+          "Total Paid Amount (₹)",
+          "Total Balance Due (₹)",
+        ],
+      });
       toast.success("Vendors exported to Excel.");
     } catch (err) {
       toast.error(vendorError(err, "Could not export vendors."));
@@ -362,27 +486,36 @@ export function VendorDirectory() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  {["Vendor", "Category", "Supplier role", "Phone", "Procurement"].map(label => (
+                  {["Vendor", "Category", "Supplier role", "Phone", "Actions"].map(label => (
                     <th key={label} scope="col" className="px-3 py-3">{label}</th>
                   ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {matches.map(vendor => (
-                  <tr key={vendor.id} className="transition hover:bg-slate-50/80">
+                  <tr key={vendor.id} className={`transition ${vendor.disabled ? "bg-slate-50/70 opacity-75 hover:bg-slate-100/70" : "hover:bg-slate-50/80"}`}>
                     <td className="px-3 py-3.5">
                       <div className="flex items-center gap-3">
                         <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${
-                          vendor.category === "Business"
-                            ? "bg-indigo-100 text-indigo-700"
-                            : "bg-emerald-100 text-emerald-700"
+                          vendor.disabled
+                            ? "bg-slate-200 text-slate-500"
+                            : vendor.category === "Business"
+                              ? "bg-indigo-100 text-indigo-700"
+                              : "bg-emerald-100 text-emerald-700"
                         }`}>
                           {vendor.name.trim().charAt(0).toUpperCase() || "V"}
                         </div>
                         <div>
-                          <Link className="font-semibold text-slate-900 hover:text-blue-600" to={vendorPath(vendor.id)}>
-                            {vendor.name}
-                          </Link>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Link className="font-semibold text-slate-900 hover:text-blue-600" to={vendorPath(vendor.id)}>
+                              {vendor.name}
+                            </Link>
+                            {vendor.disabled && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-600/20">
+                                Disabled
+                              </span>
+                            )}
+                          </div>
                           {vendor.businessType && (
                             <div className="text-xs text-slate-500">{vendor.businessType}</div>
                           )}
@@ -406,10 +539,23 @@ export function VendorDirectory() {
                       </span>
                     </td>
                     <td className="px-3 py-3.5 whitespace-nowrap">
-                      <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={`${vendorPath(vendor.id)}/procurement`}>
-                        <PackagePlus className="h-3.5 w-3.5 text-blue-600" />
-                        Procurement
-                      </Link>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={vendorPath(vendor.id)}>
+                          <Eye className="h-3.5 w-3.5 text-blue-600" />
+                          View
+                        </Link>
+                        {vendor.disabled ? (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-500">
+                            <Ban className="h-3 w-3" />
+                            Disabled
+                          </span>
+                        ) : (
+                          <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={`${vendorPath(vendor.id)}/procurement`}>
+                            <PackagePlus className="h-3.5 w-3.5 text-blue-600" />
+                            Procurement
+                          </Link>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -436,17 +582,79 @@ function paymentBadgeClasses(status?: PaymentStatus) {
   return "bg-amber-50 text-amber-700 ring-amber-600/20";
 }
 
-function DetailList({ items }: { items: [string, string | undefined][] }) {
-  const visible = items.filter(([, value]) => Boolean(value));
+function localTodayDate() {
+  const today = new Date();
+  return [today.getFullYear(), today.getMonth() + 1, today.getDate()]
+    .map(part => String(part).padStart(2, "0")).join("-");
+}
+
+function computePaymentSummary(entry?: VendorReceipt | null) {
+  if (!entry) {
+    return { hasCost: false, totalCost: 0, paidAmount: 0, balanceDue: 0 };
+  }
+  const hasCost = entry.totalCost != null;
+  const totalCost = Math.round((entry.totalCost ?? 0) * 100) / 100;
+  const paidAmount = Math.round(
+    (entry.paidAmount ?? (entry.paymentStatus === "Paid" ? totalCost : 0)) * 100,
+  ) / 100;
+  const balanceDue = Math.round(
+    (entry.balanceDue ?? (entry.paymentStatus === "Pending" ? totalCost : Math.max(0, totalCost - paidAmount))) * 100,
+  ) / 100;
+  return { hasCost, totalCost, paidAmount, balanceDue };
+}
+
+function CompactPanel({ title, icon, accent = "blue", action, children }: {
+  title: string;
+  icon?: ReactNode;
+  accent?: Accent;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  const headingId = useId();
+  return (
+    <section
+      aria-labelledby={headingId}
+      className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3.5 py-2.5">
+        <div className="flex items-center gap-2">
+          {icon && (
+            <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${sectionAccents[accent]}`}>
+              {icon}
+            </div>
+          )}
+          <h2 id={headingId} className="text-xs font-semibold uppercase tracking-wide text-slate-700">{title}</h2>
+        </div>
+        {action}
+      </div>
+      <div className="p-3.5">{children}</div>
+    </section>
+  );
+}
+
+function CompactInfoGrid({ items, columns = "grid-cols-2 sm:grid-cols-3" }: {
+  items: { label: string; value?: ReactNode; span?: boolean; mono?: boolean; tone?: "default" | "emerald" | "amber" }[];
+  columns?: string;
+}) {
+  const visible = items.filter(item => item.value !== undefined && item.value !== "" && item.value !== null && item.value !== false);
   if (visible.length === 0) return null;
   return (
-    <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 sm:col-span-2">
-      {visible.map(([label, value]) => (
-        <div key={label} className="rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5">
-          <dt className="text-xs font-medium text-slate-500">{label}</dt>
-          <dd className="mt-0.5 break-words whitespace-pre-line text-sm font-medium text-slate-900">{value}</dd>
-        </div>
-      ))}
+    <dl className={`grid gap-x-4 gap-y-2.5 ${columns}`}>
+      {visible.map(item => {
+        const toneClass = item.tone === "emerald"
+          ? "text-emerald-700"
+          : item.tone === "amber"
+            ? "text-amber-700"
+            : "text-slate-900";
+        return (
+          <div key={item.label} className={`min-w-0 ${item.span ? "col-span-full" : ""}`}>
+            <dt className="text-[11px] font-medium text-slate-400">{item.label}</dt>
+            <dd className={`mt-0.5 break-words whitespace-pre-line text-xs sm:text-sm font-medium ${toneClass} ${item.mono ? "font-mono" : ""}`}>
+              {item.value}
+            </dd>
+          </div>
+        );
+      })}
     </dl>
   );
 }
@@ -454,166 +662,256 @@ function DetailList({ items }: { items: [string, string | undefined][] }) {
 export function VendorProfile() {
   const { vendorId = "" } = useParams();
   const path = vendorPath(vendorId);
-  const result = useVendorData<Vendor>(path);
-  const receipts = useVendorData<VendorReceipt[]>(`${path}/procurements`);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [statusBusy, setStatusBusy] = useState(false);
+  const [paymentTarget, setPaymentTarget] = useState<VendorReceipt | null>(null);
+  const result = useVendorData<Vendor>(path, refreshKey);
+  const receipts = useVendorData<VendorReceipt[]>(`${path}/procurements`, refreshKey);
   const vendor = result?.data;
   const business = vendor?.category === "Business";
+  const receiptList = receipts?.data ?? [];
+  const vendorTotals = receiptList.reduce(
+    (acc, item) => {
+      const summary = computePaymentSummary(item);
+      if (!summary.hasCost) return acc;
+      acc.spend = Math.round((acc.spend + summary.totalCost) * 100) / 100;
+      acc.paid = Math.round((acc.paid + summary.paidAmount) * 100) / 100;
+      acc.due = Math.round((acc.due + summary.balanceDue) * 100) / 100;
+      return acc;
+    },
+    { spend: 0, paid: 0, due: 0 },
+  );
+
+  async function toggleVendorStatus() {
+    if (!vendor || statusBusy) return;
+    const nextDisabled = !vendor.disabled;
+    setStatusBusy(true);
+    try {
+      await api.patch(`${path}/status`, { disabled: nextDisabled });
+      toast.success(nextDisabled ? "Vendor disabled." : "Vendor enabled.");
+      setRefreshKey(key => key + 1);
+    } catch (err) {
+      toast.error(vendorError(err, "Could not update vendor status."));
+    } finally {
+      setStatusBusy(false);
+    }
+  }
 
   return (
     <Page
+      compact
       back={vendorApiPath}
       backLabel="All vendors"
       title={vendor?.name || "Vendor"}
+      titleBadge={vendor?.disabled && (
+        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">
+          <Ban className="h-3 w-3" />
+          Disabled
+        </span>
+      )}
       subtitle={vendor ? `${categoryLabel(vendor.category)}${business && vendor.businessType ? ` · ${vendor.businessType}` : !business && vendor.role ? ` · ${vendor.role}` : ""}` : undefined}
-      icon={business ? <Building2 className="h-5 w-5" /> : <User className="h-5 w-5" />}
+      icon={business ? <Building2 className="h-4 w-4" /> : <User className="h-4 w-4" />}
       actions={vendor && <>
-        <Link className={secondary} to={`${path}/edit`}>
-          <Pencil className="h-4 w-4" />
+        <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={`${path}/edit`}>
+          <Pencil className="h-3.5 w-3.5" />
           Edit Vendor
         </Link>
-        <Link className={primary} to={`${path}/procurement`}>
-          <PackagePlus className="h-4 w-4" />
-          Procurement
-        </Link>
+        {!vendor.disabled && (
+          <Link className={`${primary} !px-3 !py-1.5 !text-xs`} to={`${path}/procurement`}>
+            <PackagePlus className="h-3.5 w-3.5" />
+            Procurement
+          </Link>
+        )}
       </>}
     >
       {!vendor && <Message loading="Loading vendor…" error={result?.error} />}
       {vendor && <>
-        <Section title="Vendor details" icon={<User className="h-4 w-4" />} accent="blue">
-          <DetailList items={[
-            ["Category", categoryLabel(vendor.category)],
-            ["Supplier role", !business ? vendor.role || "" : ""],
-            ["Business type", business ? vendor.businessType || "" : ""],
-            ["Registration No./ CIN", business ? vendor.registrationNumber || "" : ""],
-            ["Proprietor name", business ? vendor.proprietorName || "" : ""],
-            ["Contact person", vendor.contactName],
-            ["Phone", vendor.phone],
-            ["Email", vendor.email],
-          ]} />
-        </Section>
+        <div className="grid gap-3 lg:grid-cols-3">
+          <CompactPanel title="Vendor details" icon={<User className="h-3.5 w-3.5" />} accent="blue">
+            <CompactInfoGrid
+              columns="grid-cols-2"
+              items={[
+                { label: "Category", value: categoryLabel(vendor.category) },
+                { label: "Supplier role", value: !business ? vendor.role || "" : "" },
+                { label: "Business type", value: business ? vendor.businessType || "" : "" },
+                { label: "Reg. No. / CIN", value: business ? vendor.registrationNumber || "" : "" },
+                { label: "Proprietor", value: business ? vendor.proprietorName || "" : "" },
+                { label: "Contact person", value: vendor.contactName },
+                { label: "Phone", value: vendor.phone },
+                { label: "Email", value: vendor.email, span: true },
+              ]}
+            />
+          </CompactPanel>
 
-        <Section title={business ? "Billing address" : "Address"} icon={<MapPin className="h-4 w-4" />} accent="emerald">
-          <DetailList items={vendor.village ? [
-            ["Street / Landmark", vendor.addressLine || ""],
-            ["Village / Town", vendor.village],
-            ["P.O. (Post Office)", vendor.postOffice || ""],
-            ["P.S. (Police Station)", vendor.policeStation || ""],
-            ["District", vendor.district || ""],
-            ["State", vendor.state || ""],
-            ["PIN code", vendor.pincode || ""],
-          ] : [
-            [business ? "Billing address" : "Address", vendor.address || ""],
-          ]} />
-        </Section>
+          <CompactPanel title={business ? "Billing address" : "Address"} icon={<MapPin className="h-3.5 w-3.5" />} accent="emerald">
+            <CompactInfoGrid
+              columns="grid-cols-2"
+              items={vendor.village ? [
+                { label: "Street / Landmark", value: vendor.addressLine || "", span: true },
+                { label: "Village / Town", value: vendor.village },
+                { label: "P.O.", value: vendor.postOffice || "" },
+                { label: "P.S.", value: vendor.policeStation || "" },
+                { label: "District", value: vendor.district || "" },
+                { label: "State", value: vendor.state || "" },
+                { label: "PIN code", value: vendor.pincode || "" },
+              ] : [
+                { label: business ? "Billing address" : "Address", value: vendor.address || "", span: true },
+              ]}
+            />
+          </CompactPanel>
 
-        <Section title="Tax and compliance" icon={<ShieldCheck className="h-4 w-4" />} accent="violet">
-          <DetailList items={[
-            ["PAN", vendor.pan],
-            ["Aadhaar number", vendor.aadharNumber],
-            ["GST registration", business ? vendor.gstRegistered || "" : ""],
-            ["GSTIN", business ? vendor.gstin : ""],
-            ["FSSAI number", business ? vendor.fssaiNumber : ""],
-            ["FSSAI validity date", business && vendor.fssaiExpiry ? displayDate(vendor.fssaiExpiry) : ""],
-          ]} />
-          {business && vendor.certificateName && (
-            <div className="sm:col-span-2">
-              <p className="mb-1.5 text-xs font-medium text-slate-500">FSSAI certificate</p>
-              <Attachment path={`${path}/certificate`} name={vendor.certificateName} />
+          <CompactPanel title="Tax & compliance" icon={<ShieldCheck className="h-3.5 w-3.5" />} accent="violet">
+            <CompactInfoGrid
+              columns="grid-cols-2"
+              items={[
+                { label: "PAN", value: vendor.pan, mono: true },
+                { label: "Aadhaar", value: vendor.aadharNumber, mono: true },
+                { label: "GST registered", value: business ? vendor.gstRegistered || "" : "" },
+                { label: "GSTIN", value: business ? vendor.gstin : "", mono: true },
+                { label: "FSSAI number", value: business ? vendor.fssaiNumber : "", mono: true },
+                { label: "FSSAI validity", value: business && vendor.fssaiExpiry ? displayDate(vendor.fssaiExpiry) : "" },
+              ]}
+            />
+            {business && vendor.certificateName && (
+              <div className="mt-2.5 border-t border-slate-100 pt-2.5">
+                <p className="mb-1 text-[11px] font-medium text-slate-400">FSSAI certificate</p>
+                <Attachment path={`${path}/certificate`} name={vendor.certificateName} />
+              </div>
+            )}
+          </CompactPanel>
+        </div>
+
+        <section className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                <ClipboardList className="h-4 w-4 text-blue-600" />
+                Procurement history
+              </h2>
+              {receipts?.data && (
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
+                  {receipts.data.length}
+                </span>
+              )}
             </div>
-          )}
-        </Section>
-
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-              <ClipboardList className="h-4 w-4 text-blue-600" />
-              Procurement history
-            </h2>
-            {receipts?.data && (
-              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-                {receipts.data.length} {receipts.data.length === 1 ? "entry" : "entries"}
-              </span>
+            {receiptList.some(item => item.totalCost != null) && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-slate-600">
+                  Spend <strong className="tabular-nums text-slate-900">{formatInr(vendorTotals.spend)}</strong>
+                </span>
+                <span className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-emerald-700">
+                  Paid <strong className="tabular-nums">{formatInr(vendorTotals.paid)}</strong>
+                </span>
+                {vendorTotals.due > 0 && (
+                  <span className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1 text-amber-700">
+                    Due <strong className="tabular-nums">{formatInr(vendorTotals.due)}</strong>
+                  </span>
+                )}
+              </div>
             )}
           </div>
           {!receipts?.data && <Message error={receipts?.error} loading="Loading procurement history…" />}
           {receipts?.data?.length === 0 && (
-            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-              <Package className="mx-auto h-8 w-8 text-slate-300" />
-              <p className="mt-2 text-sm font-medium text-slate-700">No procurements recorded yet.</p>
-              <p className="mt-1 text-xs text-slate-500">Use Procurement to log the first purchase from this vendor.</p>
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center">
+              <Package className="mx-auto h-6 w-6 text-slate-300" />
+              <p className="mt-1.5 text-sm font-medium text-slate-700">No procurements recorded yet.</p>
+              <p className="mt-0.5 text-xs text-slate-500">Use Procurement to log the first purchase from this vendor.</p>
             </div>
           )}
           {receipts?.data?.map(receipt => {
-            const isProcurement = receipt.totalCost != null;
+            const summary = computePaymentSummary(receipt);
+            const isProcurement = summary.hasCost;
             return (
-              <article key={receipt.id} className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-3">
-                  <div className="flex items-center gap-2.5">
-                    <Calendar className="h-4 w-4 text-blue-600" />
-                    <h3 className="text-sm font-semibold text-slate-900">{displayDate(receipt.receivedDate)}</h3>
-                  </div>
+              <article key={receipt.id} className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3.5 py-2">
                   <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                      <Calendar className="h-3.5 w-3.5 text-blue-600" />
+                      {displayDate(receipt.receivedDate)}
+                    </span>
                     {receipt.paymentStatus && (
-                      <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ${paymentBadgeClasses(receipt.paymentStatus)}`}>
+                      <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${paymentBadgeClasses(receipt.paymentStatus)}`}>
                         {receipt.paymentStatus}
                       </span>
                     )}
+                    {receipt.paymentMode && (
+                      <span className="inline-flex items-center rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
+                        {receipt.paymentMode}
+                      </span>
+                    )}
+                    {receipt.transactionId && (
+                      <span className="break-all font-mono text-[11px] text-slate-500">UTR: {receipt.transactionId}</span>
+                    )}
                     {receipt.reference && (
-                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200">
-                        <FileText className="h-3.5 w-3.5 text-slate-400" />
+                      <span className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200">
+                        <FileText className="h-3 w-3 text-slate-400" />
                         {receipt.reference}
                       </span>
                     )}
                   </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isProcurement && summary.balanceDue > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentTarget(receipt)}
+                        className={`${primary} !px-2.5 !py-1 !text-xs`}
+                      >
+                        <CreditCard className="h-3 w-3" />
+                        Record Payment
+                      </button>
+                    )}
+                    <Link
+                      to={procurementPath(receipt.id)}
+                      className={`${secondary} !px-2.5 !py-1 !text-xs`}
+                    >
+                      <Eye className="h-3 w-3 text-blue-600" />
+                      Details
+                    </Link>
+                  </div>
                 </div>
-                <div className="p-5">
+                <div className="px-3.5 py-2.5">
                   {isProcurement ? (
-                    <div className="space-y-3 text-sm">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <p className="font-semibold text-slate-900">{receipt.product || receipt.items[0]?.product}</p>
-                          <p className="mt-0.5 text-xs text-slate-500">
-                            {receipt.quantity} {receipt.unit} @ {formatInr(receipt.ratePerUnit ?? 0)} / {receipt.unit}
-                          </p>
+                    <div className="space-y-2 text-sm">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                          <Link to={procurementPath(receipt.id)} className="font-semibold text-slate-900 hover:text-blue-600">
+                            {receipt.product || receipt.items[0]?.product}
+                          </Link>
+                          <span className="text-xs text-slate-500">
+                            {receipt.quantity} {receipt.unit} @ {formatInr(receipt.ratePerUnit ?? 0)}/{receipt.unit}
+                          </span>
                         </div>
-                        <div className="text-right">
-                          <p className="text-xs text-slate-500">Total Procurement Cost</p>
-                          <p className="text-base font-bold text-slate-900">{formatInr(receipt.totalCost ?? 0)}</p>
-                        </div>
+                        <p className="text-sm font-bold tabular-nums text-slate-900">
+                          {formatInr(receipt.totalCost ?? 0)}
+                        </p>
                       </div>
-                      <div className="grid gap-2 rounded-xl bg-slate-50/80 px-3.5 py-2.5 text-xs text-slate-600 sm:grid-cols-2">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-slate-50 px-3 py-1.5 text-xs text-slate-600">
                         {receipt.gstMode && receipt.gstMode !== "GST Not Applicable" && (
                           <>
-                            <div className="flex justify-between gap-2">
-                              <span>Base Amount (excl. GST)</span>
-                              <span className="font-semibold text-slate-900">{formatInr(receipt.taxableAmount ?? 0)}</span>
-                            </div>
-                            <div className="flex justify-between gap-2">
-                              <span>CGST (2.5%) + SGST (2.5%)</span>
-                              <span className="font-semibold text-slate-900">
-                                {formatInr(receipt.cgstAmount ?? 0)} + {formatInr(receipt.sgstAmount ?? 0)}
-                              </span>
-                            </div>
+                            <span>
+                              Base <strong className="font-semibold text-slate-900">{formatInr(receipt.taxableAmount ?? 0)}</strong>
+                            </span>
+                            <span>
+                              GST (2.5%+2.5%) <strong className="font-semibold text-slate-900">{formatInr(receipt.cgstAmount ?? 0)} + {formatInr(receipt.sgstAmount ?? 0)}</strong>
+                            </span>
                           </>
                         )}
-                        <div className="flex justify-between gap-2">
-                          <span>{receipt.gstMode && receipt.gstMode !== "GST Not Applicable" ? "Purchase Amount (incl. GST)" : "Purchase Amount"}</span>
-                          <span className="font-semibold text-emerald-700">{formatInr(receipt.purchaseAmount ?? 0)}</span>
-                        </div>
-                        <div className="flex justify-between gap-2">
-                          <span>Transportation</span>
-                          <span className="font-semibold text-slate-900">{formatInr(receipt.transportationCost ?? 0)}</span>
-                        </div>
-                        {receipt.paymentStatus === "Partial" && (
+                        <span>
+                          Purchase <strong className="font-semibold text-emerald-700">{formatInr(receipt.purchaseAmount ?? 0)}</strong>
+                        </span>
+                        {(receipt.transportationCost ?? 0) > 0 && (
+                          <span>
+                            Transport <strong className="font-semibold text-slate-900">{formatInr(receipt.transportationCost ?? 0)}</strong>
+                          </span>
+                        )}
+                        {(receipt.paymentStatus === "Partial" || receipt.paymentStatus === "Pending") && (
                           <>
-                            <div className="flex justify-between gap-2">
-                              <span>Paid Amount</span>
-                              <span className="font-semibold text-slate-900">{formatInr(receipt.paidAmount ?? 0)}</span>
-                            </div>
-                            <div className="flex justify-between gap-2">
-                              <span>Balance Due</span>
-                              <span className="font-semibold text-amber-700">{formatInr(receipt.balanceDue ?? 0)}</span>
-                            </div>
+                            <span>
+                              Paid <strong className="font-semibold text-slate-900">{formatInr(summary.paidAmount)}</strong>
+                            </span>
+                            <span>
+                              Due <strong className="font-semibold text-amber-700">{formatInr(summary.balanceDue)}</strong>
+                            </span>
                           </>
                         )}
                       </div>
@@ -621,14 +919,14 @@ export function VendorProfile() {
                   ) : (
                     <ul className="divide-y divide-slate-100">
                       {receipt.items.map((item, index) => (
-                        <li key={index} className="py-2.5 first:pt-0 last:pb-0 text-sm">
+                        <li key={index} className="py-1.5 first:pt-0 last:pb-0 text-sm">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <p className="font-semibold text-slate-900">{item.product}</p>
-                            <span className="rounded-lg bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700">
+                            <span className="rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
                               {item.quantity} {item.unit} received
                             </span>
                           </div>
-                          <p className="mt-1 text-xs text-slate-500">
+                          <p className="mt-0.5 text-xs text-slate-500">
                             {[
                               item.batch && `Batch ${item.batch}`,
                               item.packedDate && `Packed ${displayDate(item.packedDate)}`,
@@ -636,8 +934,8 @@ export function VendorProfile() {
                             ].filter(Boolean).join(" · ")}
                           </p>
                           {(item.rejectedQuantity ?? 0) > 0 && (
-                            <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700">
-                              <AlertCircle className="h-3.5 w-3.5" />
+                            <p className="mt-1 inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700">
+                              <AlertCircle className="h-3 w-3" />
                               {item.rejectedQuantity} {item.unit} rejected · {item.rejectionReason}
                             </p>
                           )}
@@ -645,14 +943,16 @@ export function VendorProfile() {
                       ))}
                     </ul>
                   )}
-                  {receipt.notes && (
-                    <p className="mt-3 rounded-xl bg-slate-50 px-3.5 py-2.5 whitespace-pre-wrap text-xs text-slate-600">
-                      {receipt.notes}
-                    </p>
-                  )}
-                  {receipt.attachmentName && (
-                    <div className="mt-3">
-                      <Attachment name={receipt.attachmentName} path={`${path}/procurements/${receipt.id}/attachment`} />
+                  {(receipt.notes || receipt.attachmentName) && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      {receipt.notes && (
+                        <p className="rounded-lg bg-slate-50 px-2.5 py-1.5 whitespace-pre-wrap text-xs text-slate-600">
+                          {receipt.notes}
+                        </p>
+                      )}
+                      {receipt.attachmentName && (
+                        <Attachment name={receipt.attachmentName} path={`${path}/procurements/${receipt.id}/attachment`} />
+                      )}
                     </div>
                   )}
                 </div>
@@ -660,6 +960,46 @@ export function VendorProfile() {
             );
           })}
         </section>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-white px-4 py-3 shadow-2xs">
+          <div>
+            <p className="text-xs font-semibold text-slate-800">
+              {vendor.disabled ? "Vendor is disabled" : "Vendor status"}
+            </p>
+            <p className="text-xs text-slate-500">
+              {vendor.disabled
+                ? "Disabled vendors appear at the bottom of the vendors list and cannot be selected for new procurements."
+                : "Disable this vendor to move them to the bottom of the list and hide them from new procurements."}
+            </p>
+          </div>
+          {vendor.disabled ? (
+            <button
+              type="button"
+              disabled={statusBusy}
+              onClick={toggleVendorStatus}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Check className="h-3.5 w-3.5" />
+              {statusBusy ? "Enabling…" : "Enable Vendor"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={statusBusy}
+              onClick={toggleVendorStatus}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700 shadow-2xs transition hover:border-rose-300 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Ban className="h-3.5 w-3.5" />
+              {statusBusy ? "Disabling…" : "Disable Vendor"}
+            </button>
+          )}
+        </div>
+
+        <RecordPaymentModal
+          entry={paymentTarget}
+          onClose={() => setPaymentTarget(null)}
+          onSaved={() => setRefreshKey(key => key + 1)}
+        />
       </>}
     </Page>
   );
@@ -1062,7 +1402,9 @@ function VendorForm({ vendor }: { vendor?: Vendor }) {
 }
 
 export function ProcurementDirectory() {
-  const result = useVendorData<VendorReceipt[]>(procurementApiPath);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [paymentTarget, setPaymentTarget] = useState<VendorReceipt | null>(null);
+  const result = useVendorData<VendorReceipt[]>(procurementApiPath, refreshKey);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"All" | PaymentStatus>("All");
   const query = search.trim().toLowerCase();
@@ -1081,7 +1423,7 @@ export function ProcurementDirectory() {
   const matches = result?.data?.filter(entry => {
     if (statusFilter !== "All" && (entry.paymentStatus ?? "Pending") !== statusFilter) return false;
     const productName = entry.product || entry.items[0]?.product || "";
-    return [entry.vendorName ?? "", productName, entry.reference ?? ""]
+    return [entry.vendorName ?? "", productName, entry.reference ?? "", entry.transactionId ?? ""]
       .some(value => value.toLowerCase().includes(query));
   });
   const [exporting, setExporting] = useState(false);
@@ -1092,6 +1434,7 @@ export function ProcurementDirectory() {
     try {
       const { data } = await api.get<ProcurementExportRow[]>(`${procurementApiPath}/export`);
       const visibleIds = new Set(matches.map(entry => entry.id));
+      const vendorKeys = Object.keys(vendorExcelColumns(null));
       const rows = data
         .filter(row => visibleIds.has(row.id))
         .map(row => ({
@@ -1106,7 +1449,11 @@ export function ProcurementDirectory() {
         toast.info("No procurements to export.");
         return;
       }
-      exportExcelRows(rows, "Procurements", "procurements");
+      exportExcelRows(rows, "Procurements", "procurements", {
+        primaryHeaderRgb: "1E3A8A",
+        secondaryHeaderRgb: "334155",
+        secondaryHeaderKeys: vendorKeys,
+      });
       toast.success("Procurements exported to Excel.");
     } catch (err) {
       toast.error(vendorError(err, "Could not export procurements."));
@@ -1189,7 +1536,7 @@ export function ProcurementDirectory() {
               type="search"
               value={search}
               onChange={event => setSearch(event.target.value)}
-              placeholder="Search by vendor, product, or reference…"
+              placeholder="Search by vendor, product, reference, or transaction ID…"
             />
           </div>
           <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-1">
@@ -1229,7 +1576,7 @@ export function ProcurementDirectory() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  {["Date", "Vendor", "Product / Item", "Qty & Rate", "GST", "Total Cost", "Payment"].map(label => (
+                  {["Date", "Vendor", "Product / Item", "Qty & Rate", "GST", "Total Cost", "Payment", "Details"].map(label => (
                     <th key={label} scope="col" className="px-3 py-3">{label}</th>
                   ))}
                 </tr>
@@ -1239,11 +1586,14 @@ export function ProcurementDirectory() {
                   const itemName = entry.product || entry.items[0]?.product || "—";
                   const qty = entry.quantity ?? entry.items[0]?.quantity;
                   const unitLabel = entry.unit ?? entry.items[0]?.unit ?? "";
-                  const hasCost = entry.totalCost != null;
+                  const summary = computePaymentSummary(entry);
+                  const hasCost = summary.hasCost;
                   return (
                     <tr key={entry.id} className="transition hover:bg-slate-50/80">
                       <td className="px-3 py-3.5 whitespace-nowrap font-medium text-slate-900">
-                        {displayDate(entry.receivedDate)}
+                        <Link className="hover:text-blue-600 hover:underline" to={procurementPath(entry.id)}>
+                          {displayDate(entry.receivedDate)}
+                        </Link>
                       </td>
                       <td className="px-3 py-3.5">
                         {entry.vendorId ? (
@@ -1260,8 +1610,16 @@ export function ProcurementDirectory() {
                         )}
                       </td>
                       <td className="px-3 py-3.5">
-                        <div className="font-medium text-slate-900">{itemName}</div>
+                        <Link className="font-medium text-slate-900 hover:text-blue-600 hover:underline" to={procurementPath(entry.id)}>
+                          {itemName}
+                        </Link>
                         {entry.reference && <div className="text-xs text-slate-500">{entry.reference}</div>}
+                        {entry.transactionId && <div className="break-all text-xs text-slate-500">Transaction ID: {entry.transactionId}</div>}
+                        {entry.attachmentName && (
+                          <div className="mt-1.5">
+                            <Attachment name={entry.attachmentName} path={`${procurementApiPath}/${entry.id}/attachment`} />
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-3.5 whitespace-nowrap text-slate-700">
                         {qty != null ? (
@@ -1299,15 +1657,34 @@ export function ProcurementDirectory() {
                             <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ${paymentBadgeClasses(entry.paymentStatus)}`}>
                               {entry.paymentStatus}
                             </span>
-                            {entry.paymentStatus === "Partial" && (
+                            {entry.paymentMode && <div className="mt-1 text-xs text-slate-500">{entry.paymentMode}</div>}
+                            {hasCost && summary.balanceDue > 0 && (
                               <div className="mt-1 text-xs text-amber-700">
-                                Due {formatInr(entry.balanceDue ?? 0)}
+                                Due {formatInr(summary.balanceDue)}
                               </div>
                             )}
                           </div>
                         ) : (
                           <span className="text-xs text-slate-400">—</span>
                         )}
+                      </td>
+                      <td className="px-3 py-3.5 whitespace-nowrap">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={procurementPath(entry.id)}>
+                            <Eye className="h-3.5 w-3.5 text-blue-600" />
+                            View
+                          </Link>
+                          {hasCost && summary.balanceDue > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setPaymentTarget(entry)}
+                              className={`${primary} !px-2.5 !py-1.5 !text-xs`}
+                            >
+                              <CreditCard className="h-3.5 w-3.5" />
+                              Record Payment
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1317,6 +1694,298 @@ export function ProcurementDirectory() {
           )}
         </div>
       </div>
+      <RecordPaymentModal
+        entry={paymentTarget}
+        onClose={() => setPaymentTarget(null)}
+        onSaved={() => setRefreshKey(key => key + 1)}
+      />
+    </Page>
+  );
+}
+
+function PaymentHistoryItem({ procurementId, payment, index }: {
+  procurementId: string;
+  payment: ProcurementPayment;
+  index: number;
+}) {
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const attachPath = payment.attachmentName ? paymentAttachmentPath(procurementId, payment.id) : "";
+
+  return (
+    <div className="rounded-lg border border-slate-200/80 bg-slate-50/50 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200">
+            {payment.isInitial ? "Initial" : `#${index + 1}`}
+          </span>
+          {payment.paidDate && (
+            <span className="text-xs font-medium text-slate-700">{displayDate(payment.paidDate)}</span>
+          )}
+          {payment.paymentMode && (
+            <span className="inline-flex items-center rounded-md bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
+              {payment.paymentMode}
+            </span>
+          )}
+          {payment.transactionId && (
+            <span className="break-all font-mono text-[11px] text-slate-600">UTR: {payment.transactionId}</span>
+          )}
+        </div>
+        <span className="text-sm font-bold tabular-nums text-emerald-700">{formatInr(payment.amount)}</span>
+      </div>
+      {payment.notes && (
+        <p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">{payment.notes}</p>
+      )}
+      {payment.attachmentName && attachPath && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Attachment path={attachPath} name={payment.attachmentName} />
+          <button
+            type="button"
+            onClick={() => setPreviewOpen(open => !open)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+          >
+            <Eye className="h-3 w-3 text-slate-500" />
+            {previewOpen ? "Hide" : "Preview"}
+          </button>
+          {previewOpen && (
+            <div className="mt-1.5 w-full">
+              <InvoicePreview compact path={attachPath} name={payment.attachmentName} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProcurementDetails() {
+  const { procurementId = "" } = useParams();
+  const path = procurementId ? procurementPath(procurementId) : undefined;
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [showPayModal, setShowPayModal] = useState(false);
+  const result = useVendorData<VendorReceipt>(path, refreshKey);
+  const entry = result?.data;
+  const itemName = entry ? (entry.product || entry.items?.[0]?.product || "Procurement") : "Procurement";
+  const qty = entry ? (entry.quantity ?? entry.items?.[0]?.quantity) : undefined;
+  const unitLabel = entry ? (entry.unit ?? entry.items?.[0]?.unit ?? "") : "";
+  const rate = entry ? (entry.ratePerUnit ?? entry.items?.[0]?.ratePerUnit) : undefined;
+  const { hasCost, totalCost, paidAmount, balanceDue } = computePaymentSummary(entry);
+  const payments = entry?.payments ?? [];
+
+  return (
+    <Page
+      compact
+      back={procurementApiPath}
+      backLabel="All procurements"
+      title={entry?.vendorName ? (
+        <>
+          <span className="font-medium text-slate-500">Vendor:</span>{" "}
+          <span className="font-bold text-blue-700">{entry.vendorName}</span>
+        </>
+      ) : "Procurement"}
+      titleBadge={entry && (
+        <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700 ring-1 ring-slate-300/70">
+          <Package className="h-3 w-3 text-slate-500" />
+          {itemName}
+        </span>
+      )}
+      subtitle={entry ? displayDate(entry.receivedDate) : "Procurement details"}
+      icon={<ClipboardList className="h-4 w-4" />}
+      actions={entry && (
+        <>
+          {entry.paymentStatus && (
+            <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${paymentBadgeClasses(entry.paymentStatus)}`}>
+              {entry.paymentStatus}
+            </span>
+          )}
+          {hasCost && balanceDue > 0 && (
+            <button type="button" className={`${primary} !px-3 !py-1.5 !text-xs`} onClick={() => setShowPayModal(true)}>
+              <CreditCard className="h-3.5 w-3.5" />
+              Record Payment
+            </button>
+          )}
+          {entry.vendorId && (
+            <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={vendorPath(entry.vendorId)}>
+              <Store className="h-3.5 w-3.5 text-blue-600" />
+              View Vendor
+            </Link>
+          )}
+        </>
+      )}
+    >
+      {!entry && <Message error={result?.error} loading="Loading procurement details…" />}
+      {entry && (
+        <>
+          {hasCost && (
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-2xs">
+                <p className="text-[11px] font-medium text-slate-400">Total Cost</p>
+                <p className="mt-0.5 text-base font-bold tabular-nums text-slate-900">{formatInr(totalCost)}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-2xs">
+                <p className="text-[11px] font-medium text-slate-400">Paid Amount</p>
+                <p className="mt-0.5 text-base font-bold tabular-nums text-emerald-700">{formatInr(paidAmount)}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-2xs">
+                <p className="text-[11px] font-medium text-slate-400">Balance Due</p>
+                <p className={`mt-0.5 text-base font-bold tabular-nums ${balanceDue > 0 ? "text-amber-700" : "text-slate-900"}`}>
+                  {formatInr(balanceDue)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-2xs">
+                <p className="text-[11px] font-medium text-slate-400">Quantity & Rate</p>
+                <p className="mt-0.5 text-sm font-semibold text-slate-900">
+                  {qty != null ? `${qty} ${unitLabel}` : "—"}
+                  {rate != null && <span className="ml-1 text-xs font-normal text-slate-500">@ {formatInr(rate)}/{unitLabel}</span>}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="grid items-start gap-3.5 lg:grid-cols-12">
+            <div className="space-y-3.5 lg:col-span-7">
+              <CompactPanel title="Procurement details" icon={<ClipboardList className="h-3.5 w-3.5" />} accent="blue">
+                <CompactInfoGrid
+                  columns="grid-cols-2 sm:grid-cols-3"
+                  items={[
+                    { label: "Date", value: displayDate(entry.receivedDate) },
+                    {
+                      label: "Vendor",
+                      value: entry.vendorId ? (
+                        <>
+                          <Link className="text-blue-600 hover:underline" to={vendorPath(entry.vendorId)}>
+                            {entry.vendorName || "Vendor"}
+                          </Link>
+                          {entry.vendorCategory && (
+                            <span className="block text-[11px] font-normal text-slate-500">{categoryLabel(entry.vendorCategory)}</span>
+                          )}
+                        </>
+                      ) : (entry.vendorName || "—"),
+                    },
+                    { label: "Product / Item", value: itemName },
+                    { label: "Quantity", value: qty != null ? `${qty} ${unitLabel}` : "—" },
+                    { label: "Rate per unit", value: rate != null ? `${formatInr(rate)}${unitLabel ? ` / ${unitLabel}` : ""}` : "—" },
+                    { label: "Reference", value: entry.reference },
+                    { label: "Notes", value: entry.notes, span: true },
+                  ]}
+                />
+
+                {!hasCost && entry.items?.length > 0 && (
+                  <ul className="mt-3 divide-y divide-slate-100 border-t border-slate-100 pt-2.5">
+                    {entry.items.map((item, index) => (
+                      <li key={index} className="py-2 first:pt-0 last:pb-0 text-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="font-semibold text-slate-900">{item.product}</p>
+                          <span className="rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
+                            {item.quantity} {item.unit} received
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          {[
+                            item.batch && `Batch ${item.batch}`,
+                            item.packedDate && `Packed ${displayDate(item.packedDate)}`,
+                            item.expiryDate && `Expiry or best before ${displayDate(item.expiryDate)}`,
+                          ].filter(Boolean).join(" · ")}
+                        </p>
+                        {(item.rejectedQuantity ?? 0) > 0 && (
+                          <p className="mt-1 inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700">
+                            <AlertCircle className="h-3 w-3" />
+                            {item.rejectedQuantity} {item.unit} rejected · {item.rejectionReason}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </CompactPanel>
+
+              {hasCost && (
+                <CompactPanel title="Cost & GST breakdown" icon={<FileText className="h-3.5 w-3.5" />} accent="emerald">
+                  <CompactInfoGrid
+                    columns="grid-cols-2 sm:grid-cols-3"
+                    items={[
+                      { label: "GST Option", value: entry.gstMode || "GST Not Applicable" },
+                      ...(entry.gstMode && entry.gstMode !== "GST Not Applicable" ? [
+                        { label: "Taxable Amount", value: formatInr(entry.taxableAmount ?? 0) },
+                        { label: "CGST + SGST", value: `${formatInr(entry.cgstAmount ?? 0)} + ${formatInr(entry.sgstAmount ?? 0)}` },
+                        { label: "Total GST", value: formatInr(entry.gstAmount ?? 0) },
+                      ] : []),
+                      {
+                        label: entry.gstMode && entry.gstMode !== "GST Not Applicable" ? "Purchase (incl. GST)" : "Purchase Amount",
+                        value: formatInr(entry.purchaseAmount ?? 0),
+                        tone: "emerald" as const,
+                      },
+                      { label: "Transportation", value: formatInr(entry.transportationCost ?? 0) },
+                      { label: "Total Cost", value: formatInr(entry.totalCost ?? 0) },
+                    ]}
+                  />
+                </CompactPanel>
+              )}
+
+              <CompactPanel
+                title={`Payment history${payments.length ? ` (${payments.length})` : ""}`}
+                icon={<CreditCard className="h-3.5 w-3.5" />}
+                accent="violet"
+                action={hasCost && balanceDue > 0 ? (
+                  <button type="button" className={`${primary} !px-2.5 !py-1 !text-xs`} onClick={() => setShowPayModal(true)}>
+                    <CreditCard className="h-3 w-3" />
+                    Record Payment
+                  </button>
+                ) : undefined}
+              >
+                {payments.length > 0 ? (
+                  <div className="space-y-2">
+                    {payments.map((payment, index) => (
+                      <PaymentHistoryItem
+                        key={payment.id}
+                        procurementId={entry.id}
+                        payment={payment}
+                        index={index}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    {balanceDue > 0 ? "No payments recorded yet. Click Record Payment to add an installment." : "No payment history available."}
+                  </p>
+                )}
+              </CompactPanel>
+            </div>
+
+            <div className="space-y-3.5 lg:col-span-5">
+              <CompactPanel title="Payment & invoice" icon={<CreditCard className="h-3.5 w-3.5" />} accent="violet">
+                <CompactInfoGrid
+                  columns="grid-cols-2"
+                  items={[
+                    {
+                      label: "Status",
+                      value: entry.paymentStatus ? (
+                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${paymentBadgeClasses(entry.paymentStatus)}`}>
+                          {entry.paymentStatus}
+                        </span>
+                      ) : "—",
+                    },
+                    { label: "Latest Mode", value: entry.paymentMode || "—" },
+                    { label: "Latest Transaction ID", value: entry.transactionId || "—", mono: true, span: true },
+                  ]}
+                />
+                <div className="mt-3 border-t border-slate-100 pt-3">
+                  <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-400">Uploaded Invoice</p>
+                  {entry.attachmentName ? (
+                    <InvoicePreview compact name={entry.attachmentName} path={`${procurementPath(entry.id)}/attachment`} />
+                  ) : (
+                    <p className="text-xs text-slate-500">No invoice uploaded</p>
+                  )}
+                </div>
+              </CompactPanel>
+            </div>
+          </div>
+        </>
+      )}
+      <RecordPaymentModal
+        entry={showPayModal && entry ? entry : null}
+        onClose={() => setShowPayModal(false)}
+        onSaved={() => setRefreshKey(key => key + 1)}
+      />
     </Page>
   );
 }
@@ -1328,6 +1997,7 @@ export function VendorReceiptEditor() {
   const vendorsResult = useVendorData<VendorSummary[]>(vendorApiPath);
   const backPath = path ?? procurementApiPath;
   const backLabel = path ? "Back to vendor" : "All procurements";
+  const activeVendors = vendorsResult?.data?.filter(v => !v.disabled);
 
   return (
     <Page
@@ -1338,22 +2008,39 @@ export function VendorReceiptEditor() {
       icon={<PackagePlus className="h-5 w-5" />}
     >
       {path ? (
-        result?.data
-          ? <ReceiptForm key={vendorId} vendor={result.data} vendors={vendorsResult?.data} returnTo={path} />
-          : <Message loading="Loading vendor…" error={result?.error} />
-      ) : (
-        vendorsResult?.data ? (
-          vendorsResult.data.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-              <Store className="mx-auto h-8 w-8 text-slate-300" />
-              <p className="mt-2 text-sm font-medium text-slate-700">Add a vendor before recording a procurement.</p>
-              <Link className={`${primary} mt-4`} to={`${vendorApiPath}/new`}>
-                <Plus className="h-4 w-4" />
-                Add Vendor
+        result?.data ? (
+          result.data.disabled ? (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-6 text-center">
+              <Ban className="mx-auto h-8 w-8 text-amber-600" />
+              <p className="mt-2 text-sm font-semibold text-slate-900">This vendor is currently disabled.</p>
+              <p className="mt-1 text-xs text-slate-600">Enable {result.data.name} from the vendor details page before recording a new procurement.</p>
+              <Link className={`${primary} mt-4`} to={path}>
+                Go to Vendor Details
               </Link>
             </div>
           ) : (
-            <ReceiptForm key="new-procurement" vendors={vendorsResult.data} returnTo={procurementApiPath} />
+            <ReceiptForm key={vendorId} vendor={result.data} vendors={activeVendors} returnTo={path} />
+          )
+        ) : (
+          <Message loading="Loading vendor…" error={result?.error} />
+        )
+      ) : (
+        activeVendors ? (
+          activeVendors.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
+              <Store className="mx-auto h-8 w-8 text-slate-300" />
+              <p className="mt-2 text-sm font-medium text-slate-700">
+                {vendorsResult?.data?.length
+                  ? "All vendors are currently disabled. Enable a vendor or add a new one before recording a procurement."
+                  : "Add a vendor before recording a procurement."}
+              </p>
+              <Link className={`${primary} mt-4`} to={vendorsResult?.data?.length ? vendorApiPath : `${vendorApiPath}/new`}>
+                <Plus className="h-4 w-4" />
+                {vendorsResult?.data?.length ? "Manage Vendors" : "Add Vendor"}
+              </Link>
+            </div>
+          ) : (
+            <ReceiptForm key="new-procurement" vendors={activeVendors} returnTo={procurementApiPath} />
           )
         ) : (
           <Message loading="Loading vendors…" error={vendorsResult?.error} />
@@ -1393,13 +2080,8 @@ function RadioCards<T extends string>({ legend, name, options, value, onChange }
                 value={option}
                 checked={selected}
                 onChange={() => onChange(option)}
-                className="sr-only"
+                className="h-4 w-4 shrink-0 accent-blue-600"
               />
-              <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition ${
-                selected ? "border-blue-600 bg-blue-600" : "border-slate-300 bg-white"
-              }`}>
-                {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
-              </span>
               <span>{option}</span>
             </label>
           );
@@ -1410,6 +2092,435 @@ function RadioCards<T extends string>({ legend, name, options, value, onChange }
 }
 
 const mustardSeedOption = "raw:mustard-seed";
+const invoiceLimitBytes = 512 * 1024;
+const invoiceMimeTypes = new Set(["application/pdf", "image/png", "image/jpeg"]);
+
+function isValidInvoiceFile(file: File) {
+  const validType = invoiceMimeTypes.has(file.type) || /\.(pdf|png|jpe?g)$/i.test(file.name);
+  return validType && file.size > 0 && file.size <= invoiceLimitBytes;
+}
+
+function formatFileSize(bytes: number) {
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function InvoiceDropzone({ file, onChange, disabled }: {
+  file: File | null;
+  onChange: (next: File | null) => void;
+  disabled?: boolean;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const labelId = useId();
+  const [dragging, setDragging] = useState(false);
+  const [fileError, setFileError] = useState("");
+
+  function pickFile(next: File | undefined | null) {
+    if (!next) return;
+    if (!isValidInvoiceFile(next)) {
+      setFileError("Upload a PDF, PNG, or JPEG up to 512 KB.");
+      onChange(null);
+      if (inputRef.current) inputRef.current.value = "";
+      return;
+    }
+    setFileError("");
+    onChange(next);
+  }
+
+  function clearFile() {
+    setFileError("");
+    onChange(null);
+    if (inputRef.current) inputRef.current.value = "";
+  }
+
+  return (
+    <div className="space-y-2 sm:col-span-2">
+      <div className="flex items-center justify-between gap-2 text-sm font-medium text-slate-700">
+        <span id={labelId}>Upload Invoice</span>
+        <span className="text-xs font-normal text-slate-400">Optional · PDF, PNG, or JPEG up to 512 KB</span>
+      </div>
+
+      <input
+        ref={inputRef}
+        aria-labelledby={labelId}
+        name="invoice"
+        type="file"
+        accept={acceptedFiles}
+        disabled={disabled}
+        className="sr-only"
+        onChange={event => pickFile(event.target.files?.[0])}
+      />
+
+      <div
+        role="button"
+        tabIndex={disabled ? -1 : 0}
+        aria-labelledby={labelId}
+        aria-disabled={disabled}
+        onClick={() => {
+          if (!disabled) inputRef.current?.click();
+        }}
+        onKeyDown={event => {
+          if (!disabled && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            inputRef.current?.click();
+          }
+        }}
+        onDragEnter={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!disabled) setDragging(true);
+        }}
+        onDragOver={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!disabled && !dragging) setDragging(true);
+        }}
+        onDragLeave={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+            setDragging(false);
+          }
+        }}
+        onDrop={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          setDragging(false);
+          if (!disabled) pickFile(event.dataTransfer.files?.[0]);
+        }}
+        className={`flex min-h-36 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed p-6 text-center transition ${
+          disabled
+            ? "cursor-not-allowed border-slate-200 bg-slate-100/70 opacity-60"
+            : dragging
+              ? "border-blue-500 bg-blue-50/80 ring-4 ring-blue-600/10"
+              : file
+                ? "border-blue-300 bg-blue-50/30 hover:border-blue-400"
+                : "border-slate-300 bg-slate-50/70 hover:border-blue-400 hover:bg-blue-50/30"
+        }`}
+      >
+        {file ? (
+          <div className="flex w-full max-w-lg flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-white px-4 py-3 text-left shadow-2xs">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+                <FileText className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-slate-900">{file.name}</p>
+                <p className="text-xs text-slate-500">{formatFileSize(file.size)} · Ready to upload</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={event => {
+                  event.stopPropagation();
+                  inputRef.current?.click();
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+              >
+                Change
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                aria-label="Remove selected invoice"
+                onClick={event => {
+                  event.stopPropagation();
+                  clearFile();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100"
+              >
+                <X className="h-3.5 w-3.5" />
+                Remove
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className={`mx-auto flex h-12 w-12 items-center justify-center rounded-2xl transition ${
+              dragging ? "bg-blue-600 text-white" : "bg-blue-50 text-blue-600"
+            }`}>
+              <Upload className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-slate-800">
+                {dragging ? "Drop invoice file here" : "Drag & drop invoice here, or click to browse"}
+              </p>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Supports PDF, PNG, or JPEG up to 512 KB
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {fileError && (
+        <p role="alert" className="flex items-center gap-1.5 text-xs font-medium text-rose-600">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          <span>{fileError}</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
+function RecordPaymentModal({ entry, onClose, onSaved }: {
+  entry: VendorReceipt | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  if (!entry) return null;
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="record-payment-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-xl"
+        onClick={event => event.stopPropagation()}
+      >
+        <RecordPaymentForm key={entry.id} entry={entry} onClose={onClose} onSaved={onSaved} />
+      </div>
+    </div>
+  );
+}
+
+function RecordPaymentForm({ entry, onClose, onSaved }: {
+  entry: VendorReceipt;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { totalCost, paidAmount, balanceDue } = computePaymentSummary(entry);
+  const requestId = useRef("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [paidDate, setPaidDate] = useState(localTodayDate);
+  const [amount, setAmount] = useState(String(balanceDue));
+  const [paymentMode, setPaymentMode] = useState<PaymentMode | "">("");
+  const [transactionId, setTransactionId] = useState("");
+  const [notes, setNotes] = useState("");
+  const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape" && !busy) onClose();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
+
+  const itemName = entry.product || entry.items?.[0]?.product || "Procurement";
+  const parsedAmount = Number(amount);
+  const enteredAmount = Number.isFinite(parsedAmount) && parsedAmount > 0
+    ? Math.round(parsedAmount * 100) / 100
+    : 0;
+  const projectedPaid = Math.round((paidAmount + enteredAmount) * 100) / 100;
+  const projectedBalance = Math.round(Math.max(0, totalCost - projectedPaid) * 100) / 100;
+  const projectedStatus: PaymentStatus = projectedBalance === 0 ? "Paid" : "Partial";
+  const fieldControl = `${input} h-11`;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    if (!Number.isFinite(parsedAmount) || enteredAmount <= 0) {
+      setError("Enter a positive payment amount.");
+      return;
+    }
+    if (enteredAmount > balanceDue) {
+      setError(`Payment amount cannot exceed the remaining balance due (${formatInr(balanceDue)}).`);
+      return;
+    }
+    if (!paymentMode) {
+      setError("Select a payment mode.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const attachment = await readVendorAttachment(invoiceFile);
+      requestId.current ||= crypto.randomUUID();
+      await api.post(`${procurementPath(entry.id)}/payments`, {
+        paidDate,
+        amount: enteredAmount,
+        paymentMode,
+        transactionId: paymentMode === "Online" ? transactionId.trim() : "",
+        notes: notes.trim(),
+        attachment,
+        requestId: requestId.current,
+      });
+      toast.success(projectedStatus === "Paid" ? "Procurement marked as Paid." : "Partial payment recorded.");
+      onSaved();
+      onClose();
+    } catch (err) {
+      setError(vendorError(err, "Could not record the payment."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <div className="flex items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/80 px-5 py-4">
+        <div className="flex items-center gap-3">
+          <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${sectionAccents.violet}`}>
+            <CreditCard className="h-4 w-4" />
+          </div>
+          <div>
+            <h2 id="record-payment-title" className="text-base font-semibold text-slate-900">Record Payment</h2>
+            <p className="text-xs text-slate-500">
+              {itemName}{entry.vendorName ? ` · ${entry.vendorName}` : ""}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onClose}
+          aria-label="Close modal"
+          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-50"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="space-y-4 p-5">
+        <div className="grid gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs sm:grid-cols-3">
+          <div>
+            <p className="text-slate-500">Total Cost</p>
+            <p className="mt-0.5 text-sm font-bold tabular-nums text-slate-900">{formatInr(totalCost)}</p>
+          </div>
+          <div>
+            <p className="text-slate-500">Paid So Far</p>
+            <p className="mt-0.5 text-sm font-bold tabular-nums text-emerald-700">{formatInr(paidAmount)}</p>
+          </div>
+          <div>
+            <p className="text-slate-500">Balance Due</p>
+            <p className="mt-0.5 text-sm font-bold tabular-nums text-amber-700">{formatInr(balanceDue)}</p>
+          </div>
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Payment Date *">
+            <input
+              className={fieldControl}
+              name="paidDate"
+              type="date"
+              value={paidDate}
+              onChange={event => setPaidDate(event.target.value)}
+              disabled={busy}
+              required
+            />
+          </Field>
+
+          <Field
+            label="Payment Amount (₹) *"
+            hint={
+              enteredAmount !== balanceDue
+                ? undefined
+                : "Full balance"
+            }
+          >
+            <div className="flex gap-2">
+              <input
+                className={fieldControl}
+                name="amount"
+                type="number"
+                min="0.01"
+                max={String(balanceDue)}
+                step="any"
+                value={amount}
+                onChange={event => setAmount(event.target.value)}
+                disabled={busy}
+                required
+              />
+              {enteredAmount !== balanceDue && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setAmount(String(balanceDue))}
+                  className={`${secondary} shrink-0 !px-3 !text-xs`}
+                >
+                  Full
+                </button>
+              )}
+            </div>
+          </Field>
+
+          <Field label="Payment Mode *">
+            <select
+              className={fieldControl}
+              name="paymentMode"
+              value={paymentMode}
+              onChange={event => setPaymentMode(event.target.value as PaymentMode | "")}
+              disabled={busy}
+              required
+            >
+              <option value="" disabled>Select payment mode</option>
+              <option value="Online">Online</option>
+              <option value="Offline">Offline</option>
+            </select>
+          </Field>
+
+          {paymentMode === "Online" && (
+            <Field label="Transaction ID" hint="Optional">
+              <input
+                className={fieldControl}
+                name="transactionId"
+                value={transactionId}
+                onChange={event => setTransactionId(event.target.value)}
+                maxLength={160}
+                placeholder="Enter transaction ID or UTR"
+                disabled={busy}
+              />
+            </Field>
+          )}
+
+          <Field label="Notes" hint="Optional" span>
+            <input
+              className={fieldControl}
+              name="notes"
+              value={notes}
+              onChange={event => setNotes(event.target.value)}
+              maxLength={500}
+              placeholder="Cheque number, installment details, or remarks"
+              disabled={busy}
+            />
+          </Field>
+
+          <InvoiceDropzone file={invoiceFile} onChange={setInvoiceFile} disabled={busy} />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-4 py-3 text-xs">
+          <div className="space-y-0.5">
+            <p className="text-slate-500">After this payment</p>
+            <p className="font-medium text-slate-800">
+              Total Paid: <span className="font-bold tabular-nums text-emerald-700">{formatInr(projectedPaid)}</span>
+              {" · "}
+              Remaining Due: <span className="font-bold tabular-nums text-amber-700">{formatInr(projectedBalance)}</span>
+            </p>
+          </div>
+          <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ${paymentBadgeClasses(projectedStatus)}`}>
+            {projectedStatus}
+          </span>
+        </div>
+
+        {error && <Message error={error} loading="" />}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-100 bg-slate-50/70 px-5 py-3.5">
+        <button type="button" className={secondary} onClick={onClose} disabled={busy}>
+          Cancel
+        </button>
+        <button type="submit" className={primary} disabled={busy}>
+          {busy ? "Saving…" : "Save Payment"}
+        </button>
+      </div>
+    </form>
+  );
+}
 
 function ReceiptForm({ vendor, vendors, returnTo }: {
   vendor?: Vendor;
@@ -1420,11 +2531,7 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
   const requestId = useRef("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const today = new Date();
-  const localDate = [today.getFullYear(), today.getMonth() + 1, today.getDate()]
-    .map(part => String(part).padStart(2, "0")).join("-");
-
-  const [procurementDate, setProcurementDate] = useState(localDate);
+  const [procurementDate, setProcurementDate] = useState(localTodayDate);
   const [selectedVendorId, setSelectedVendorId] = useState(vendor?.id ?? "");
   const [products, setProducts] = useState<Product[]>([]);
   const [productsLoading, setProductsLoading] = useState(true);
@@ -1436,6 +2543,9 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
   const [transportationCost, setTransportationCost] = useState("0");
   const [gstMode, setGstMode] = useState<GstMode>("GST Not Applicable");
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>("Pending");
+  const [paymentMode, setPaymentMode] = useState<PaymentMode | "">("");
+  const [transactionId, setTransactionId] = useState("");
+  const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
   const [paidAmount, setPaidAmount] = useState("");
 
   useEffect(() => {
@@ -1456,9 +2566,10 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
     return () => { active = false; };
   }, []);
 
-  const vendorOptions: { id: string; label: string }[] = vendors?.length
-    ? vendors.map(v => ({ id: v.id, label: `${v.name} – ${categoryLabel(v.category)}` }))
-    : vendor
+  const activeVendors = vendors?.filter(v => !v.disabled) ?? [];
+  const vendorOptions: { id: string; label: string }[] = activeVendors.length
+    ? activeVendors.map(v => ({ id: v.id, label: `${v.name} – ${categoryLabel(v.category)}` }))
+    : vendor && !vendor.disabled
       ? [{ id: vendor.id, label: `${vendor.name} – ${categoryLabel(vendor.category)}` }]
       : [];
 
@@ -1504,6 +2615,7 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
     setBusy(true);
     setError("");
     try {
+      const attachment = await readVendorAttachment(invoiceFile);
       requestId.current ||= crypto.randomUUID();
       await api.post(procurementApiPath, {
         vendorId: selectedVendorId,
@@ -1516,11 +2628,14 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
         transportationCost: Number(transportationCost || 0),
         gstMode,
         paymentStatus,
+        paymentMode,
         paidAmount: paymentStatus === "Partial" ? Number(paidAmount) : undefined,
+        transactionId: paymentMode === "Online" ? transactionId.trim() : "",
+        attachment,
         requestId: requestId.current,
       });
       toast.success("Procurement saved.");
-      navigate(vendor ? vendorPath(selectedVendorId) : returnTo, { replace: true });
+      navigate(procurementApiPath, { replace: true });
     } catch (err) {
       setError(vendorError(err, "Could not save the procurement entry."));
     } finally {
@@ -1658,6 +2773,28 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
             value={paymentStatus}
             onChange={setPaymentStatus}
           />
+
+          <Field label="Payment Mode">
+            <select className={fieldControl} name="paymentMode" value={paymentMode}
+              onChange={event => setPaymentMode(event.target.value as PaymentMode | "")}>
+              <option value="">Select payment mode</option>
+              <option value="Online">Online</option>
+              <option value="Offline">Offline</option>
+            </select>
+          </Field>
+          {paymentMode === "Online" && (
+            <Field label="Transaction ID" hint="Optional">
+              <input
+                className={fieldControl}
+                name="transactionId"
+                value={transactionId}
+                onChange={event => setTransactionId(event.target.value)}
+                maxLength={160}
+                placeholder="Enter transaction ID or UTR"
+              />
+            </Field>
+          )}
+          <InvoiceDropzone file={invoiceFile} onChange={setInvoiceFile} disabled={busy} />
 
           {paymentStatus === "Partial" && (
             <Field label="Paid Amount (₹) *" span>

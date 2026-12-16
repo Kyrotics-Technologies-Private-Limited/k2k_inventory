@@ -5,7 +5,7 @@ process.env.APP_ENV = 'testing';
 process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
 
 const { db } = require('../firebase/firebase-config');
-const { automaticReceiptMaterial, getMovements, postMovement } = require('../services/warehouseStockService');
+const { automaticReceiptMaterial, getBalances, getMovements, postMovement } = require('../services/warehouseStockService');
 
 const records = new Map();
 beforeEach(() => records.clear());
@@ -92,8 +92,15 @@ test('a new ghee procurement and its automatic conversion share a transaction', 
     await postMovement(input, 'admin', transaction, record);
     transaction.create(db.collection('procurements').doc(input.procurementId), record);
   });
-  assert.equal(records.get('stockBalances/gheeBulk').quantity, 111111);
+  assert.equal(records.get('stockBalances/gheeBulk').quantity, 109890);
   assert.equal((await postMovement(input, 'admin')).replayed, true);
+});
+
+test('balances report 910 grams per litre for both ghee and mustard oil bulk stock', async t => {
+  t.mock.method(db, 'collection', () => ({ get: async () => ({ docs: [] }) }));
+  const balances = await getBalances();
+  assert.equal(balances.find(entry => entry.item === 'gheeBulk')?.gramsPerLitre, 910);
+  assert.equal(balances.find(entry => entry.item === 'mustardOilBulk')?.gramsPerLitre, 910);
 });
 
 test('mustard oil production defaults to 910 grams per litre and accepts operationId without lotId', async () => {

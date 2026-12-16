@@ -137,7 +137,7 @@ const Sidebar = () => {
 
   return (
     <div
-      className={`h-screen bg-gray-800 text-white ${collapsed ? "w-16" : "w-64"
+      className={`shrink-0 bg-gray-800 text-white ${collapsed ? "w-16" : "w-64"
         } transition-all duration-300 relative flex flex-col`}
     >
       {/* Header */}
@@ -156,7 +156,7 @@ const Sidebar = () => {
       </div>
 
       {/* Menu */}
-      <nav className="mt-4 flex-1 overflow-y-auto overflow-x-hidden">
+      <nav className="mt-4 min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain">
         <ul className="space-y-1">
           {menuItems.map((item) => (
             <li key={item.path}>

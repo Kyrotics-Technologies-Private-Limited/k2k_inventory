@@ -14,8 +14,8 @@ const balances = {
 };
 const gheeSizes = { ghee100: 100, ghee250: 250, ghee500: 500 };
 const pageSize = 50;
-// Department of Consumer Affairs reference weights per litre, in grams.
-const bulkDensity = { gheeBulk: 900, mustardOilBulk: 910 };
+// Standard conversion weights per litre, in grams.
+const bulkDensity = { gheeBulk: 910, mustardOilBulk: 910 };
 
 function standardConversion(item) {
   return { method: 'factor', millilitresPerKg: 1_000_000 / bulkDensity[item] };
