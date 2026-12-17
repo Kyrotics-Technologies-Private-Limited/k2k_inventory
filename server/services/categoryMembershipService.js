@@ -1,6 +1,7 @@
 const { db } = require('../firebase/firebase-config');
 const { scheduleManifestRebuild } = require('./catalogManifestService');
 const { attachStockStatusToMany } = require('./productStockService');
+const { createRequestDocumentReader } = require('./requestDocumentReader');
 
 const CATEGORIES = 'categories';
 const PRODUCTS = 'products';
@@ -48,18 +49,25 @@ async function findMembershipCategoryIdsForProduct(productId) {
 }
 
 async function findCategoryIdBySlug(slug) {
-  const bySlug = await db.collection(CATEGORIES).where('slug', '==', slug).limit(1).get();
+  const [bySlug, byPrevious] = await Promise.all([
+    db.collection(CATEGORIES).where('slug', '==', slug).limit(1).get(),
+    db.collection(CATEGORIES).where('previousSlugs', 'array-contains', slug).limit(1).get(),
+  ]);
   if (!bySlug.empty) return bySlug.docs[0].id;
-
-  const byPrevious = await db.collection(CATEGORIES).where('previousSlugs', 'array-contains', slug).limit(1).get();
   if (!byPrevious.empty) return byPrevious.docs[0].id;
-
   return null;
 }
 
 async function getCategoryProducts(categoryId, { activeOnly = true } = {}) {
   const categoryRef = db.collection(CATEGORIES).doc(categoryId);
-  const categorySnap = await categoryRef.get();
+  const catsQuery = typeof db.collection(CATEGORIES).select === 'function'
+    ? db.collection(CATEGORIES).select('isActive')
+    : db.collection(CATEGORIES);
+  const [categorySnap, allCatsSnap, membershipSnap] = await Promise.all([
+    categoryRef.get(),
+    catsQuery.get(),
+    categoryRef.collection('products').orderBy('sortOrder').get(),
+  ]);
   if (!categorySnap.exists) {
     throw Object.assign(new Error('Category not found'), { status: 404 });
   }
@@ -69,21 +77,19 @@ async function getCategoryProducts(categoryId, { activeOnly = true } = {}) {
     return [];
   }
 
-  // Fetch all categories to identify disabled ones
-  const allCatsSnap = await db.collection(CATEGORIES).get();
   const disabledCategoryIds = new Set(
     allCatsSnap.docs
-      .map(doc => ({ id: doc.id, ...doc.data() }))
-      .filter(c => c.isActive === false)
-      .map(c => c.id)
+      .filter(doc => doc.data().isActive === false)
+      .map(doc => doc.id)
   );
 
-  const membershipSnap = await categoryRef.collection('products').orderBy('sortOrder').get();
-  const results = [];
+  const productReader = createRequestDocumentReader(db.collection(PRODUCTS));
+  await productReader.prime(membershipSnap.docs.map(memDoc => memDoc.id));
 
+  const results = [];
   for (const memDoc of membershipSnap.docs) {
     const membership = memDoc.data();
-    const productSnap = await db.collection(PRODUCTS).doc(memDoc.id).get();
+    const productSnap = await productReader.get(memDoc.id);
     if (!productSnap.exists) continue;
 
     const product = { id: productSnap.id, ...productSnap.data() };
@@ -184,9 +190,7 @@ async function removeProductFromCategory(categoryId, productId) {
 
 async function removeProductFromAllCategories(productId) {
   const membershipCategoryIds = await findMembershipCategoryIdsForProduct(productId);
-  for (const categoryId of membershipCategoryIds) {
-    await removeProductFromCategory(categoryId, productId);
-  }
+  await Promise.all(membershipCategoryIds.map(categoryId => removeProductFromCategory(categoryId, productId)));
   return { productId, removedCount: membershipCategoryIds.length };
 }
 
@@ -252,29 +256,27 @@ async function syncProductCategories(productId, categoryIds) {
   }
 
   const uniqueIds = [...new Set(categoryIds)];
+  const catReader = createRequestDocumentReader(db.collection(CATEGORIES), ['name']);
+  const [, existingMemberships] = await Promise.all([
+    catReader.prime(uniqueIds),
+    findMembershipCategoryIdsForProduct(productId),
+  ]);
+
   const target = [];
   const skippedCategoryIds = [];
-
   for (const catId of uniqueIds) {
-    const catSnap = await db.collection(CATEGORIES).doc(catId).get();
-    if (catSnap.exists) {
-      target.push(catId);
-    } else {
-      skippedCategoryIds.push(catId);
-    }
+    const catSnap = await catReader.get(catId);
+    if (catSnap.exists) target.push(catId);
+    else skippedCategoryIds.push(catId);
   }
-
-  const existingMemberships = await findMembershipCategoryIdsForProduct(productId);
 
   const toAdd = target.filter((id) => !existingMemberships.includes(id));
   const toRemove = existingMemberships.filter((id) => !target.includes(id));
 
-  for (const catId of toRemove) {
-    await removeProductFromCategory(catId, productId);
-  }
-  for (const catId of toAdd) {
-    await assignProductToCategory(catId, productId);
-  }
+  await Promise.all([
+    ...toRemove.map((catId) => removeProductFromCategory(catId, productId)),
+    ...toAdd.map((catId) => assignProductToCategory(catId, productId)),
+  ]);
 
   await productRef.update({ categoryIds: target, updatedAt: new Date() });
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   MagnifyingGlassIcon,
@@ -10,8 +10,6 @@ import {
 } from "@heroicons/react/24/outline";
 
 import api from "../../services/api/api";
-import * as XLSX from "xlsx";
-import { saveAs } from "file-saver";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
 
@@ -57,12 +55,14 @@ const CustomersManagement: React.FC = () => {
 
   // Fetch customers from backend API
   useEffect(() => {
+    const controller = new AbortController();
     const fetchCustomers = async () => {
       setLoading(true);
       try {
         // Use absolute backend URL in dev if needed
         const apiUrl = "/admin/users?view=customers";
-        const res = await api.get(apiUrl);
+        const res = await api.get(apiUrl, { signal: controller.signal });
+        if (controller.signal.aborted) return;
         if (!Array.isArray(res.data)) {
           throw new Error("API did not return an array of users");
         }
@@ -76,9 +76,10 @@ const CustomersManagement: React.FC = () => {
           history.set(parent, [...(history.get(parent) || []), user.id]);
           return false;
         });
+        const now = Date.now();
         const usersWithMemberships: Customer[] = visible.map((user: any) => {
           const expiresAt = new Date(user.membershipEndISO);
-          const active = (user.isMember ?? user.isKpMember) === true && expiresAt.getTime() > Date.now();
+          const active = (user.isMember ?? user.isKpMember) === true && expiresAt.getTime() > now;
           const discount = user.discountPercentage;
           return {
             id: user.id,
@@ -102,40 +103,55 @@ const CustomersManagement: React.FC = () => {
         });
 
         setCustomers(usersWithMemberships);
-      } catch (error) {
+      } catch (error: any) {
+        if (controller.signal.aborted || error?.name === "CanceledError" || error?.name === "AbortError") return;
         console.error("Failed to fetch customers:", error);
         setCustomers([]);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
     fetchCustomers();
+    return () => controller.abort();
   }, []);
 
-  // Sort customers by join date (latest first)
-  const sortedCustomers = [...customers].sort((a, b) => 
-    new Date(b.joinDate).getTime() - new Date(a.joinDate).getTime()
-  );
+  const { sortedCustomers, memberCount, nonMemberCount, membershipRate } = useMemo(() => {
+    const sorted = [...customers].sort(
+      (a, b) => new Date(b.joinDate).getTime() - new Date(a.joinDate).getTime()
+    );
+    let members = 0;
+    for (const c of sorted) {
+      if (c.membership?.active) members += 1;
+    }
+    const nonMembers = sorted.length - members;
+    const rate = sorted.length > 0 ? Math.round((members / sorted.length) * 100) : 0;
+    return {
+      sortedCustomers: sorted,
+      memberCount: members,
+      nonMemberCount: nonMembers,
+      membershipRate: rate,
+    };
+  }, [customers]);
 
-  const phoneQuery = searchTerm.replace(/[\s()-]/g, "");
-  const localPhone = phoneQuery.match(/^(?:\+?91|0)?([6-9]\d{9})$/)?.[1];
-  const filteredCustomers = sortedCustomers.filter((customer) => {
-    // Apply revenue filter - only show customers who have placed orders and spent money
-    const revenueMatch = !revenueFilter || (customer.orders > 0 && customer.totalSpent > 0);
-
-    const matchesSearch =
-      customer.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      customer.email.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (localPhone ? customer.phone === "+91" + localPhone : customer.phone.includes(phoneQuery));
-    const matchesStatus =
-      statusFilter === "all" || customer.status === statusFilter;
-    const matchesMembership =
-      membershipFilter === "all" ||
-      (membershipFilter === "member" && customer.membership?.active) ||
-      (membershipFilter === "non-member" && !customer.membership?.active);
-    return revenueMatch && matchesSearch && matchesStatus && matchesMembership;
-  });
+  const filteredCustomers = useMemo(() => {
+    const phoneQuery = searchTerm.replace(/[\s()-]/g, "");
+    const localPhone = phoneQuery.match(/^(?:\+?91|0)?([6-9]\d{9})$/)?.[1];
+    const searchLower = searchTerm.toLowerCase();
+    return sortedCustomers.filter((customer) => {
+      const revenueMatch = !revenueFilter || (customer.orders > 0 && customer.totalSpent > 0);
+      const matchesSearch =
+        customer.name.toLowerCase().includes(searchLower) ||
+        customer.email.toLowerCase().includes(searchLower) ||
+        (localPhone ? customer.phone === "+91" + localPhone : customer.phone.includes(phoneQuery));
+      const matchesStatus = statusFilter === "all" || customer.status === statusFilter;
+      const matchesMembership =
+        membershipFilter === "all" ||
+        (membershipFilter === "member" && customer.membership?.active) ||
+        (membershipFilter === "non-member" && !customer.membership?.active);
+      return revenueMatch && matchesSearch && matchesStatus && matchesMembership;
+    });
+  }, [sortedCustomers, revenueFilter, searchTerm, statusFilter, membershipFilter]);
 
   // Show only latest 10 customers by default, unless showAllCustomers is true or filters are applied
   const hasActiveFilters = searchTerm || statusFilter !== "all" || membershipFilter !== "all" || revenueFilter;
@@ -147,7 +163,8 @@ const CustomersManagement: React.FC = () => {
     navigate(`/admin/customers/${customerId}`);
   };
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
+    try {
     if (filteredCustomers.length === 0) return;
     const exportData = filteredCustomers.map((customer) => ({
       "Customer ID": customer.id,
@@ -165,12 +182,17 @@ const CustomersManagement: React.FC = () => {
       Status: customer.status.charAt(0).toUpperCase() + customer.status.slice(1),
       Location: customer.location,
     }));
+    const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Customers");
     const excelBuffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
     const data = new Blob([excelBuffer], { type: "application/octet-stream" });
     saveAs(data, `customers_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    } catch (error) {
+      console.error("Excel export failed:", error);
+      window.alert("Could not export Excel. Please try again.");
+    }
   };
 
   return (
@@ -234,7 +256,7 @@ const CustomersManagement: React.FC = () => {
             }}
           >
             <p className="text-2xl font-bold text-purple-600">
-              {customers.filter(c => c.membership?.active).length}
+              {memberCount}
             </p>
             <p className="text-sm text-purple-600">Kishanparivar Members</p>
           </div>
@@ -246,16 +268,13 @@ const CustomersManagement: React.FC = () => {
             }}
           >
             <p className="text-2xl font-bold text-gray-600">
-              {customers.filter(c => !c.membership?.active).length}
+              {nonMemberCount}
             </p>
             <p className="text-sm text-gray-600">Non-Members</p>
           </div>
           <div className="text-center p-3 bg-green-50 rounded-lg">
             <p className="text-2xl font-bold text-green-600">
-              {customers.length > 0
-                ? Math.round((customers.filter(c => c.membership?.active).length / customers.length) * 100)
-                : 0
-              }%
+              {membershipRate}%
             </p>
             <p className="text-sm text-green-600">Membership Rate</p>
           </div>

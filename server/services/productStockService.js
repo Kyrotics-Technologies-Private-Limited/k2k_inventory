@@ -16,8 +16,21 @@ function deriveStockStatusFromVariants(variantDataList) {
 }
 
 async function fetchVariantsForProduct(productId) {
-  const snap = await db.collection(PRODUCTS).doc(productId).collection('variants').get();
-  return snap.docs.map((doc) => doc.data());
+  const col = db.collection(PRODUCTS).doc(productId).collection('variants');
+  const query = typeof col.select === 'function'
+    ? col.select('name', 'weight', 'units_in_stock', 'warehouseStock')
+    : col;
+  const snap = await query.get();
+  return snap.docs.map((doc) => ({ ...doc.data(), id: doc.id }));
+}
+
+async function mapWithBoundedConcurrency(items, fn, concurrency = 10) {
+  const results = [];
+  for (let i = 0; i < items.length; i += concurrency) {
+    const chunk = await Promise.all(items.slice(i, i + concurrency).map(fn));
+    results.push(...chunk);
+  }
+  return results;
 }
 
 async function attachStockStatus(product) {
@@ -32,7 +45,26 @@ async function attachStockStatus(product) {
 
 async function attachStockStatusToMany(products) {
   if (!products?.length) return products;
-  return Promise.all(products.map((p) => attachStockStatus(p)));
+  return mapWithBoundedConcurrency(products, (p) => attachStockStatus(p));
+}
+
+// The product list already reads each product's variants to derive stock.
+// Reuse that single read for its alert banner instead of running the entire
+// dashboard aggregation (orders, customers and a second catalog scan).
+async function catalogWithStockAlerts(products) {
+  const rows = await mapWithBoundedConcurrency(products, async product => {
+    const variants = await fetchVariantsForProduct(product.id);
+    return { product: { ...product, stockStatus: deriveStockStatusFromVariants(variants) }, variants };
+  });
+  const outOfStockVariants = rows.flatMap(({ product, variants }) => {
+    if (['disabled', 'draft'].includes((product.status || 'active').toLowerCase())) return [];
+    return variants.filter(v => v.units_in_stock === 0 || v.units_in_stock == null).map(v => ({
+      product: product.name || product.id,
+      variant: v.name || v.weight || v.id || 'Unnamed Variant',
+      image: product.images?.main || product.images?.banner || null,
+    }));
+  });
+  return { products: rows.map(row => row.product), outOfStockVariants };
 }
 
 function stripStockFieldsFromWrite(body) {
@@ -49,5 +81,6 @@ module.exports = {
   deriveStockStatusFromVariants,
   attachStockStatus,
   attachStockStatusToMany,
+  catalogWithStockAlerts,
   stripStockFieldsFromWrite,
 };

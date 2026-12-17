@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
-import { fetchDashboardStats, type DashboardStatsResponse } from "../../services/api/dashApi";
+import { dashboardCalendarDate, fetchDashboardStats, type DashboardStatsResponse } from "../../services/api/dashApi";
 import { categoryApi, type Category } from "../../services/api/categoryApi";
 import {
   PieChart, Pie, Cell, Tooltip, ResponsiveContainer,
@@ -38,58 +38,57 @@ const ProductAnalysis: React.FC = () => {
   const [categoryPieData, setCategoryPieData] = useState<CategoryEntry[]>([]);
 
   // Date range (default: first day of current month → today)
-  const now = new Date();
-  const [categoryStartDate, setCategoryStartDate] = useState<Date | null>(
-    new Date(now.getFullYear(), now.getMonth(), 1)
-  );
-  const [categoryEndDate, setCategoryEndDate] = useState<Date | null>(now);
+  const [categoryStartDate, setCategoryStartDate] = useState<Date | null>(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [categoryEndDate, setCategoryEndDate] = useState<Date | null>(() => new Date());
 
   const [isFiltering, setIsFiltering] = useState(false);
 
   // ── Fetch active categories list once ──────────────────────────────────────
   useEffect(() => {
+    const controller = new AbortController();
     categoryApi
-      .getAll({ active: true })
+      .getAll({ active: true }, controller.signal)
       .then((cats) => {
-        setAllCategories(cats.filter((c) => c.isActive !== false));
+        if (!controller.signal.aborted) {
+          setAllCategories(cats.filter((c) => c.isActive !== false));
+        }
       })
       .catch((err) => {
-        console.error("Error fetching active categories:", err);
+        if (!controller.signal.aborted) console.error("Error fetching active categories:", err);
       });
+    return () => controller.abort();
   }, []);
 
-  // ── Fetch dashboard stats whenever the date range changes ─────────────────
-  const loadStats = useCallback(async () => {
+  // ── Fetch dashboard stats initially and whenever date range changes ────────
+  useEffect(() => {
+    let active = true;
     setIsFiltering(true);
-    try {
-      const startParam = categoryStartDate
-        ? categoryStartDate.toISOString().split("T")[0]
-        : undefined;
-      const endParam = categoryEndDate
-        ? categoryEndDate.toISOString().split("T")[0]
-        : undefined;
-      const data = await fetchDashboardStats(startParam, endParam);
-      setStats(data);
-    } catch (error) {
-      console.error("Error fetching dashboard stats:", error);
-    } finally {
-      setIsFiltering(false);
-      setLoading(false);
-    }
+    const startParam = categoryStartDate
+      ? dashboardCalendarDate(categoryStartDate)
+      : undefined;
+    const endParam = categoryEndDate
+      ? dashboardCalendarDate(categoryEndDate)
+      : undefined;
+
+    fetchDashboardStats(startParam, endParam)
+      .then((data) => {
+        if (active) setStats(data);
+      })
+      .catch((error) => {
+        if (active) console.error("Error fetching dashboard stats:", error);
+      })
+      .finally(() => {
+        if (active) {
+          setIsFiltering(false);
+          setLoading(false);
+        }
+      });
+
+    return () => { active = false; };
   }, [categoryStartDate, categoryEndDate]);
-
-  // Initial load
-  useEffect(() => {
-    setLoading(true);
-    loadStats();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Re-fetch whenever date range changes (skip very first render handled above)
-  useEffect(() => {
-    if (!loading) {
-      loadStats();
-    }
-  }, [categoryStartDate, categoryEndDate]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Build pie/bar data from salesByCategory + allCategories ───────────────
   useEffect(() => {

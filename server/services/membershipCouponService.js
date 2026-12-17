@@ -184,9 +184,12 @@ async function issueCoupons(db, { planId, quantity, validThrough }, adminId, now
   return { batchNumber, codes, expiresAt: expiry, validThrough: lastClaimDate };
 }
 
-async function listCoupons(db, cursor, now = new Date()) {
+async function listCoupons(db, cursor, now = new Date(), requestedLimit) {
+  const pageLimit = Number.isInteger(Number(requestedLimit)) && Number(requestedLimit) >= 1
+    ? Math.min(Number(requestedLimit), 50)
+    : PAGE_SIZE;
   const batches = db.collection(BATCHES);
-  let query = batches.orderBy('createdAt', 'desc').limit(PAGE_SIZE + 1);
+  let query = batches.orderBy('createdAt', 'desc').limit(pageLimit + 1);
   if (cursor !== undefined) {
     if (!isDocId(cursor)) throw new CouponError(400, 'Invalid coupon page.');
     const snapshot = await batches.doc(cursor).get();
@@ -194,7 +197,7 @@ async function listCoupons(db, cursor, now = new Date()) {
     query = query.startAfter(snapshot);
   }
   const { docs } = await query.get();
-  const page = docs.slice(0, PAGE_SIZE);
+  const page = docs.slice(0, pageLimit);
   const groups = await Promise.all(page.map(batch => batch.data().couponStorage === 'nested'
     ? batch.ref.collection(COUPONS).get()
     : db.collection(COUPONS).where('batchId', '==', batch.id).get()));
@@ -219,7 +222,7 @@ async function listCoupons(db, cursor, now = new Date()) {
       };
     });
   });
-  return { items, nextCursor: docs.length > PAGE_SIZE ? page.at(-1).id : null };
+  return { items, nextCursor: docs.length > pageLimit ? page.at(-1).id : null };
 }
 
 async function disableCoupon(db, id, adminId, now = new Date()) {

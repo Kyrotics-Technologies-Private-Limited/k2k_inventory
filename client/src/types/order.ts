@@ -57,11 +57,19 @@ export type OrderStatus =
   | "placed"
   | "processing"
   | "shipped"
+  | "out for delivery"
+  | "returning"
+  | "return requested"
+  | "lost"
   | "delivered"
   | "cancelled"
   | "returned";
 
-export interface Order {
+export type CarrierMilestone = "shippedDate" | "outForDeliveryDate" | "deliveredDate";
+export type MilestoneTimestamp = string | Date | { seconds: number; nanoseconds?: number } | { _seconds: number; _nanoseconds?: number } | null;
+
+export interface Order extends Shipment {
+  orderNumber?: string;
   id: string;
   userId: string;
   username?: string;
@@ -73,6 +81,7 @@ export interface Order {
   phone?: string;
   address_id?: string;
   address?: OrderAddress;
+  deliveryCitySuggestion?: { city: string; pincode: string };
   billingAddress?: string;
   shippingAddress?: string;
   total_amount: number;
@@ -88,14 +97,19 @@ export interface Order {
   transaction_id?: string;
   items?: OrderItem[];
   created_at?: string;
-  createdAt?: any;
+  createdAt?: MilestoneTimestamp;
   updated_at?: string;
   updatedAt?: any;
   placedDate?: string;
-  processingDate?: string;
+  processingDate?: MilestoneTimestamp;
   warehouseRestockReviewRequired?: boolean;
-  shippedDate?: string;
-  deliveredDate?: string;
+  restocked?: boolean;
+  shippedDate?: MilestoneTimestamp;
+  outForDeliveryDate?: MilestoneTimestamp;
+  deliveredDate?: MilestoneTimestamp;
+  // Transient normalized scan from the existing tracking response, not written
+  // back to Firestore by Inventory.
+  last_tracking_event?: TrackingEvent | null;
   cancelledDate?: string;
   returnedDate?: string;
   processing_at?: string;
@@ -104,10 +118,62 @@ export interface Order {
   cancelled_at?: string;
   returned_at?: string;
   shipping_method?: string;
-  tracking_number?: string;
   invoiceUrl?: string;
   invoiceNumber?: string;
   invoiceDate?: any;
+}
+
+export interface Shipment {
+  tracking_number?: string | null;
+  carrier?: string | null;
+  customer_track_url?: string | null;
+  shipmentBooking?: { state: "pending" | "review" | "rejected" | "booked" };
+  estimated_delivery_date?: string | null;
+  estimated_delivery_source?: string | null;
+  logistics?: {
+    awb_number?: string;
+    carrier?: string;
+    customer_track_url?: string;
+    status_display?: string;
+    status?: string;
+    picked_at?: unknown;
+    milestone_sources?: Partial<Record<CarrierMilestone, string>>;
+    last_updated?: unknown;
+    last_location?: string;
+    last_comment?: string;
+    estimated_delivery_date?: string | null;
+  } | null;
+}
+
+export interface TrackingEvent {
+  status: string;
+  status_code: string;
+  timestamp: string;
+  location?: string | null;
+  description?: string | null;
+}
+
+export interface TrackingInfo {
+  order_id: string;
+  order_status: string;
+  tracking_number: string | null;
+  carrier: string | null;
+  status: string;
+  status_code: string | null;
+  customer_track_url: string | null;
+  estimated_delivery_date: string | null;
+  last_tracking_event: TrackingEvent | null;
+  pickup_confirmed: boolean;
+  picked_at: string | null;
+  createdAt?: MilestoneTimestamp;
+  created_at?: string | null;
+  processingDate?: MilestoneTimestamp;
+  shippedDate?: MilestoneTimestamp;
+  outForDeliveryDate?: MilestoneTimestamp;
+  deliveredDate?: MilestoneTimestamp;
+  logistics: Shipment["logistics"];
+  history: TrackingEvent[];
+  refresh: "ok" | "failed" | "cooldown" | "stale" | "superseded" | "skipped";
 }
 
 export interface CreateOrderPayload {
@@ -121,7 +187,7 @@ export interface CreateOrderPayload {
 
 export interface UpdateOrderStatusPayload {
   status: OrderStatus;
-  tracking_number?: string;
+  deliveryCity?: string;
 }
 
 export interface OrderListResponse {

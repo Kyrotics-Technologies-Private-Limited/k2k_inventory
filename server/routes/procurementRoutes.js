@@ -318,10 +318,18 @@ router.get('/', route(async (_req, res) => {
   }));
 }));
 
+const exportVendorFields = [
+  'name', 'businessType', 'category', 'phone', 'role', 'disabled', 'proprietorName',
+  'registrationNumber', 'contactName', 'email', 'address', 'addressLine',
+  'village', 'postOffice', 'policeStation', 'district', 'state', 'pincode',
+  'pan', 'aadharNumber', 'gstRegistered', 'gstin', 'fssaiNumber', 'fssaiExpiry',
+  'certificate.name',
+];
+
 router.get('/export', route(async (_req, res) => {
   const [snapshot, vendorSnap] = await Promise.all([
-    procurementsCol().orderBy('receivedDate', 'desc').get(),
-    vendorsCol().get(),
+    procurementsCol().orderBy('receivedDate', 'desc').select(...selectFields, 'attachment.name').get(),
+    vendorsCol().select(...exportVendorFields).get(),
   ]);
   const vendorMap = new Map(vendorSnap.docs.map(doc => {
     const {

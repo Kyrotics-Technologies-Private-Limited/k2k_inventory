@@ -1,17 +1,13 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
-import { fetchDashboardStats } from "../../services/api/dashApi";
+import { dashboardCalendarDate, fetchDashboardStats } from "../../services/api/dashApi";
 import { categoryApi, type Category } from "../../services/api/categoryApi";
 import variantApi from "../../services/api/variantApi";
-import { orderApi } from "../../services/api/orderApi";
-import type { Order } from "../../types/order";
 import { FiCalendar, FiDownload } from "react-icons/fi";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
-import * as XLSX from "xlsx";
-import { saveAs } from "file-saver";
 import {
   CartesianGrid, Line, ResponsiveContainer, LineChart,
   Tooltip, XAxis, YAxis, BarChart, Bar, Cell,
@@ -52,15 +48,22 @@ const FinanceAnalysis: React.FC = () => {
 
   // Category revenue chart data (from dashboard API)
   const [categoryChartData, setCategoryChartData] = useState<{ category: string; revenue: number }[]>([]);
+  const [categoryRevenue, setCategoryRevenue] = useState<Record<string, number>>({});
+  const requestGeneration = useRef(0);
 
   // Revenue trend (local computation from raw orders, unchanged)
   const [revenueTrendData, setRevenueTrendData] = useState<RevenueDataPoint[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
 
 
   const [showAllRevenueData, setShowAllRevenueData] = useState(false);
-  const [startDate, setStartDate] = useState<Date | null>(null);
-  const [endDate, setEndDate] = useState<Date | null>(null);
+  const [startDate, setStartDate] = useState<Date | null>(() => {
+    const now = new Date();
+    const oneMonthAgo = new Date(now);
+    oneMonthAgo.setMonth(now.getMonth() - 1);
+    return oneMonthAgo;
+  });
+  const [endDate, setEndDate] = useState<Date | null>(() => new Date());
+  const todayMaxDate = useMemo(() => new Date(), []);
   const [selectedChartType, setSelectedChartType] = useState<"line" | "bar">("line");
 
   // Active categories list
@@ -72,24 +75,36 @@ const FinanceAnalysis: React.FC = () => {
 
   // ── Fetch active categories once ──────────────────────────────────────────
   useEffect(() => {
+    const controller = new AbortController();
     categoryApi
-      .getAll({ active: true })
+      .getAll({ active: true }, controller.signal)
       .then((cats) => {
-        setAllCategories(cats.filter((c) => c.isActive !== false));
+        if (!controller.signal.aborted) {
+          setAllCategories(cats.filter((c) => c.isActive !== false));
+        }
       })
-      .catch(console.error);
+      .catch((err) => {
+        if (!controller.signal.aborted) console.error(err);
+      });
+    return () => controller.abort();
   }, []);
 
   // ── Fetch KPI + category chart from dashboard API ─────────────────────────
   const loadDashboardStats = useCallback(async (start?: Date | null, end?: Date | null) => {
+    const generation = ++requestGeneration.current;
     try {
-      const startParam = start ? start.toISOString().split("T")[0] : undefined;
-      const endParam = end ? end.toISOString().split("T")[0] : undefined;
+      const startParam = start ? dashboardCalendarDate(start) : undefined;
+      const endParam = end ? dashboardCalendarDate(end) : undefined;
       const stats = await fetchDashboardStats(startParam, endParam);
+      if (generation !== requestGeneration.current) return null;
 
       setTotalRevenue(stats.totalRevenue);
-      setTotalOrders(stats.totalOrders);
-      setAverageOrderValue(stats.totalOrders > 0 ? stats.totalRevenue / stats.totalOrders : 0);
+      setTotalOrders(stats.monthlyOrders);
+      setAverageOrderValue(stats.monthlyOrders > 0 ? stats.totalRevenue / stats.monthlyOrders : 0);
+      const trend: RevenueDataPoint[] = (stats.revenueChart || []).map(point => ({ period: point.date, revenue: point.revenue, date: new Date(point.date + 'T00:00:00') }));
+      trend.sort((a, b) => a.date.getTime() - b.date.getTime());
+      trend.forEach((point, i) => { if (i > 0 && trend[i - 1].revenue > 0) point.growth = (point.revenue - trend[i - 1].revenue) / trend[i - 1].revenue * 100; });
+      setRevenueTrendData(trend);
       if (stats.orderStatusCounts) {
         setTotalCancelledOrders(stats.orderStatusCounts.cancelled ?? 0);
         setTotalReturnedOrders(stats.orderStatusCounts.returned ?? 0);
@@ -103,7 +118,7 @@ const FinanceAnalysis: React.FC = () => {
       return revMap;
     } catch (err) {
       console.error("Error fetching dashboard stats:", err);
-      return {};
+      return null;
     }
   }, []);
 
@@ -112,32 +127,13 @@ const FinanceAnalysis: React.FC = () => {
     const fetchAll = async () => {
       setLoading(true);
       try {
-        const [vars, ords] = await Promise.all([
-          variantApi.getVariants(),
-          orderApi.getAllOrdersForAdmin(),
-        ]);
-
-        setOrders(ords);
+        const vars = await variantApi.getVariants();
 
         // Inventory value from variants
         const invValue = vars.reduce((t: number, v: Variant) =>
           v.warehouseStock && v.warehouseStock.bottles > 1 ? t : t + v.price * v.units_in_stock, 0);
         setTotalInventoryValue(invValue);
 
-        // Revenue trend data
-        const trends = calculateRevenueTrends(ords, vars);
-        setRevenueTrendData(trends);
-
-        // Default date range
-        const now = new Date();
-        const oneMonthAgo = new Date();
-        oneMonthAgo.setMonth(now.getMonth() - 1);
-        setStartDate(oneMonthAgo);
-        setEndDate(now);
-
-        // Cancelled / returned counts (local, for accuracy with raw orders)
-        setTotalCancelledOrders(ords.filter((o: Order) => o.status === "cancelled").length);
-        setTotalReturnedOrders(ords.filter((o: Order) => o.status === "returned").length);
       } catch (err) {
         console.error("Error fetching financial data:", err);
       } finally {
@@ -147,10 +143,16 @@ const FinanceAnalysis: React.FC = () => {
     fetchAll();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Build category chart data once categories + dashboard stats are ready ─
+  // ── Build category chart data immediately in parallel with orders/variants ─
   useEffect(() => {
-    if (loading) return;
-    loadDashboardStats(startDate, endDate).then((revMap) => {
+    void loadDashboardStats(startDate, endDate).then((revMap) => {
+      if (revMap) setCategoryRevenue(revMap);
+    });
+    return () => { requestGeneration.current += 1; };
+  }, [startDate, endDate, loadDashboardStats]);
+
+  useEffect(() => {
+      const revMap = categoryRevenue;
       // Active categories lookup (case-insensitive)
       const activeCatMap = new Map<string, string>();
       allCategories
@@ -203,40 +205,9 @@ const FinanceAnalysis: React.FC = () => {
 
       setCategoryChartData(merged);
 
-      // Also set total revenue from revMap if we got it from API
-      const apiTotal = merged.reduce((s, c) => s + c.revenue, 0);
-      if (apiTotal > 0) setTotalRevenue(apiTotal);
-    });
-  }, [loading, allCategories, startDate, endDate, loadDashboardStats]);
+  }, [allCategories, categoryRevenue]);
 
   // ── Revenue trend helpers (unchanged) ────────────────────────────────────
-  const calculateRevenueTrends = (orders: Order[], variants: any[]): RevenueDataPoint[] => {
-    if (!orders || orders.length === 0) return [];
-    const revenueMap = new Map<string, number>();
-    orders.forEach((order) => {
-      if (order.status === "cancelled" || order.status === "returned") return;
-      if (!order.created_at) return;
-      const periodKey = new Date(order.created_at).toISOString().split("T")[0];
-      let orderRevenue = 0;
-      if (order.items) {
-        order.items.forEach((item: any) => {
-          const variantId = item.variantId || item.variant_id;
-          const variant = variants.find((v) => v.id === variantId);
-          if (variant) orderRevenue += item.quantity * variant.price;
-        });
-      }
-      revenueMap.set(periodKey, (revenueMap.get(periodKey) || 0) + orderRevenue);
-    });
-    const data: RevenueDataPoint[] = Array.from(revenueMap.entries())
-      .map(([period, revenue]) => ({ period, revenue, date: new Date(period) }))
-      .sort((a, b) => a.date.getTime() - b.date.getTime());
-    data.forEach((dp, i) => {
-      if (i > 0 && data[i - 1].revenue > 0) {
-        dp.growth = ((dp.revenue - data[i - 1].revenue) / data[i - 1].revenue) * 100;
-      }
-    });
-    return data;
-  };
 
   const filterDataByDateRange = (data: RevenueDataPoint[], start: Date | null, end: Date | null) => {
     if (!start || !end) {
@@ -253,9 +224,39 @@ const FinanceAnalysis: React.FC = () => {
     });
   };
 
-  // ── Export ────────────────────────────────────────────────────────────────
-  const handleExportExcel = () => {
-    const filteredData = filterDataByDateRange(revenueTrendData, startDate, endDate);
+  // ── Export & Memoized Trend Summaries ───────────────────────────────────
+  const filteredTrendData = useMemo(
+    () => filterDataByDateRange(revenueTrendData, startDate, endDate),
+    [revenueTrendData, startDate, endDate]
+  );
+
+  const trendSummary = useMemo(() => {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayTime = todayStart.getTime();
+    let todayRevenue = 0;
+    let periodRevenue = 0;
+    for (const item of filteredTrendData) {
+      periodRevenue += item.revenue;
+      const d = new Date(item.date);
+      d.setHours(0, 0, 0, 0);
+      if (d.getTime() === todayTime) todayRevenue += item.revenue;
+    }
+    const avgRevenue = filteredTrendData.length > 0 ? periodRevenue / filteredTrendData.length : null;
+    let growthText = "—";
+    if (filteredTrendData.length >= 2) {
+      const first = filteredTrendData[0].revenue;
+      const last = filteredTrendData[filteredTrendData.length - 1].revenue;
+      if (first !== 0) {
+        const g = ((last - first) / first) * 100;
+        growthText = `${g >= 0 ? "+" : ""}${g.toFixed(1)}%`;
+      }
+    }
+    return { todayRevenue, periodRevenue, avgRevenue, growthText };
+  }, [filteredTrendData]);
+  const handleExportExcel = async () => {
+    try {
+    const filteredData = filteredTrendData;
     if (filteredData.length === 0) {
       alert("No data to export for the selected date range");
       return;
@@ -267,12 +268,17 @@ const FinanceAnalysis: React.FC = () => {
       Date: dp.date.toLocaleDateString(),
       "Revenue Formatted": formatCurrency(dp.revenue),
     }));
+    const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Revenue Trends");
     const buf = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
     const blob = new Blob([buf], { type: "application/octet-stream" });
-    saveAs(blob, `revenue_trends_${startDate?.toISOString().slice(0, 10)}_to_${endDate?.toISOString().slice(0, 10)}.xlsx`);
+      saveAs(blob, `revenue_trends_${startDate ? dashboardCalendarDate(startDate) : "all"}_to_${endDate ? dashboardCalendarDate(endDate) : "all"}.xlsx`);
+    } catch (error) {
+      console.error("Excel export failed:", error);
+      window.alert("Could not export Excel. Please try again.");
+    }
   };
 
   // ── JSX ───────────────────────────────────────────────────────────────────
@@ -301,7 +307,7 @@ const FinanceAnalysis: React.FC = () => {
           <p className="text-gray-500">Total Orders</p>
           <div className="mt-1 flex-1">
             <p className="text-2xl font-bold mt-1 text-blue-600">
-              {loading ? "Loading..." : totalOrders || orders.length}
+            {loading ? "Loading..." : totalOrders}
             </p>
             {!loading && <p className="text-sm text-gray-400 mt-2">Total number of orders</p>}
           </div>
@@ -502,7 +508,7 @@ const FinanceAnalysis: React.FC = () => {
                 endDate={endDate}
                 placeholderText="Select start date"
                 className="border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                maxDate={endDate || new Date()}
+                maxDate={endDate || todayMaxDate}
               />
             </div>
 
@@ -517,7 +523,7 @@ const FinanceAnalysis: React.FC = () => {
                 minDate={startDate ?? undefined}
                 placeholderText="Select end date"
                 className="border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                maxDate={new Date()}
+                maxDate={todayMaxDate}
               />
             </div>
 
@@ -538,7 +544,7 @@ const FinanceAnalysis: React.FC = () => {
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-medium text-gray-800">Revenue Data</h3>
               <div className="text-sm text-gray-500">
-                Showing {filterDataByDateRange(revenueTrendData, startDate, endDate).length} of {revenueTrendData.length} periods
+                Showing {filteredTrendData.length} of {revenueTrendData.length} periods
                 {startDate && endDate && (
                   <span className="ml-2">
                     • {startDate.toLocaleDateString()} to {endDate.toLocaleDateString()}
@@ -551,50 +557,31 @@ const FinanceAnalysis: React.FC = () => {
               <div className="bg-blue-50 p-3 rounded-lg">
                 <p className="text-xs text-blue-600 font-medium">Today's Revenue</p>
                 <p className="text-lg font-bold text-blue-800">
-                  {(() => {
-                    const today = new Date();
-                    today.setHours(0, 0, 0, 0);
-                    const todayRev = filterDataByDateRange(revenueTrendData, startDate, endDate)
-                      .filter((item) => { const d = new Date(item.date); d.setHours(0, 0, 0, 0); return d.getTime() === today.getTime(); })
-                      .reduce((s, i) => s + i.revenue, 0);
-                    return formatCurrency(todayRev);
-                  })()}
+                  {formatCurrency(trendSummary.todayRevenue)}
                 </p>
               </div>
               <div className="bg-green-50 p-3 rounded-lg">
                 <p className="text-xs text-green-600 font-medium">Period Revenue</p>
                 <p className="text-lg font-bold text-green-800">
-                  {formatCurrency(filterDataByDateRange(revenueTrendData, startDate, endDate).reduce((s, i) => s + i.revenue, 0))}
+                  {formatCurrency(trendSummary.periodRevenue)}
                 </p>
               </div>
               <div className="bg-purple-50 p-3 rounded-lg">
                 <p className="text-xs text-purple-600 font-medium">Avg. Revenue/Day</p>
                 <p className="text-lg font-bold text-purple-800">
-                  {(() => {
-                    const filtered = filterDataByDateRange(revenueTrendData, startDate, endDate);
-                    if (filtered.length === 0) return "—";
-                    return formatCurrency(filtered.reduce((s, i) => s + i.revenue, 0) / filtered.length);
-                  })()}
+                  {trendSummary.avgRevenue === null ? "—" : formatCurrency(trendSummary.avgRevenue)}
                 </p>
               </div>
               <div className="bg-orange-50 p-3 rounded-lg">
                 <p className="text-xs text-orange-600 font-medium">Growth Trend</p>
                 <p className="text-lg font-bold text-orange-800">
-                  {(() => {
-                    const filtered = filterDataByDateRange(revenueTrendData, startDate, endDate);
-                    if (filtered.length < 2) return "—";
-                    const first = filtered[0].revenue;
-                    const last = filtered[filtered.length - 1].revenue;
-                    if (first === 0) return "—";
-                    const g = ((last - first) / first) * 100;
-                    return `${g >= 0 ? "+" : ""}${g.toFixed(1)}%`;
-                  })()}
+                  {trendSummary.growthText}
                 </p>
               </div>
             </div>
 
             {/* Revenue table */}
-            {filterDataByDateRange(revenueTrendData, startDate, endDate).length === 0 ? (
+            {filteredTrendData.length === 0 ? (
               <div className="bg-white p-8 rounded-lg shadow-sm text-center ring-1 ring-gray-200">
                 <p className="text-gray-500 text-lg">No revenue data found for the selected date range</p>
                 <button
@@ -616,7 +603,7 @@ const FinanceAnalysis: React.FC = () => {
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-100">
                     {(() => {
-                      const filtered = filterDataByDateRange(revenueTrendData, startDate, endDate);
+                      const filtered = filteredTrendData;
                       const display = showAllRevenueData ? filtered : filtered.slice(0, 5);
                       return display.map((dp, index) => (
                         <tr key={index} className="hover:bg-gray-50 transition-colors duration-150">
@@ -641,7 +628,7 @@ const FinanceAnalysis: React.FC = () => {
 
             {/* View More */}
             {(() => {
-              const filtered = filterDataByDateRange(revenueTrendData, startDate, endDate);
+              const filtered = filteredTrendData;
               if (filtered.length > 5) {
                 return (
                   <div className="mt-4 flex justify-end">
@@ -677,7 +664,7 @@ const FinanceAnalysis: React.FC = () => {
           <div className="w-full h-[350px]">
             <ResponsiveContainer width="100%" height="100%">
               {(() => {
-                const filteredChartData = filterDataByDateRange(revenueTrendData, startDate, endDate);
+                const filteredChartData = filteredTrendData;
                 if (filteredChartData.length === 0) {
                   return <div className="flex items-center justify-center h-full text-gray-400">No data for selected range</div> as any;
                 }

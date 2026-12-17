@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 import { productApi } from "../../services/api/productApi";
 import type { Product } from "../../types";
@@ -24,6 +24,7 @@ const ProductDetailsPage: React.FC = () => {
   const [selectedImage, setSelectedImage] = useState("");
   const [variants, setVariants] = useState<Variant[]>([]);
   const [editingVariant, setEditingVariant] = useState<Variant | null>(null);
+  const skipLocationRefreshRef = useRef(true);
 
   const handleDeleteVariant = async (variantId: string) => {
     if (!id) return;
@@ -37,21 +38,24 @@ const ProductDetailsPage: React.FC = () => {
     }
   };
 
-  const fetchProductDetails = async () => {
+  const fetchProductDetails = async (signal?: { cancelled: boolean }) => {
     try {
       if (id) {
-        const fetchedProduct = await productApi.getProductById(id);
+        const [fetchedProduct, fetchedVariants] = await Promise.all([
+          productApi.getProductById(id),
+          variantApi.getVariantsByProductId(id),
+        ]);
+        if (signal?.cancelled) return;
         setProduct(fetchedProduct);
         setSelectedImage(fetchedProduct.images.main);
-        // Fetch variants for this product
-        const fetchedVariants = await variantApi.getVariantsByProductId(id);
         setVariants(fetchedVariants);
       }
     } catch (err) {
+      if (signal?.cancelled) return;
       setError("Failed to fetch product details. Please try again later.");
       console.error("Fetch error:", err);
     } finally {
-      setLoading(false);
+      if (!signal?.cancelled) setLoading(false);
     }
   };
 
@@ -67,11 +71,24 @@ const ProductDetailsPage: React.FC = () => {
   // };
 
   useEffect(() => {
-    fetchProductDetails();
+    skipLocationRefreshRef.current = true;
+    const token = { cancelled: false };
+    fetchProductDetails(token);
+    return () => {
+      token.cancelled = true;
+    };
   }, [id]);
 
   // Refresh variants data when location changes (e.g., returning from variant edit page)
   useEffect(() => {
+    if (skipLocationRefreshRef.current) {
+      skipLocationRefreshRef.current = false;
+      if (id && location.state?.refreshVariants) {
+        navigate(location.pathname, { replace: true, state: {} });
+      }
+      return;
+    }
+
     const refreshVariantsLoc = async () => {
       if (id && location.state?.refreshVariants) {
         try {

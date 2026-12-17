@@ -93,17 +93,17 @@ exports.getProductVariants = async (req, res) => {
 // Get All Variants (across all products)
 exports.getAllVariants = async (req, res) => {
   try {
-    const productsSnapshot = await db.collection('products').get();
+    const productsSnapshot = await db.collection('products').select().get();
     const allVariants = [];
 
-    for (const productDoc of productsSnapshot.docs) {
-      const variantsSnapshot = await productDoc.ref.collection('variants').get();
-      const variants = variantsSnapshot.docs.map(doc => ({
-        id: doc.id,
-        productId: productDoc.id,
-        ...doc.data()
+    // Bound concurrency to avoid sequential network round trips without a new
+    // collection-group index or reading variants belonging to deleted products.
+    for (let offset = 0; offset < productsSnapshot.docs.length; offset += 10) {
+      const batches = await Promise.all(productsSnapshot.docs.slice(offset, offset + 10).map(async productDoc => {
+        const variantsSnapshot = await productDoc.ref.collection('variants').get();
+        return variantsSnapshot.docs.map(doc => ({ id: doc.id, productId: productDoc.id, ...doc.data() }));
       }));
-      allVariants.push(...variants);
+      for (const variants of batches) allVariants.push(...variants);
     }
 
     res.status(200).json(allVariants);
@@ -141,19 +141,43 @@ exports.getVariant = async (req, res) => {
 exports.getVariantById = async (req, res) => {
   try {
     const { variantId } = req.params;
+    const productId = typeof req.query?.productId === 'string' ? req.query.productId.trim() : '';
     if (!variantId) {
       return res.status(400).json({ error: 'variantId is required' });
     }
 
-    const snapshot = await db.collectionGroup('variants').get();
-    const doc = snapshot.docs.find(d => d.id === variantId);
-    if (!doc) {
+    if (productId) {
+      const directDoc = await db
+        .collection('products')
+        .doc(productId)
+        .collection('variants')
+        .doc(variantId)
+        .get();
+      if (directDoc.exists) {
+        return res.status(200).json({
+          id: directDoc.id,
+          productId,
+          ...directDoc.data(),
+        });
+      }
+    }
+
+    const group = db.collectionGroup('variants');
+    const hasSelect = typeof group.select === 'function';
+    const snapshot = await (hasSelect ? group.select() : group).get();
+    const match = snapshot.docs.find(d => d.id === variantId);
+    if (!match) {
       return res.status(404).json({ error: 'Variant not found' });
     }
 
-    const parentProductRef = doc.ref.parent.parent;
+    const doc = hasSelect && typeof match.ref?.get === 'function' ? await match.ref.get() : match;
+    if (!doc.exists && doc.exists !== undefined) {
+      return res.status(404).json({ error: 'Variant not found' });
+    }
+
+    const parentProductRef = (doc.ref || match.ref).parent.parent;
     res.status(200).json({
-      id: doc.id,
+      id: doc.id || variantId,
       productId: parentProductRef ? parentProductRef.id : null,
       ...doc.data()
     });

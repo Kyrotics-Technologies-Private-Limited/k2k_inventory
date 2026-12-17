@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Package,
   Plus,
@@ -47,19 +47,14 @@ export const AdminCombos: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [historyDrawerCombo, setHistoryDrawerCombo] = useState<ComboDocument | null>(null);
   const [stockHistory, setStockHistory] = useState<StockHistoryEntry[]>([]);
+  const pickerLoaded = useRef(false);
 
   const loadData = async () => {
     try {
       setLoading(true);
       setLoadError(false);
-      const [combosData, productsData, categoriesData] = await Promise.all([
-        getAllCombos(),
-        getProductsForPicker().catch(() => []),
-        categoryApi.getAllCategories().catch(() => []),
-      ]);
+      const combosData = await getAllCombos();
       setCombos(combosData);
-      setProductsList(productsData);
-      setCategories(categoriesData);
     } catch (err) {
       console.error("Error loading combo data:", err);
       setLoadError(true);
@@ -73,15 +68,41 @@ export const AdminCombos: React.FC = () => {
   }, []);
 
   // Stats Calculations (Standard Catalog Combos - excluding sample combos)
-  const standardCombosList = combos.filter((c) => !c.isSample);
-  const totalCombos = standardCombosList.length;
-  const activeCombos = standardCombosList.filter((c) => c.status === "active").length;
-  const outOfStockCount = standardCombosList.filter((c) => c.availableUnits <= 0).length;
-  const sampleCombosCount = combos.filter((c) => Boolean(c.isSample)).length;
+  const { totalCombos, activeCombos, outOfStockCount, sampleCombosCount } = useMemo(() => {
+    let total = 0;
+    let active = 0;
+    let outOfStock = 0;
+    let samples = 0;
+    for (const c of combos) {
+      if (c.isSample) {
+        samples += 1;
+      } else {
+        total += 1;
+        if (c.status === "active") active += 1;
+        if (c.availableUnits <= 0) outOfStock += 1;
+      }
+    }
+    return {
+      totalCombos: total,
+      activeCombos: active,
+      outOfStockCount: outOfStock,
+      sampleCombosCount: samples,
+    };
+  }, [combos]);
 
   const openModal = (combo?: ComboDocument) => {
     setSelectedCombo(combo || null);
     setIsModalOpen(true);
+    if (!pickerLoaded.current) {
+      pickerLoaded.current = true;
+      void Promise.all([
+        getProductsForPicker().catch(() => []),
+        categoryApi.getAllCategories().catch(() => []),
+      ]).then(([productsData, categoriesData]) => {
+        setProductsList(productsData);
+        setCategories(categoriesData);
+      });
+    }
   };
 
   const handleFormSubmit = async (payload: ComboInput) => {

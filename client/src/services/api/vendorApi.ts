@@ -1,6 +1,4 @@
 import { isAxiosError } from "axios";
-import { saveAs } from "file-saver";
-import * as XLSX from "xlsx-js-style";
 import api from "./api";
 
 export const vendorRoles = ["Farmer", "Aggregator", "Local Supplier"];
@@ -263,12 +261,13 @@ export interface ExcelExportOptions {
   secondaryHeaderRgb?: string;
 }
 
-export function exportExcelRows(
+export async function exportExcelRows(
   rows: Record<string, unknown>[],
   sheetName: string,
   filenamePrefix: string,
   options: ExcelExportOptions = {},
 ) {
+  const [XLSX, { saveAs }] = await Promise.all([import("xlsx-js-style"), import("file-saver")]);
   const worksheet = XLSX.utils.json_to_sheet(rows);
   const headers = Object.keys(rows[0] ?? {});
   const primaryRgb = options.primaryHeaderRgb ?? "1E3A8A";

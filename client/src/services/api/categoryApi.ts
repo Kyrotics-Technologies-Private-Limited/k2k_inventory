@@ -1,4 +1,5 @@
 import api from "./api";
+import { cachedGet, invalidateRequestCache } from "./requestCache";
 import type {
   Category,
   CategoryFormData,
@@ -7,14 +8,20 @@ import type {
   ReorderItem,
 } from "../../types/category";
 
+const CATEGORY_CACHE_TTL_MS = 30_000;
+
 export const categoryApi = {
   getAll: async (params?: {
     active?: boolean;
     showInMenu?: boolean;
     tree?: boolean;
-  }): Promise<Category[]> => {
-    const response = await api.get<Category[]>("/categories", { params });
-    return response.data;
+  }, signal?: AbortSignal): Promise<Category[]> => {
+    const cacheKey = `categories:list:${JSON.stringify(params || {})}`;
+    return cachedGet<Category[]>(cacheKey, "/categories", {
+      config: { params },
+      ttlMs: CATEGORY_CACHE_TTL_MS,
+      signal,
+    });
   },
 
   getById: async (id: string): Promise<Category> => {
@@ -24,6 +31,7 @@ export const categoryApi = {
 
   create: async (data: CategoryFormData): Promise<Category> => {
     const response = await api.post<Category>("/categories", data);
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
@@ -32,16 +40,19 @@ export const categoryApi = {
     data: Partial<CategoryFormData> & { isActive?: boolean; parentCategoryId?: string | null }
   ): Promise<Category> => {
     const response = await api.put<Category>(`/categories/${id}`, data);
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
   delete: async (id: string): Promise<{ message: string; id: string }> => {
     const response = await api.delete(`/categories/${id}`);
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
   reorder: async (items: ReorderItem[]): Promise<{ message: string; count: number }> => {
     const response = await api.put("/categories/reorder", items);
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
@@ -59,6 +70,7 @@ export const categoryApi = {
       productId,
       ...opts,
     });
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
@@ -67,6 +79,7 @@ export const categoryApi = {
     productId: string
   ): Promise<{ removed: boolean }> => {
     const response = await api.delete(`/categories/${categoryId}/products/${productId}`);
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
@@ -75,6 +88,7 @@ export const categoryApi = {
     items: ProductReorderItem[]
   ): Promise<{ message: string }> => {
     const response = await api.put(`/categories/${categoryId}/products/reorder`, items);
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
@@ -87,18 +101,19 @@ export const categoryApi = {
       `/categories/${categoryId}/products/${productId}`,
       data
     );
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
   rebuildManifest: async (): Promise<unknown> => {
     const response = await api.post("/catalog/manifest/rebuild");
+    invalidateRequestCache("categories:");
     return response.data;
   },
 
   /** @deprecated Use getAll — kept for existing admin pages */
-  getAllCategories: async (): Promise<Category[]> => {
-    const response = await api.get<Category[]>("/categories");
-    return response.data;
+  getAllCategories: async (signal?: AbortSignal): Promise<Category[]> => {
+    return categoryApi.getAll(undefined, signal);
   },
 };
 

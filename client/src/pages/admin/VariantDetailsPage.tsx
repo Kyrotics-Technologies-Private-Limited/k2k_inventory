@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 import type { Product } from "../../types/index";
 import type { Variant } from "../../types/variant";
@@ -47,6 +47,8 @@ const VariantDetailsPage: React.FC = () => {
   const [editingVariant, setEditingVariant] = useState<Variant | null>(null);
   const [variantToDelete, setVariantToDelete] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAutoRefresh = useRef(0);
 
   // Helper function to check if a weight already exists
   const isWeightDuplicate = (weight: string, excludeId?: string) => {
@@ -80,12 +82,11 @@ const VariantDetailsPage: React.FC = () => {
       setError({ product: "", variants: "" });
 
       // Fetch product data
-      const productData = await productApi.getProductById(productId!);
+      const [productData, variantsData] = await Promise.all([productApi.getProductById(productId!), variantApi.getVariantsByProductId(productId!)]);
       setProduct(productData);
       setLoading((prev) => ({ ...prev, product: false }));
 
       // Fetch variants data
-      const variantsData = await variantApi.getVariantsByProductId(productId!);
       setVariants(sortVariantsByWeight(variantsData));
       setLoading((prev) => ({ ...prev, variants: false }));
     } catch (err) {
@@ -141,36 +142,27 @@ const VariantDetailsPage: React.FC = () => {
     }
   };
 
-  // Also refresh data when the page becomes visible (fallback mechanism)
+  // Focus and visibility events often fire together. Coalesce them and avoid
+  // immediate duplicate reads, while explicit refresh and edits stay immediate.
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (!document.hidden && productId) {
-        // Only refresh if the page has been hidden for more than 1 second
-        // This prevents unnecessary refreshes when just switching tabs quickly
-        setTimeout(() => {
-          if (!document.hidden) {
-            refreshVariantsData();
-          }
-        }, 1000);
-      }
+    lastAutoRefresh.current = Date.now();
+    const scheduleRefresh = () => {
+      if (!productId || document.hidden || Date.now() - lastAutoRefresh.current < 30000) return;
+      if (refreshTimer.current) clearTimeout(refreshTimer.current);
+      refreshTimer.current = setTimeout(() => {
+        refreshTimer.current = null;
+        if (!document.hidden) {
+          lastAutoRefresh.current = Date.now();
+          void refreshVariantsData();
+        }
+      }, 500);
     };
-
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    
-    // Also refresh when the window regains focus (for cases where visibilitychange doesn't fire)
-    const handleFocus = () => {
-      if (productId) {
-        setTimeout(() => {
-          refreshVariantsData();
-        }, 500);
-      }
-    };
-
-    window.addEventListener("focus", handleFocus);
-
+    document.addEventListener("visibilitychange", scheduleRefresh);
+    window.addEventListener("focus", scheduleRefresh);
     return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-      window.removeEventListener("focus", handleFocus);
+      if (refreshTimer.current) clearTimeout(refreshTimer.current);
+      document.removeEventListener("visibilitychange", scheduleRefresh);
+      window.removeEventListener("focus", scheduleRefresh);
     };
   }, [productId]);
 
@@ -204,20 +196,12 @@ const VariantDetailsPage: React.FC = () => {
     );
     setEditingVariant(null);
     setError((prev) => ({ ...prev, variants: "" }));
-    
-    setTimeout(() => {
-      refreshVariantsData();
-    }, 500);
   };
 
   const handleAddSuccess = (newVariant: Variant) => {
     setVariants((prev) => sortVariantsByWeight([...prev, newVariant]));
     setShowAddForm(false);
     setError((prev) => ({ ...prev, variants: "" }));
-    
-    setTimeout(() => {
-      refreshVariantsData();
-    }, 500);
   };
 
   const handleRetryVariants = async () => {

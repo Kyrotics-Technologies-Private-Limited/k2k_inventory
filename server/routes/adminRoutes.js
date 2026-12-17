@@ -16,6 +16,10 @@ router.use('/stock', require('./stockRoutes'));
 // GET /api/admin/users
 router.get('/users', adminController.getAllUsers);
 router.get('/combos', adminController.getAllCombos);
+router.post('/combos', adminController.createCombo);
+router.put('/combos/:comboId', adminController.updateCombo);
+router.delete('/combos/:comboId', adminController.deleteCombo);
+router.get('/combos/:comboId/stock-history', adminController.getComboStockHistory);
 
 // GET /api/admin/customers/:customerId - Get customer details with order history
 router.get('/customers/:customerId', adminController.getCustomerWithOrders);

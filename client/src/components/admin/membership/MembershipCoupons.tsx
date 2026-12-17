@@ -141,7 +141,7 @@ export default function MembershipCoupons({ plans }: { plans: Membership[] }) {
       const cursors = new Set<string>();
       let cursor: string | undefined;
       do {
-        const result = await getCoupons(cursor);
+        const result = await getCoupons(cursor, 50);
         for (const coupon of result.items) {
           if (!key || batchKey(coupon) === key) records.set(coupon.id, coupon);
         }

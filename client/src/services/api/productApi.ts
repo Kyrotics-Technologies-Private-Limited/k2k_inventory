@@ -1,5 +1,6 @@
 import api from "./api";
 import type { Product, ProductStatus } from "../../types/index";
+import type { outOfStockVariants } from "./dashApi";
 
 // const BASE_URL = "http://localhost:5566/api/products";
 
@@ -14,6 +15,11 @@ export const productApi = {
   getAllProducts: async (): Promise<Product[]> => {
     const response = await api.get(`/products`);
     return response.data;
+  },
+
+  getCatalogWithStockAlerts: async (): Promise<{ products: Product[]; outOfStockVariants: outOfStockVariants[] }> => {
+    const { data } = await api.get('/products', { params: { includeStockAlerts: true } });
+    return data;
   },
 
   // GET single product by ID

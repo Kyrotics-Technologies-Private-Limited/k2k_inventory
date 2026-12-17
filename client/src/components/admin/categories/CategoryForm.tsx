@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
-import { storage } from "../../../services/firebase/firebase";
+import { app } from "../../../services/firebase/firebase";
 import type { Category, CategoryFormData } from "../../../types/category";
 import { ArrowPathIcon, XMarkIcon } from "@heroicons/react/24/outline";
 
@@ -70,6 +69,8 @@ const CategoryForm = ({ category, saving, onSubmit, onCancel }: CategoryFormProp
 
     setUploading(true);
     try {
+      const { getStorage, ref, uploadBytes, getDownloadURL } = await import("firebase/storage");
+      const storage = getStorage(app);
       const urlLinkNamePart = form.urlLinkName || nameToUrlLinkName(form.name) || "category";
       const storageRef = ref(storage, `categories/${urlLinkNamePart}/${Date.now()}_${file.name}`);
       await uploadBytes(storageRef, file);

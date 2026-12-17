@@ -1,15 +1,20 @@
+import { orderPricing, rupees } from "../../orderPricing";
+import { deliveryCityFor } from "../../utils/deliveryCity";
 import React, { useEffect, useState, useMemo } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
-import { orderApi } from "../../services/api/orderApi";
+import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
+import { DeliveryTracking } from "../../components/admin/DeliveryTracking";
+import { OrderProgress } from "../../components/admin/OrderProgress";
+import { applyTracking } from "../../utils/shipment";
+import { canManuallySetStatus, isShadowfaxManaged, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
+import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
 import { productApi } from "../../services/api/productApi";
 import type { Order, OrderStatus, OrderItem } from "../../types/order";
 import { toast } from "react-toastify";
 import { auth } from "../../services/firebase/firebase";
-import { onAuthStateChanged } from "firebase/auth";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
 import {
-  ShoppingCart,
   Package,
   Truck,
   CheckCircle2,
@@ -19,7 +24,6 @@ import {
   Copy,
   Check,
   Download,
-  Printer,
   ExternalLink,
   MapPin,
   Phone,
@@ -31,13 +35,13 @@ import {
   Edit3,
   X,
   AlertCircle,
-  FileText
 } from "lucide-react";
 
 const ORDER_STATUSES: { status: OrderStatus; label: string; desc: string }[] = [
   { status: "placed", label: "Placed", desc: "Order has been received" },
-  { status: "processing", label: "Processing", desc: "Order is packed and ready for dispatch" },
+  { status: "processing", label: "Processing", desc: "Book Shadowfax pickup for this order" },
   { status: "shipped", label: "Shipped", desc: "Handed over to delivery courier" },
+  { status: "out for delivery", label: "Out for Delivery", desc: "En route to the customer" },
   { status: "delivered", label: "Delivered", desc: "Successfully delivered to customer" },
   { status: "cancelled", label: "Cancelled", desc: "Order cancelled & items restocked" },
   { status: "returned", label: "Returned", desc: "Returned by customer" },
@@ -71,23 +75,6 @@ const formatFullDate = (val: any): string => {
   return `${dateStr} at ${timeStr}`;
 };
 
-// Formatter for stepper: "2 Nov 2026, 12:15 pm"
-const formatStepperDate = (val: any): string => {
-  const d = parseDate(val);
-  if (!d) return "Pending";
-  const dateStr = d.toLocaleDateString("en-IN", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
-  const timeStr = d.toLocaleTimeString("en-IN", {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  }).toLowerCase();
-  return `${dateStr}, ${timeStr}`;
-};
-
 const AdminOrderDetailsPage: React.FC = () => {
   const params = useParams();
   const navigate = useNavigate();
@@ -95,34 +82,30 @@ const AdminOrderDetailsPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [currentOrderId, setCurrentOrderId] = useState<string | null>(null);
-  const [isAuthChecked, setIsAuthChecked] = useState(false);
 
   // Status modal state
   const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
-  const [newStatus, setNewStatus] = useState<OrderStatus>("placed");
-  const [newTrackingNumber, setNewTrackingNumber] = useState("");
+  const [newStatus, setNewStatus] = useState<OrderStatus | null>(null);
+  const [deliveryCity, setDeliveryCity] = useState("");
 
   // Product images cache: maps productId -> main image URL
   const [productImages, setProductImages] = useState<Record<string, string>>({});
   const [imageZoomUrl, setImageZoomUrl] = useState<string | null>(null);
   const [imageZoomTitle, setImageZoomTitle] = useState<string>("");
 
-  // Invoice modal state
-  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
+  const invoiceAvailable = canDownloadInvoice(order?.status);
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
 
   const handleDownloadInvoice = async () => {
     if (!order) return;
     try {
       setDownloadingInvoice(true);
-      toast.info("Downloading official K2K Tax Invoice...");
-      await orderApi.downloadInvoiceFile(order.id, order.invoiceUrl);
+      await orderApi.downloadInvoiceFile(order.id, order.orderNumber);
       toast.success("Invoice downloaded successfully");
     } catch (err: any) {
       console.error("Failed to download invoice:", err);
       toast.error("Failed to download invoice PDF");
-      setIsInvoiceModalOpen(true);
     } finally {
       setDownloadingInvoice(false);
     }
@@ -140,36 +123,16 @@ const AdminOrderDetailsPage: React.FC = () => {
   };
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setIsAuthChecked(true);
-      if (!user) {
-        setLoading(false);
-        setError("Please log in to view order details");
-        navigate("/admin/login");
-      }
-    });
+    const orderId = params.orderId || params.id;
+    if (!orderId) {
+      setLoading(false);
+      setError("Order ID is missing from URL parameters");
+      return;
+    }
 
-    return () => unsubscribe();
-  }, [navigate]);
-
-  useEffect(() => {
-    const fetchOrder = async () => {
-      if (!isAuthChecked) return;
-      if (!auth.currentUser) return;
-
-      const orderId = params.orderId || params.id;
-      if (!orderId) {
-        setLoading(false);
-        setError("Order ID is missing from URL parameters");
-        return;
-      }
-
-      setCurrentOrderId(orderId);
-      await fetchOrderDetails(orderId);
-    };
-
-    fetchOrder();
-  }, [params, isAuthChecked]);
+    setCurrentOrderId(orderId);
+    fetchOrderDetails(orderId);
+  }, [params.orderId, params.id]);
 
   const fetchOrderDetails = async (id: string) => {
     if (!auth.currentUser) {
@@ -193,8 +156,8 @@ const AdminOrderDetailsPage: React.FC = () => {
       };
 
       setOrder(normalizedOrder);
-      setNewStatus(normalizedOrder.status);
-      setNewTrackingNumber(normalizedOrder.tracking_number || "");
+      setNewStatus(canManuallySetStatus(normalizedOrder, normalizedOrder.status) ? normalizedOrder.status : null);
+      setDeliveryCity(deliveryCityFor(normalizedOrder));
 
       // Resolve product images asynchronously if missing from items
       resolveMissingProductImages(normalizedOrder.items || []);
@@ -210,6 +173,7 @@ const AdminOrderDetailsPage: React.FC = () => {
   // Fetch product images for items that do not have an image
   const resolveMissingProductImages = async (items: OrderItem[]) => {
     const imagesToFetch: Record<string, string> = {};
+    const missingProductIds = new Set<string>();
 
     for (const item of items) {
       const pId = item.product_id || item.productId;
@@ -220,23 +184,30 @@ const AdminOrderDetailsPage: React.FC = () => {
         continue;
       }
 
-      // Fetch from product API if not already cached
       if (!productImages[pId]) {
-        try {
-          const product = await productApi.getProductById(pId);
-          const resolvedImg =
-            product.images?.main ||
-            (Array.isArray(product.images?.gallery) ? product.images.gallery[0] : null) ||
-            product.images?.banner ||
-            (product as any)?.image;
-
-          if (resolvedImg) {
-            imagesToFetch[pId] = resolvedImg;
-          }
-        } catch (err) {
-          console.warn(`Could not resolve image for product ${pId}`, err);
-        }
+        missingProductIds.add(pId);
       }
+    }
+
+    if (missingProductIds.size > 0) {
+      await Promise.all(
+        Array.from(missingProductIds).map(async (pId) => {
+          try {
+            const product = await productApi.getProductById(pId);
+            const resolvedImg =
+              product.images?.main ||
+              (Array.isArray(product.images?.gallery) ? product.images.gallery[0] : null) ||
+              product.images?.banner ||
+              (product as any)?.image;
+
+            if (resolvedImg) {
+              imagesToFetch[pId] = resolvedImg;
+            }
+          } catch (err) {
+            console.warn(`Could not resolve image for product ${pId}`, err);
+          }
+        })
+      );
     }
 
     if (Object.keys(imagesToFetch).length > 0) {
@@ -250,21 +221,23 @@ const AdminOrderDetailsPage: React.FC = () => {
       toast.error("Cannot update status: Missing order ID or not authenticated");
       return;
     }
+    if (!order || !newStatus || !canManuallySetStatus(order, newStatus)) {
+      toast.error(order && isShadowfaxManaged(order) ? SHADOWFAX_MANAGED_MESSAGE : "Select a status.");
+      return;
+    }
 
     try {
       setUpdatingStatus(true);
-      await orderApi.updateOrderStatus(currentOrderId, {
+      const booking = await orderApi.updateOrderStatus(currentOrderId, {
         status: newStatus,
-        tracking_number: newTrackingNumber.trim() || undefined,
+        deliveryCity: newStatus === "processing" ? deliveryCity.trim() : undefined,
       });
 
-      if (newStatus === "cancelled") {
+      if (booking?.awb) {
+        toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
+      } else if (newStatus === "cancelled") {
         toast.success("Order cancelled. Inventory has been restocked.");
-        try {
-          await orderApi.refreshInventoryAfterCancellation(currentOrderId);
-        } catch (error) {
-          console.warn("Failed to refresh inventory data:", error);
-        }
+        // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
       } else {
         toast.success(`Order status updated to ${newStatus}`);
       }
@@ -273,84 +246,14 @@ const AdminOrderDetailsPage: React.FC = () => {
       await fetchOrderDetails(currentOrderId);
     } catch (err: any) {
       console.error("Failed to update status:", err);
-      toast.error(err.message || "Failed to update order status");
+      toast.error(err.response?.data?.message || err.message || "Failed to update order status");
     } finally {
       setUpdatingStatus(false);
     }
   };
 
   // Calculation helpers
-  const financialSummary = useMemo(() => {
-    if (!order || !order.items) {
-      return {
-        totalUnits: 0,
-        mrpTotal: 0,
-        sellingSubtotal: 0,
-        memberSavings: 0,
-        shippingFee: 0,
-        gstTotal: 0,
-        finalTotal: order?.total_amount || 0,
-      };
-    }
-
-    let totalUnits = 0;
-    let mrpTotal = 0;
-    let sellingSubtotal = 0;
-    let memberSavings = 0;
-    let gstTotal = 0;
-
-    order.items.forEach((item) => {
-      const qty = item.quantity || 1;
-      const unitSelling = Number(item.unit_price ?? item.price ?? 0);
-      const unitMrp = Number(item.original_price ?? item.originalPrice ?? unitSelling);
-
-      totalUnits += qty;
-      mrpTotal += unitMrp * qty;
-      sellingSubtotal += unitSelling * qty;
-
-      if (unitMrp > unitSelling) {
-        memberSavings += (unitMrp - unitSelling) * qty;
-      }
-
-      // GST component calculation
-      const gstPct = Number(item.gstPercentage || 5);
-      const itemGst = (unitSelling * qty * gstPct) / (100 + gstPct);
-      gstTotal += itemGst;
-    });
-
-    const shippingFee = Number(order.shipping_fee || 0);
-    const finalTotal = Number(order.total_amount || sellingSubtotal + shippingFee);
-
-    // If order has an explicit discount field and it's higher
-    if (order.discount && order.discount > memberSavings) {
-      memberSavings = order.discount;
-    }
-
-    return {
-      totalUnits,
-      mrpTotal: mrpTotal > sellingSubtotal ? mrpTotal : sellingSubtotal + memberSavings,
-      sellingSubtotal,
-      memberSavings,
-      shippingFee,
-      gstTotal,
-      finalTotal,
-    };
-  }, [order]);
-
-  // Status Stepper Helper
-  const stepperState = useMemo(() => {
-    if (!order) return { currentStep: 0, isCancelled: false, isReturned: false };
-    const st = order.status?.toLowerCase();
-    const isCancelled = st === "cancelled";
-    const isReturned = st === "returned";
-
-    let currentStep = 1; // Placed
-    if (st === "processing") currentStep = 2;
-    if (st === "shipped") currentStep = 3;
-    if (st === "delivered") currentStep = 4;
-
-    return { currentStep, isCancelled, isReturned };
-  }, [order]);
+  const financialSummary = useMemo(() => orderPricing(order), [order]);
 
   const getStatusBadge = (status: OrderStatus) => {
     switch (status) {
@@ -370,6 +273,24 @@ const AdminOrderDetailsPage: React.FC = () => {
         return (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
             <Truck className="w-3.5 h-3.5" /> Shipped
+          </span>
+        );
+      case "out for delivery":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200">
+            <Truck className="w-3.5 h-3.5" /> Out for Delivery
+          </span>
+        );
+      case "returning":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-orange-50 text-orange-700 border border-orange-200">
+            <RotateCcw className="w-3.5 h-3.5" /> Returning
+          </span>
+        );
+      case "return requested":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+            <RotateCcw className="w-3.5 h-3.5" /> Return Requested
           </span>
         );
       case "delivered":
@@ -442,33 +363,25 @@ const AdminOrderDetailsPage: React.FC = () => {
     <div className="container mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 max-w-7xl">
       {/* Top Header */}
       <PageHeader
-        title={`Order #${order.id.length > 14 ? order.id.slice(0, 14) + "..." : order.id}`}
+        title={`Order #${order.orderNumber || order.id}`}
         description={`Placed on ${formatFullDate(order.created_at || (order as any).createdAt)}`}
         onBack={() => navigate("/admin/orders")}
         backText="Back to Orders"
         actions={
           <div className="flex flex-wrap items-center gap-2.5">
             <button
-              onClick={() => copyToClipboard(order.id, "order-id")}
+              onClick={() => copyToClipboard(order.orderNumber || order.id, "order-number")}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg bg-gray-100 text-gray-700 hover:bg-gray-200 transition cursor-pointer"
-              title="Copy Full Order ID"
+              title="Copy Order Number"
             >
-              {copiedKey === "order-id" ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedKey === "order-id" ? "Copied ID" : "Copy Order ID"}</span>
-            </button>
-
-            <button
-              onClick={() => setIsInvoiceModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 shadow-sm transition cursor-pointer"
-            >
-              <Printer className="w-4 h-4 text-gray-600" />
-              <span>Tax Invoice</span>
+              {copiedKey === "order-number" ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+              <span>{copiedKey === "order-number" ? "Copied Number" : "Copy Order Number"}</span>
             </button>
 
             <button
               onClick={() => {
-                setNewStatus(order.status);
-                setNewTrackingNumber(order.tracking_number || "");
+                setNewStatus(canManuallySetStatus(order, order.status) ? order.status : null);
+                setDeliveryCity(deliveryCityFor(order));
                 setIsStatusModalOpen(true);
               }}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 shadow-sm transition cursor-pointer"
@@ -481,29 +394,14 @@ const AdminOrderDetailsPage: React.FC = () => {
       />
 
       {/* Cancelled / Returned Notice */}
-      {stepperState.isCancelled && (
-        <div className="bg-red-50 border border-red-200 rounded-xl p-4 flex items-center justify-between shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-red-100 text-red-600 rounded-lg">
-              <XCircle className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="text-sm font-semibold text-red-800">This order was cancelled</p>
-              <p className="text-xs text-red-600">
-                Cancelled on {formatFullDate(order.cancelledDate || order.updated_at)}.{" "}
-                {order.warehouseRestockReviewRequired
-                  ? "Check the physical stock returned for this pre-cutover order and reconcile it in Stock Management."
-                  : "Reserved items have been restocked to inventory."}
-              </p>
-            </div>
-          </div>
-          <span className="px-2.5 py-1 bg-red-100 text-red-700 text-xs font-semibold rounded-md uppercase">
-            Restocked
-          </span>
-        </div>
+      {order.status === "cancelled" && (
+        <OrderCancellationNotice
+          order={order}
+          cancelledDateText={order.cancelledDate ? formatFullDate(order.cancelledDate) : undefined}
+        />
       )}
 
-      {stepperState.isReturned && (
+      {order.status === "returned" && (
         <div className="bg-purple-50 border border-purple-200 rounded-xl p-4 flex items-center gap-3 shadow-sm">
           <div className="p-2 bg-purple-100 text-purple-600 rounded-lg">
             <RotateCcw className="w-5 h-5" />
@@ -511,107 +409,13 @@ const AdminOrderDetailsPage: React.FC = () => {
           <div>
             <p className="text-sm font-semibold text-purple-800">This order was returned</p>
             <p className="text-xs text-purple-600">
-              Return recorded on {formatFullDate(order.returnedDate || order.updated_at)}.
+              {order.returnedDate && `Return recorded on ${formatFullDate(order.returnedDate)}.`}
             </p>
           </div>
         </div>
       )}
 
-      {/* Status Stepper Card */}
-      <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm">
-        <div className="relative">
-          <div className="grid grid-cols-4 gap-2 text-center relative z-10">
-            {/* Step 1: Placed */}
-            <div className="flex flex-col items-center">
-              <div
-                className={`w-12 h-12 rounded-full flex items-center justify-center border-2 transition-all ${
-                  stepperState.currentStep >= 1
-                    ? "bg-blue-50 border-blue-600 text-blue-600 shadow-sm"
-                    : "bg-gray-50 border-gray-300 text-gray-400"
-                }`}
-              >
-                <ShoppingCart className="w-5 h-5" />
-              </div>
-              <h4 className="mt-3 text-xs sm:text-sm font-semibold text-gray-900">Order Placed</h4>
-              <p className="text-[11px] sm:text-xs text-gray-500 mt-0.5">
-                {formatStepperDate(order.placedDate || order.created_at || (order as any).createdAt)}
-              </p>
-            </div>
-
-            {/* Step 2: Processing */}
-            <div className="flex flex-col items-center">
-              <div
-                className={`w-12 h-12 rounded-full flex items-center justify-center border-2 transition-all ${
-                  stepperState.currentStep >= 2
-                    ? "bg-blue-50 border-blue-600 text-blue-600 shadow-sm"
-                    : "bg-gray-50 border-gray-300 text-gray-400"
-                }`}
-              >
-                <Package className="w-5 h-5" />
-              </div>
-              <h4 className="mt-3 text-xs sm:text-sm font-semibold text-gray-900">Processing</h4>
-              <p className="text-[11px] sm:text-xs text-gray-500 mt-0.5">
-                {order.processingDate ? formatStepperDate(order.processingDate) : stepperState.currentStep >= 2 ? "In progress" : "Pending"}
-              </p>
-            </div>
-
-            {/* Step 3: Shipped */}
-            <div className="flex flex-col items-center">
-              <div
-                className={`w-12 h-12 rounded-full flex items-center justify-center border-2 transition-all ${
-                  stepperState.currentStep >= 3
-                    ? "bg-blue-50 border-blue-600 text-blue-600 shadow-sm"
-                    : "bg-gray-50 border-gray-300 text-gray-400"
-                }`}
-              >
-                <Truck className="w-5 h-5" />
-              </div>
-              <h4 className="mt-3 text-xs sm:text-sm font-semibold text-gray-900">Shipped</h4>
-              <p className="text-[11px] sm:text-xs text-gray-500 mt-0.5">
-                {order.shippedDate ? formatStepperDate(order.shippedDate) : stepperState.currentStep >= 3 ? "In transit" : "Pending"}
-              </p>
-            </div>
-
-            {/* Step 4: Delivered */}
-            <div className="flex flex-col items-center">
-              <div
-                className={`w-12 h-12 rounded-full flex items-center justify-center border-2 transition-all ${
-                  stepperState.currentStep >= 4
-                    ? "bg-emerald-50 border-emerald-600 text-emerald-600 shadow-sm"
-                    : "bg-gray-50 border-gray-300 text-gray-400"
-                }`}
-              >
-                <CheckCircle2 className="w-5 h-5" />
-              </div>
-              <h4 className="mt-3 text-xs sm:text-sm font-semibold text-gray-900">Delivered</h4>
-              <p className="text-[11px] sm:text-xs text-gray-500 mt-0.5">
-                {order.deliveredDate ? formatStepperDate(order.deliveredDate) : "Pending"}
-              </p>
-            </div>
-          </div>
-
-          {/* Stepper Connecting Line */}
-          <div className="absolute top-6 left-0 w-full px-[12%] -translate-y-1/2 -z-0 hidden sm:block">
-            <div className="h-0.5 bg-gray-200 w-full relative">
-              <div
-                className="h-0.5 bg-blue-600 transition-all duration-500"
-                style={{
-                  width:
-                    stepperState.currentStep === 1
-                      ? "0%"
-                      : stepperState.currentStep === 2
-                      ? "33.3%"
-                      : stepperState.currentStep === 3
-                      ? "66.6%"
-                      : stepperState.currentStep >= 4
-                      ? "100%"
-                      : "0%",
-                }}
-              />
-            </div>
-          </div>
-        </div>
-      </div>
+      <OrderProgress order={order} />
 
       {/* Main Content Layout: Two Columns matching the design */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -638,12 +442,8 @@ const AdminOrderDetailsPage: React.FC = () => {
                     productImages[pId] ||
                     null;
 
-                  const unitSelling = Number(item.unit_price ?? item.price ?? 0);
-                  const unitMrp = Number(item.original_price ?? item.originalPrice ?? unitSelling);
-                  const qty = item.quantity || 1;
-                  const itemSavings = unitMrp > unitSelling ? (unitMrp - unitSelling) * qty : 0;
-                  const itemTotal = unitSelling * qty;
-                  const gstPct = item.gstPercentage || 5;
+                  const { unitSelling, unitMrp, qty, itemSavings, itemTotal } = financialSummary.lines[idx];
+                  const gstPct = item.gstPercentage ?? 5;
 
                   return (
                     <div key={item.id || idx} className="p-6 transition hover:bg-gray-50/70">
@@ -737,10 +537,10 @@ const AdminOrderDetailsPage: React.FC = () => {
                             {/* Item Subtotal for row */}
                             <div className="sm:text-right">
                               <div className="text-base sm:text-lg font-bold text-gray-900">
-                                ₹{itemTotal.toLocaleString("en-IN")}
+                                {rupees(itemTotal)}
                               </div>
                               <div className="text-xs text-gray-400">
-                                (₹{unitSelling.toLocaleString("en-IN")} × {qty})
+                                ({rupees(unitSelling)} × {qty})
                               </div>
                             </div>
                           </div>
@@ -749,17 +549,17 @@ const AdminOrderDetailsPage: React.FC = () => {
                           <div className="pt-1 flex flex-wrap items-center gap-3">
                             {unitMrp > unitSelling && (
                               <span className="text-sm text-gray-400 line-through">
-                                ₹{unitMrp.toLocaleString("en-IN")}
+                                {rupees(unitMrp)}
                               </span>
                             )}
 
                             <span className="text-sm font-semibold text-emerald-700">
-                              UniVillage Member: ₹{unitSelling.toLocaleString("en-IN")}
+                              {financialSummary.isMemberOrder ? "UniVillage Member" : "Sale price"}: {rupees(unitSelling)}
                             </span>
 
                             {itemSavings > 0 && (
                               <span className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                <Tag className="w-3 h-3" /> Customer Saves: ₹{itemSavings.toLocaleString("en-IN")}
+                                <Tag className="w-3 h-3" /> Customer Saves: {rupees(itemSavings)}
                               </span>
                             )}
                           </div>
@@ -848,52 +648,9 @@ const AdminOrderDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Shipping & Tracking Card */}
-          <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm">
-            <h3 className="text-base sm:text-lg font-bold text-gray-900 flex items-center gap-2 pb-4 border-b border-gray-100">
-              <Truck className="w-5 h-5 text-gray-500" />
-              <span>Shipping & Fulfillment</span>
-            </h3>
-
-            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="bg-gray-50 rounded-xl p-3.5 border border-gray-100">
-                <span className="text-xs text-gray-500 block">Shipping Method</span>
-                <span className="text-sm font-semibold text-gray-900 mt-0.5 capitalize block">
-                  {order.shipping_method || "Standard Delivery"}
-                </span>
-              </div>
-
-              <div className="bg-gray-50 rounded-xl p-3.5 border border-gray-100">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs text-gray-500">Tracking Number</span>
-                  <button
-                    onClick={() => {
-                      setNewStatus(order.status);
-                      setNewTrackingNumber(order.tracking_number || "");
-                      setIsStatusModalOpen(true);
-                    }}
-                    className="text-xs text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
-                  >
-                    {order.tracking_number ? "Edit" : "+ Add"}
-                  </button>
-                </div>
-                <div className="flex items-center justify-between mt-1">
-                  <span className="text-sm font-semibold text-gray-900 font-mono">
-                    {order.tracking_number || "Not assigned"}
-                  </span>
-                  {order.tracking_number && (
-                    <button
-                      onClick={() => copyToClipboard(order.tracking_number!, "tracking-no")}
-                      className="text-gray-400 hover:text-gray-600 cursor-pointer p-1"
-                      title="Copy Tracking Number"
-                    >
-                      {copiedKey === "tracking-no" ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
+          <DeliveryTracking key={order.id} order={order} onUpdate={data => {
+            setOrder(prev => prev && applyTracking(prev, data));
+          }} />
         </div>
 
         {/* Right Column (Order Summary, Payment & Actions) - 5 cols on large screens */}
@@ -904,6 +661,13 @@ const AdminOrderDetailsPage: React.FC = () => {
 
             {/* Metadata Rows */}
             <div className="space-y-3 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-gray-500">Order Number</span>
+                <span className="font-mono font-semibold text-gray-900">
+                  {order.orderNumber || order.id}
+                </span>
+              </div>
+
               <div className="flex items-center justify-between">
                 <span className="text-gray-500">Order Status</span>
                 <div className="flex items-center gap-2">
@@ -931,15 +695,15 @@ const AdminOrderDetailsPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <span className="text-gray-500">Original Price (MRP)</span>
                 <span className="font-medium text-gray-900">
-                  ₹{financialSummary.mrpTotal.toLocaleString("en-IN")}
+                  {rupees(financialSummary.mrpTotal)}
                 </span>
               </div>
 
-              {financialSummary.memberSavings > 0 && (
+              {financialSummary.savings > 0 && (
                 <div className="flex items-center justify-between text-emerald-700">
-                  <span className="font-medium">UniVillage Member Discount</span>
+                  <span className="font-medium">{financialSummary.isMemberOrder ? "UniVillage Member Discount" : "Product Discount"}</span>
                   <span className="font-semibold">
-                    - ₹{financialSummary.memberSavings.toLocaleString("en-IN")}
+                    - {rupees(financialSummary.savings)}
                   </span>
                 </div>
               )}
@@ -948,11 +712,17 @@ const AdminOrderDetailsPage: React.FC = () => {
                 <span className="text-gray-500">Shipping</span>
                 <span className="font-semibold text-emerald-700">
                   {financialSummary.shippingFee > 0
-                    ? `₹${financialSummary.shippingFee.toLocaleString("en-IN")}`
+                    ? rupees(financialSummary.shippingFee)
                     : "FREE"}
                 </span>
               </div>
 
+              {financialSummary.adjustment !== 0 && (
+                <div className="flex justify-between">
+                  <span>{financialSummary.adjustmentLabel}</span>
+                  <span>{financialSummary.adjustment > 0 ? "+" : "−"} {rupees(Math.abs(financialSummary.adjustment))}</span>
+                </div>
+              )}
               <div className="pt-2 border-t border-gray-100" />
 
               <div className="flex items-baseline justify-between pt-1">
@@ -960,17 +730,17 @@ const AdminOrderDetailsPage: React.FC = () => {
                   Total <span className="text-xs font-normal text-gray-500">(including GST)</span>
                 </span>
                 <span className="text-2xl font-black text-gray-900">
-                  ₹{financialSummary.finalTotal.toLocaleString("en-IN")}
+                  {rupees(financialSummary.finalTotal)}
                 </span>
               </div>
             </div>
 
             {/* Customer Savings Banner */}
-            {financialSummary.memberSavings > 0 && (
+            {financialSummary.savings > 0 && (
               <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-3 flex items-center justify-between text-sm font-semibold">
                 <span>Customer savings on this order</span>
                 <span className="text-emerald-700 font-bold">
-                  ₹{financialSummary.memberSavings.toLocaleString("en-IN")}
+                  {rupees(financialSummary.savings)}
                 </span>
               </div>
             )}
@@ -1021,12 +791,13 @@ const AdminOrderDetailsPage: React.FC = () => {
             <div className="pt-2">
               <button
                 onClick={handleDownloadInvoice}
-                disabled={downloadingInvoice}
+                disabled={!invoiceAvailable || downloadingInvoice}
                 className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl font-semibold text-sm flex items-center justify-center gap-2 shadow-sm hover:shadow transition-all cursor-pointer disabled:opacity-60"
               >
                 <Download className="w-4 h-4" />
                 <span>{downloadingInvoice ? "Downloading Invoice PDF..." : "Download Invoice"}</span>
               </button>
+              {!invoiceAvailable && <p className="mt-2 text-xs text-gray-500">Available for processing, shipped or delivered orders.</p>}
             </div>
           </div>
 
@@ -1121,7 +892,7 @@ const AdminOrderDetailsPage: React.FC = () => {
             <div className="flex items-center justify-between pb-4 border-b border-gray-100">
               <div>
                 <h3 className="text-lg font-bold text-gray-900">Update Order Status</h3>
-                <p className="text-xs text-gray-500 mt-0.5">Order #{order.id.slice(0, 12)}</p>
+                <p className="text-xs text-gray-500 mt-0.5">Order #{order.orderNumber || order.id}</p>
               </div>
               <button
                 onClick={() => setIsStatusModalOpen(false)}
@@ -1137,7 +908,7 @@ const AdminOrderDetailsPage: React.FC = () => {
                   Select Status
                 </label>
                 <div className="grid grid-cols-1 gap-2 max-h-60 overflow-y-auto pr-1">
-                  {ORDER_STATUSES.map((item) => (
+                  {ORDER_STATUSES.filter(item => canManuallySetStatus(order, item.status)).map((item) => (
                     <label
                       key={item.status}
                       className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${
@@ -1168,24 +939,23 @@ const AdminOrderDetailsPage: React.FC = () => {
                     </label>
                   ))}
                 </div>
+                {isShadowfaxManaged(order) && <p className="mt-2 text-xs text-gray-600">{SHADOWFAX_MANAGED_MESSAGE}</p>}
               </div>
 
-              {/* Tracking Number Input */}
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-1.5">
-                  Courier / Tracking Number
-                </label>
-                <input
-                  type="text"
-                  value={newTrackingNumber}
-                  onChange={(e) => setNewTrackingNumber(e.target.value)}
-                  placeholder="e.g. DELHIVERY12345678"
-                  className="w-full px-3.5 py-2.5 border border-gray-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 font-mono"
-                />
-                <p className="text-[11px] text-gray-400 mt-1">
-                  Recommended when transitioning status to &quot;Shipped&quot;.
-                </p>
-              </div>
+              {newStatus === "processing" && !order.tracking_number && !order.logistics?.awb_number && (
+                <div className="rounded-xl bg-blue-50 p-3 text-sm text-blue-900">
+                  Saving Processing books a Shadowfax pickup. The order stays Processing until pickup.
+                  {order.address?.city?.trim() ? (
+                    <p className="mt-2 font-medium">Delivery city · {order.address.city}</p>
+                  ) : (
+                    <label className="mt-2 block">Delivery city {deliveryCityFor(order) && "(suggested from PIN code)"}
+                      <input required maxLength={50} pattern=".*\S.*" value={deliveryCity}
+                        onChange={e => setDeliveryCity(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border bg-white px-3 py-2" />
+                    </label>
+                  )}
+                </div>
+              )}
 
               {newStatus === "cancelled" && order.status !== "cancelled" && (
                 <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start gap-2">
@@ -1207,7 +977,7 @@ const AdminOrderDetailsPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={updatingStatus}
+                  disabled={updatingStatus || !newStatus || !canManuallySetStatus(order, newStatus)}
                   className="px-5 py-2 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700 transition shadow-sm cursor-pointer disabled:opacity-50"
                 >
                   {updatingStatus ? "Updating..." : "Save Changes"}
@@ -1218,148 +988,7 @@ const AdminOrderDetailsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Tax Invoice Preview & Print Modal */}
-      {isInvoiceModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full p-6 sm:p-8 my-8 animate-in fade-in zoom-in-95 duration-200">
-            {/* Modal Controls */}
-            <div className="flex items-center justify-between pb-4 border-b border-gray-200 mb-6 print:hidden">
-              <div className="flex items-center gap-2">
-                <FileText className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-lg font-bold text-gray-900">Tax Invoice / Bill of Supply</h3>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => window.print()}
-                  className="px-3.5 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-semibold hover:bg-emerald-700 transition flex items-center gap-1.5 cursor-pointer shadow-sm"
-                >
-                  <Printer className="w-3.5 h-3.5" /> Print Invoice
-                </button>
-                {order.invoiceUrl && (
-                  <a
-                    href={order.invoiceUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 bg-gray-100 text-gray-700 rounded-lg text-xs font-semibold hover:bg-gray-200 transition flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5" /> PDF
-                  </a>
-                )}
-                <button
-                  onClick={() => setIsInvoiceModalOpen(false)}
-                  className="p-1 text-gray-400 hover:text-gray-600 rounded-lg"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
 
-            {/* Printable Invoice Document */}
-            <div className="border border-gray-200 rounded-xl p-6 sm:p-8 bg-white text-gray-800 space-y-6">
-              {/* Company Header */}
-              <div className="text-center pb-4 border-b border-gray-200">
-                <h1 className="text-2xl font-black text-gray-900 tracking-wide">KISHAN2KITCHEN</h1>
-                <p className="text-xs text-gray-500 mt-1">
-                  Webel Bhavan, Monibhandar Premises, 7th Floor, Block - EP &amp; GP, Salt Lake, Sector - V, Kolkata - 700091, West Bengal
-                </p>
-                <div className="flex items-center justify-center gap-4 text-xs font-semibold text-gray-600 mt-2">
-                  <span>GSTIN: 19AAKCC1645G1ZM</span>
-                  <span>•</span>
-                  <span>FSSAI: 12822999000310</span>
-                </div>
-              </div>
-
-              {/* Invoice Meta */}
-              <div className="grid grid-cols-2 gap-4 text-xs">
-                <div>
-                  <p><span className="text-gray-500">Invoice No:</span> <strong className="font-mono">{order.invoiceNumber || `K2K-${order.id.slice(-6).toUpperCase()}`}</strong></p>
-                  <p><span className="text-gray-500">Order ID:</span> <span className="font-mono">{order.id}</span></p>
-                  <p><span className="text-gray-500">Date:</span> {formatFullDate(order.created_at || (order as any).createdAt)}</p>
-                  <p><span className="text-gray-500">Place of Supply:</span> West Bengal (19)</p>
-                </div>
-                <div className="text-right">
-                  <p className="font-bold text-gray-900">Bill To &amp; Ship To:</p>
-                  <p className="font-semibold text-gray-800">
-                    {order.address?.first_name ? `${order.address.first_name} ${order.address.last_name || ""}` : order.address?.name || "Recipient unavailable"}
-                  </p>
-                  <p>{order.address?.street || order.address?.address || ""}</p>
-                  <p>{order.address?.city}, {order.address?.state} - {order.address?.postal_code || order.address?.pincode}</p>
-                  <p>{order.address?.phone || ""}</p>
-                </div>
-              </div>
-
-              {/* Items Table */}
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border border-gray-200 divide-y divide-gray-200">
-                  <thead className="bg-gray-50 font-bold text-gray-700">
-                    <tr>
-                      <th className="p-2">#</th>
-                      <th className="p-2">Item Description</th>
-                      <th className="p-2 text-center">Qty</th>
-                      <th className="p-2 text-right">Rate</th>
-                      <th className="p-2 text-right">Disc.</th>
-                      <th className="p-2 text-right">GST</th>
-                      <th className="p-2 text-right">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {order.items?.map((item, idx) => {
-                      const qty = item.quantity || 1;
-                      const selling = Number(item.unit_price ?? item.price ?? 0);
-                      const mrp = Number(item.original_price ?? item.originalPrice ?? selling);
-                      const disc = mrp > selling ? (mrp - selling) * qty : 0;
-                      const lineTotal = selling * qty;
-
-                      return (
-                        <tr key={idx}>
-                          <td className="p-2 text-gray-400">{idx + 1}</td>
-                          <td className="p-2">
-                            <div className="font-bold text-gray-900">{item.name || item.productName}</div>
-                            <div className="text-[10px] text-gray-500">{item.variant_name || item.weight}</div>
-                          </td>
-                          <td className="p-2 text-center font-medium">{qty}</td>
-                          <td className="p-2 text-right">₹{mrp.toFixed(2)}</td>
-                          <td className="p-2 text-right text-emerald-700">{disc > 0 ? `-₹${disc.toFixed(2)}` : "₹0.00"}</td>
-                          <td className="p-2 text-right">{item.gstPercentage || 5}%</td>
-                          <td className="p-2 text-right font-bold text-gray-900">₹{lineTotal.toFixed(2)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Totals */}
-              <div className="flex justify-end pt-2 text-xs">
-                <div className="w-64 space-y-1.5">
-                  <div className="flex justify-between text-gray-600">
-                    <span>Gross Total:</span>
-                    <span>₹{financialSummary.mrpTotal.toFixed(2)}</span>
-                  </div>
-                  {financialSummary.memberSavings > 0 && (
-                    <div className="flex justify-between text-emerald-700 font-medium">
-                      <span>Total Savings:</span>
-                      <span>- ₹{financialSummary.memberSavings.toFixed(2)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between text-gray-600">
-                    <span>Shipping Fee:</span>
-                    <span>{financialSummary.shippingFee > 0 ? `₹${financialSummary.shippingFee.toFixed(2)}` : "FREE"}</span>
-                  </div>
-                  <div className="flex justify-between font-bold text-sm text-gray-900 pt-2 border-t border-gray-200">
-                    <span>Invoice Value:</span>
-                    <span>₹{financialSummary.finalTotal.toFixed(2)}</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="pt-4 border-t border-gray-100 text-center text-[11px] text-gray-400">
-                Thank you for your business! This is an official computer-generated Tax Invoice / Bill of Supply.
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

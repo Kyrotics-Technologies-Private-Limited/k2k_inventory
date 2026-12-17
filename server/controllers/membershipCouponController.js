@@ -20,7 +20,7 @@ exports.issue = async (req, res) => {
 exports.list = async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store');
-    return res.json(await listCoupons(db, req.query.cursor));
+    return res.json(await listCoupons(db, req.query.cursor, new Date(), req.query.limit));
   } catch (error) {
     return handleError(res, error);
   }

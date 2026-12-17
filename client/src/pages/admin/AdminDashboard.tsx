@@ -21,13 +21,13 @@ import {
   CartesianGrid,
   Legend,
 } from "recharts";
-import { fetchDashboardStats, type DashboardStatsResponse } from "../../services/api/dashApi";
+import { dashboardCalendarDate, fetchDashboardStats, type DashboardStatsResponse } from "../../services/api/dashApi";
 
 const AdminDashboard: React.FC = () => {
   const [stats, setStats] = useState<DashboardStatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  const [startDate, setStartDate] = useState(() => { const now = new Date(); return new Date(now.getFullYear(), now.getMonth(), 1).toLocaleDateString("en-CA"); });
+  const [endDate, setEndDate] = useState(() => new Date().toLocaleDateString("en-CA"));
   const navigate = useNavigate();
 
   // Helper to render out-of-stock warning
@@ -57,34 +57,25 @@ const AdminDashboard: React.FC = () => {
     );
   };
 
-  // Set default dates to first day of current month to current date
-  useEffect(() => {
-    const now = new Date();
-    const firstDayOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    
-    // Use local timezone consistently for date formatting
-    setStartDate(firstDayOfMonth.toLocaleDateString('en-CA')); // YYYY-MM-DD format
-    setEndDate(now.toLocaleDateString('en-CA')); // YYYY-MM-DD format
-  }, []);
 
   useEffect(() => {
+    if (!startDate || !endDate) return;
+    let active = true;
+
     const loadStats = async () => {
-      if (!startDate || !endDate) return; // Wait for dates to be set
-      
       try {
         setLoading(true);
         const data = await fetchDashboardStats(startDate, endDate);
-        setStats(data);
-
-        console.log("Dashboard stats loaded:", data);
+        if (active) setStats(data);
       } catch (error) {
-        console.error("Error fetching dashboard stats:", error);
+        if (active) console.error("Error fetching dashboard stats:", error);
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
 
     loadStats();
+    return () => { active = false; };
   }, [startDate, endDate]);
 
   const summaryCards = [
@@ -111,13 +102,10 @@ const AdminDashboard: React.FC = () => {
         const now = new Date();
         const firstDayOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
         
-        const startDate = firstDayOfMonth.toISOString().split('T')[0];
-        const endDate = now.toISOString().split('T')[0];
+    const startDate = dashboardCalendarDate(firstDayOfMonth);
+    const endDate = dashboardCalendarDate(now);
         
         const url = `/admin/orders?revenue=true&startDate=${startDate}&endDate=${endDate}`;
-        console.log('Navigating to:', url);
-        console.log('Date range:', { firstDayOfMonth, now, startDate, endDate });
-        
         navigate(url);
       },
       clickable: true,
@@ -150,6 +138,10 @@ const AdminDashboard: React.FC = () => {
       color: "text-indigo-600",
       status: "shipped",
     },
+    { title: "Out for Delivery", value: stats?.orderStatusCounts?.["out for delivery"] ?? 0, color: "text-indigo-600", status: "out for delivery" },
+    { title: "Lost Orders", value: stats?.orderStatusCounts?.lost ?? 0, color: "text-red-600", status: "lost" },
+    { title: "Returning Orders", value: stats?.orderStatusCounts?.returning ?? 0, color: "text-amber-600", status: "returning" },
+    { title: "Return Requested", value: stats?.orderStatusCounts?.["return requested"] ?? 0, color: "text-amber-600", status: "return requested" },
     {
       title: "Delivered Orders",
       value: stats?.orderStatusCounts?.delivered ?? 0,

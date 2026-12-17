@@ -1,6 +1,59 @@
 const { account, verifiedPhones, customerDirectory } = require('../services/customerIdentity');
+const { createRequestDocumentReader } = require('../services/requestDocumentReader');
+const { summarizeUserMembership } = require('./membershipController');
 // server/controllers/adminController.js
-const { auth, db } = require('../firebase/firebase-config');
+const { auth, db, FieldValue } = require('../firebase/firebase-config');
+const { documentId } = require('../services/warehouseVariantMapping');
+
+const COMBO_FIELDS = new Set(['name', 'slug', 'description', 'shortDescription', 'images', 'pricing', 'items', 'status', 'categoryIds', 'isBestseller', 'isSample', 'origin', 'sku', 'warehouseName', 'rank', 'badges', 'healthBadges']);
+const COMBO_PRICES = new Set(['comboPrice', 'kpMemberPrice', 'originalTotalPrice', 'savingsAmount', 'gstPercentage']);
+function comboError(message, status = 400) { return Object.assign(new Error(message), { status }); }
+
+async function validateCombo(input, creating = false) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !COMBO_FIELDS.has(k))) {
+    throw comboError('Invalid or unsupported combo fields.');
+  }
+  for (const key of ['name', 'slug']) {
+    if ((creating || Object.hasOwn(input, key)) && (typeof input[key] !== 'string' || !input[key].trim())) throw comboError('Combo name and slug are required.');
+  }
+  if (Object.hasOwn(input, 'status') && !['active', 'draft', 'hidden', 'disabled'].includes(input.status)) throw comboError('Invalid combo status.');
+  if (creating || Object.hasOwn(input, 'pricing')) {
+    const p = input.pricing;
+    if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).some(k => !COMBO_PRICES.has(k))) throw comboError('Invalid combo pricing.');
+    if (creating && !Object.hasOwn(p, 'comboPrice')) throw comboError('Combo price is required.');
+    for (const [key, value] of Object.entries(p)) {
+      if (key === 'kpMemberPrice' && value === null) continue;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (key === 'gstPercentage' && value > 100)) throw comboError('Prices and GST must be valid non-negative numbers.');
+    }
+  }
+  if (creating || Object.hasOwn(input, 'items')) {
+    if (!Array.isArray(input.items) || !input.items.length || input.items.length > 100) throw comboError('A combo must contain 1–100 valid components.');
+    const paths = new Set();
+    for (const item of input.items) {
+      if (!item || !documentId(item.productId) || !documentId(item.variantId) || !Number.isSafeInteger(item.quantity) || item.quantity <= 0 ||
+          (item.unitPriceSnapshot !== undefined && (typeof item.unitPriceSnapshot !== 'number' || !Number.isFinite(item.unitPriceSnapshot) || item.unitPriceSnapshot < 0))) throw comboError('Invalid combo component.');
+      paths.add(`products/${item.productId}`);
+      paths.add(`products/${item.productId}/variants/${item.variantId}`);
+    }
+    const docs = await db.getAll(...Array.from(paths, path => db.doc(path)));
+    if (docs.some(doc => !doc.exists)) throw comboError('A combo component refers to a missing product or variant.');
+  }
+}
+
+const USER_LIST_FIELDS = [
+  'name', 'displayName', 'email', 'phone', 'phoneNumber',
+  'createdAt', 'joinDate', 'status', 'location',
+  'ordersCount', 'totalSpent', 'lastOrder', 'adminArchivedUnder',
+  'isMember', 'isKpMember', 'membershipType', 'membershipStart', 'membershipEnd',
+  'discountPercentage', 'uvm', 'membershipSource', 'membershipPaymentId', 'membershipRazorpayOrderId',
+];
+
+function serializeTimestamp(value) {
+  if (!value) return '';
+  if (typeof value.toDate === 'function') return value.toDate().toISOString();
+  if (value._seconds) return new Date(value._seconds * 1000).toISOString();
+  return value instanceof Date ? value.toISOString() : String(value);
+}
 
 exports.getAllCombos = async (req, res) => {
   try {
@@ -20,13 +73,132 @@ exports.getAllCombos = async (req, res) => {
   }
 };
 
+exports.createCombo = async (req, res) => {
+  try {
+    const input = req.body || {};
+    await validateCombo(input, true);
+    const pricing = input.pricing || {};
+    const newComboRef = db.collection('combos').doc();
+    const comboData = {
+      title: input.name,
+      name: input.name,
+      slug: input.slug,
+      description: input.description || '',
+      shortDescription: input.shortDescription || '',
+      images: input.images || { main: '', gallery: [] },
+      comboPrice: Number(pricing.comboPrice) || 0,
+      kpMemberPrice: pricing.kpMemberPrice ?? null,
+      originalTotalPrice: Number(pricing.originalTotalPrice) || 0,
+      pricing: {
+        comboPrice: Number(pricing.comboPrice) || 0,
+        kpMemberPrice: pricing.kpMemberPrice ?? null,
+        originalTotalPrice: Number(pricing.originalTotalPrice) || 0,
+        savingsAmount: Number(pricing.savingsAmount) || 0,
+        gstPercentage: pricing.gstPercentage ?? 5,
+      },
+      items: Array.isArray(input.items) ? input.items : [],
+      status: input.status || 'active',
+      categoryIds: Array.isArray(input.categoryIds) ? input.categoryIds : ['combo-packs'],
+      isBestseller: Boolean(input.isBestseller),
+      isSample: Boolean(input.isSample),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (input.origin) comboData.origin = input.origin;
+    if (input.sku) comboData.sku = input.sku;
+    if (input.warehouseName) comboData.warehouseName = input.warehouseName;
+    if (input.rank !== undefined && input.rank !== null) comboData.rank = input.rank;
+    if (Array.isArray(input.badges) && input.badges.length > 0) comboData.badges = input.badges;
+    if (Array.isArray(input.healthBadges) && input.healthBadges.length > 0) comboData.healthBadges = input.healthBadges;
+
+    await newComboRef.set(comboData);
+    return res.status(201).json({ id: newComboRef.id });
+  } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: error.message });
+    console.error('Error creating combo:', error.message);
+    return res.status(500).json({ error: 'Failed to create combo.' });
+  }
+};
+
+exports.updateCombo = async (req, res) => {
+  try {
+    const { comboId } = req.params;
+    const input = req.body || {};
+    if (!documentId(comboId)) throw comboError('Invalid combo ID.');
+    await validateCombo(input);
+    const { pricing, ...editable } = input;
+    const updates = {
+      ...editable,
+      ...Object.fromEntries(Object.entries(pricing || {}).map(([key, value]) => [`pricing.${key}`, value])),
+      ...(input.name ? { title: input.name } : {}),
+      ...(input.pricing?.comboPrice !== undefined ? { comboPrice: input.pricing.comboPrice } : {}),
+      ...(input.pricing?.kpMemberPrice !== undefined ? { kpMemberPrice: input.pricing.kpMemberPrice } : {}),
+      ...(input.pricing?.originalTotalPrice !== undefined ? { originalTotalPrice: input.pricing.originalTotalPrice } : {}),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    await db.collection('combos').doc(comboId).update(updates);
+    return res.json({ id: comboId, updated: true });
+  } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: error.message });
+    console.error('Error updating combo:', error.message);
+    return res.status(500).json({ error: 'Failed to update combo.' });
+  }
+};
+
+exports.deleteCombo = async (req, res) => {
+  try {
+    await db.collection('combos').doc(req.params.comboId).delete();
+    return res.status(204).end();
+  } catch (error) {
+    console.error('Error deleting combo:', error.message);
+    return res.status(500).json({ error: 'Failed to delete combo.' });
+  }
+};
+
+exports.getComboStockHistory = async (req, res) => {
+  try {
+    const { comboId } = req.params;
+    const snapshot = await db
+      .collection('combos')
+      .doc(comboId)
+      .collection('stockHistory')
+      .orderBy('timestamp', 'desc')
+      .get();
+    return res.json(
+      snapshot.docs.map(docSnap => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          changeType: d.changeType || 'manual_adjustment',
+          previousStock: d.previousStock ?? 0,
+          changeQuantity: d.changeQuantity ?? 0,
+          newStock: d.newStock ?? 0,
+          referenceId: d.referenceId || '',
+          timestamp: d.timestamp ? serializeTimestamp(d.timestamp) : new Date().toISOString(),
+        };
+      }),
+    );
+  } catch (error) {
+    console.error('Error fetching combo stock history:', error.message);
+    return res.status(500).json({ error: 'Failed to load combo stock history.' });
+  }
+};
+
 // Fetch all users from Firestore 'users' collection
 exports.getAllUsers = async (req, res) => {
   try {
-    const usersSnapshot = await db.collection('users').get();
-    const phones = await verifiedPhones(auth, usersSnapshot.docs.map(doc => doc.id));
+    const view = req.query?.view;
+    const usersRef = db.collection('users');
+    const usersSnapshot = await (typeof usersRef.select === 'function' ? usersRef.select(...USER_LIST_FIELDS) : usersRef).get();
+    const docs = view === 'members'
+      ? usersSnapshot.docs.filter(doc => {
+          const d = doc.data();
+          return (d.isMember ?? d.isKpMember) || d.membershipType || d.membershipEnd || d.uvm;
+        })
+      : usersSnapshot.docs;
+    const phones = await verifiedPhones(auth, docs.map(doc => doc.id));
     const storedPhones = new Map();
-    const users = usersSnapshot.docs.map(doc => {
+    const users = docs.map(doc => {
       const data = doc.data();
       storedPhones.set(doc.id, data.phone);
       // Convert Firestore Timestamp to ISO string if present
@@ -49,7 +221,7 @@ exports.getAllUsers = async (req, res) => {
         joinDate, // always a string or null
       };
     });
-    res.json(req.query?.view === 'customers' ? customerDirectory(users, storedPhones) : users);
+    res.json(view === 'customers' ? customerDirectory(users, storedPhones) : users);
   } catch (error) {
     console.error('Error fetching users from Firestore:', error);
     res.status(500).json({ error: 'Failed to fetch users', details: error.message });
@@ -71,16 +243,18 @@ function toISO(ts) {
 exports.getCustomerWithOrders = async (req, res) => {
   const { customerId } = req.params;
   try {
-    // Fetch customer data
-    const userDoc = await db.collection('users').doc(customerId).get();
-    const phones = await verifiedPhones(auth, [customerId]);
-    const userData = { ...userDoc.data(), ...account(userDoc.data(), phones.get(customerId)) };
+    // Fetch customer data, phone verification, and orders concurrently
+    const [userDoc, phones, ...snapshots] = await Promise.all([
+      db.collection('users').doc(customerId).get(),
+      verifiedPhones(auth, [customerId]),
+      ...['userId', 'user_id'].map(field => db.collection('orders').where(field, '==', customerId).get()),
+    ]);
+    const userRaw = userDoc.data();
+    const userData = { ...userRaw, ...account(userRaw, phones.get(customerId)) };
     let joinDate = toISO(userData.createdAt || userData.joinDate);
+    const membership = userDoc.exists ? summarizeUserMembership(customerId, userRaw, Boolean(req.user?.isAdmin)) : null;
 
     // Include mixed legacy and current history, deduplicated by document ID.
-    const snapshots = await Promise.all(['userId', 'user_id'].map(field =>
-      db.collection('orders').where(field, '==', customerId).get()
-    ));
     const documents = new Map();
     for (const snapshot of snapshots) {
       for (const doc of snapshot.docs) {
@@ -89,6 +263,19 @@ exports.getCustomerWithOrders = async (req, res) => {
       }
     }
 
+    const productReader = createRequestDocumentReader(db.collection('products'), ['name', 'images', 'image', 'imageUrl']);
+    const missingProductIds = [];
+    for (const doc of documents.values()) {
+      const items = doc.data().items;
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        const productId = item.productId || item.product_id;
+        if (productId && (!(item.image || item.imageUrl) || !(item.name || item.productName))) {
+          missingProductIds.push(productId);
+        }
+      }
+    }
+    await productReader.prime(missingProductIds);
     const orders = await Promise.all(
       [...documents.values()].map(async (doc) => {
         const orderData = doc.data();
@@ -136,7 +323,7 @@ exports.getCustomerWithOrders = async (req, res) => {
 
             if (productId && (!image || !name)) {
               try {
-                const productDoc = await db.collection('products').doc(productId).get();
+                const productDoc = await productReader.get(productId);
                 if (productDoc.exists) {
                   const pData = productDoc.data();
                   if (!name) name = pData.name;
@@ -195,6 +382,7 @@ exports.getCustomerWithOrders = async (req, res) => {
 
     res.json({
       customer: { ...userData, id: customerId, uid: customerId, joinDate },
+      membership,
       orders,
     });
   } catch (error) {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "react-toastify";
@@ -316,26 +316,35 @@ export function VendorDirectory() {
   const result = useVendorData<VendorSummary[]>(vendorApiPath);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"All" | "Individual/Unregistered" | "Business">("All");
-  const query = search.trim().toLowerCase();
-  const phoneQuery = /^[+\d() -]+$/.test(query) ? query.replace(/\D/g, "") : "";
   const allVendors = result?.data ?? [];
-  const businessCount = allVendors.filter(v => v.category === "Business").length;
-  const individualCount = allVendors.length - businessCount;
 
-  const matches = result?.data
-    ?.filter(vendor => {
-      const label = categoryLabel(vendor.category);
-      if (filter !== "All" && label !== filter) return false;
-      return [vendor.name, vendor.businessType ?? "", vendor.phone].some(value => value.toLowerCase().includes(query)) ||
-        (phoneQuery && vendor.phone.replace(/\D/g, "").includes(phoneQuery));
-    })
-    .slice()
-    .sort((a, b) => {
-      const aDisabled = Boolean(a.disabled);
-      const bDisabled = Boolean(b.disabled);
-      if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
-      return a.name.localeCompare(b.name);
-    });
+  const { businessCount, individualCount, matches } = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const phoneQuery = /^[+\d() -]+$/.test(query) ? query.replace(/\D/g, "") : "";
+    let business = 0;
+    for (const v of allVendors) {
+      if (v.category === "Business") business += 1;
+    }
+    const filtered = result?.data
+      ?.filter(vendor => {
+        const label = categoryLabel(vendor.category);
+        if (filter !== "All" && label !== filter) return false;
+        return [vendor.name, vendor.businessType ?? "", vendor.phone].some(value => value.toLowerCase().includes(query)) ||
+          (phoneQuery && vendor.phone.replace(/\D/g, "").includes(phoneQuery));
+      })
+      .slice()
+      .sort((a, b) => {
+        const aDisabled = Boolean(a.disabled);
+        const bDisabled = Boolean(b.disabled);
+        if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
+        return a.name.localeCompare(b.name);
+      });
+    return {
+      businessCount: business,
+      individualCount: allVendors.length - business,
+      matches: filtered,
+    };
+  }, [allVendors, result?.data, search, filter]);
   const [exporting, setExporting] = useState(false);
 
   async function exportVendors() {
@@ -363,7 +372,7 @@ export function VendorDirectory() {
         toast.info("No vendors to export.");
         return;
       }
-      exportExcelRows(rows, "Vendors", "vendors", {
+      await exportExcelRows(rows, "Vendors", "vendors", {
         primaryHeaderRgb: "1E3A8A",
         secondaryHeaderRgb: "0F766E",
         secondaryHeaderKeys: [
@@ -475,10 +484,10 @@ export function VendorDirectory() {
                 <Store className="h-6 w-6" />
               </div>
               <p className="mt-3 text-sm font-medium text-slate-700">
-                {query || filter !== "All" ? "No vendors match your filters." : "No vendors added yet."}
+                {search.trim() || filter !== "All" ? "No vendors match your filters." : "No vendors added yet."}
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                {query || filter !== "All" ? "Try clearing your search or switching category." : "Add your first vendor to start recording procurements."}
+                {search.trim() || filter !== "All" ? "Try clearing your search or switching category." : "Add your first vendor to start recording procurements."}
               </p>
             </div>
           )}
@@ -1407,25 +1416,26 @@ export function ProcurementDirectory() {
   const result = useVendorData<VendorReceipt[]>(procurementApiPath, refreshKey);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"All" | PaymentStatus>("All");
-  const query = search.trim().toLowerCase();
   const entries = result?.data ?? [];
 
-  const totalSpend = entries.reduce((sum, item) => sum + (item.totalCost ?? 0), 0);
-  const totalPaid = entries.reduce((sum, item) => {
-    if (item.paidAmount != null) return sum + item.paidAmount;
-    return item.paymentStatus === "Paid" ? sum + (item.totalCost ?? 0) : sum;
-  }, 0);
-  const totalDue = entries.reduce((sum, item) => {
-    if (item.balanceDue != null) return sum + item.balanceDue;
-    return item.paymentStatus === "Pending" ? sum + (item.totalCost ?? 0) : sum;
-  }, 0);
-
-  const matches = result?.data?.filter(entry => {
-    if (statusFilter !== "All" && (entry.paymentStatus ?? "Pending") !== statusFilter) return false;
-    const productName = entry.product || entry.items[0]?.product || "";
-    return [entry.vendorName ?? "", productName, entry.reference ?? "", entry.transactionId ?? ""]
-      .some(value => value.toLowerCase().includes(query));
-  });
+  const { totalSpend, totalPaid, totalDue, matches } = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    let spend = 0;
+    let paid = 0;
+    let due = 0;
+    for (const item of entries) {
+      spend += item.totalCost ?? 0;
+      paid += item.paidAmount != null ? item.paidAmount : (item.paymentStatus === "Paid" ? (item.totalCost ?? 0) : 0);
+      due += item.balanceDue != null ? item.balanceDue : (item.paymentStatus === "Pending" ? (item.totalCost ?? 0) : 0);
+    }
+    const filtered = result?.data?.filter(entry => {
+      if (statusFilter !== "All" && (entry.paymentStatus ?? "Pending") !== statusFilter) return false;
+      const productName = entry.product || entry.items[0]?.product || "";
+      return [entry.vendorName ?? "", productName, entry.reference ?? "", entry.transactionId ?? ""]
+        .some(value => value.toLowerCase().includes(query));
+    });
+    return { totalSpend: spend, totalPaid: paid, totalDue: due, matches: filtered };
+  }, [entries, result?.data, search, statusFilter]);
   const [exporting, setExporting] = useState(false);
 
   async function exportProcurements() {
@@ -1449,7 +1459,7 @@ export function ProcurementDirectory() {
         toast.info("No procurements to export.");
         return;
       }
-      exportExcelRows(rows, "Procurements", "procurements", {
+      await exportExcelRows(rows, "Procurements", "procurements", {
         primaryHeaderRgb: "1E3A8A",
         secondaryHeaderRgb: "334155",
         secondaryHeaderKeys: vendorKeys,
@@ -1565,10 +1575,10 @@ export function ProcurementDirectory() {
                 <ClipboardList className="h-6 w-6" />
               </div>
               <p className="mt-3 text-sm font-medium text-slate-700">
-                {query || statusFilter !== "All" ? "No procurements match your filters." : "No procurements recorded yet."}
+                {search.trim() || statusFilter !== "All" ? "No procurements match your filters." : "No procurements recorded yet."}
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                {query || statusFilter !== "All" ? "Try clearing your search or changing status." : "Click New Procurement to record your first purchase."}
+                {search.trim() || statusFilter !== "All" ? "Try clearing your search or changing status." : "Click New Procurement to record your first purchase."}
               </p>
             </div>
           )}
@@ -1994,7 +2004,7 @@ export function VendorReceiptEditor() {
   const { vendorId } = useParams();
   const path = vendorId ? vendorPath(vendorId) : undefined;
   const result = useVendorData<Vendor>(path);
-  const vendorsResult = useVendorData<VendorSummary[]>(vendorApiPath);
+  const vendorsResult = useVendorData<VendorSummary[]>(vendorId ? undefined : vendorApiPath);
   const backPath = path ?? procurementApiPath;
   const backLabel = path ? "Back to vendor" : "All procurements";
   const activeVendors = vendorsResult?.data?.filter(v => !v.disabled);

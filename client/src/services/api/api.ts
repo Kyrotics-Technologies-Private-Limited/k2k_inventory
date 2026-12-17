@@ -47,7 +47,10 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    const originalRequest = error.config as InternalAxiosRequestConfig & { _remoteFallback?: boolean };
+    const originalRequest = error.config as InternalAxiosRequestConfig & {
+      _remoteFallback?: boolean;
+      _retry?: boolean;
+    };
 
     if (
       import.meta.env.DEV &&
@@ -61,7 +64,8 @@ api.interceptors.response.use(
       return api.request(originalRequest);
     }
 
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      originalRequest._retry = true;
       try {
         const user = auth.currentUser as User | null;
         if (user) {
@@ -69,8 +73,8 @@ api.interceptors.response.use(
           const newToken = await user.getIdToken(true);
           originalRequest.headers = originalRequest.headers || {};
           originalRequest.headers.Authorization = `Bearer ${newToken}`;
-          // Retry the request with the new token
-          return axios(originalRequest);
+          // Retry through the configured Axios instance (preserves baseURL/interceptors)
+          return api.request(originalRequest);
         }
       } catch (refreshError) {
         console.error('Token refresh failed:', refreshError);
