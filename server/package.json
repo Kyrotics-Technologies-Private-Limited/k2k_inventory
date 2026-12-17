@@ -18,7 +18,9 @@
     "backfill:category-memberships": "node --import \"data:text/javascript,process.env.APP_ENV='testing'\" scripts/backfillCategoryMemberships.js",
     "backfill:category-memberships:dry-run": "npm run backfill:category-memberships -- --dry-run",
     "backfill:traceability-codes": "node --import \"data:text/javascript,process.env.APP_ENV='testing'\" scripts/backfillTraceabilityCodes.js --apply",
-    "backfill:traceability-codes:dry-run": "node --import \"data:text/javascript,process.env.APP_ENV='testing'\" scripts/backfillTraceabilityCodes.js --dry-run"
+    "backfill:traceability-codes:dry-run": "node --import \"data:text/javascript,process.env.APP_ENV='testing'\" scripts/backfillTraceabilityCodes.js --dry-run",
+    "regenerate:invoices:testing": "node scripts/regenerateTestingInvoices.js --apply",
+    "regenerate:invoices:testing:dry-run": "node scripts/regenerateTestingInvoices.js --dry-run"
   },
   "keywords": [],
   "author": "",

@@ -74,21 +74,29 @@ const LOGO_PATHS = [
   path.resolve(__dirname, '../../client/public/assets/common/logos/univillage-logo.jpeg'),
 ];
 
-let cachedLogoBuffer;
-let cachedLogoResolved = false;
+const SIGNATURE_PATHS = [
+  path.resolve(__dirname, '../assets/authorized-signature.png'),
+];
 
-function getLogoData() {
-  if (cachedLogoResolved) return cachedLogoBuffer;
-  cachedLogoResolved = true;
-  for (const p of LOGO_PATHS) {
-    if (fs.existsSync(p)) {
-      cachedLogoBuffer = fs.readFileSync(p);
-      return cachedLogoBuffer;
+function createAssetLoader(paths) {
+  let cachedBuffer;
+  let resolved = false;
+  return function loadAsset() {
+    if (resolved) return cachedBuffer;
+    resolved = true;
+    for (const p of paths) {
+      if (fs.existsSync(p)) {
+        cachedBuffer = fs.readFileSync(p);
+        return cachedBuffer;
+      }
     }
-  }
-  cachedLogoBuffer = null;
-  return cachedLogoBuffer;
+    cachedBuffer = null;
+    return cachedBuffer;
+  };
 }
+
+const getLogoData = createAssetLoader(LOGO_PATHS);
+const getSignatureData = createAssetLoader(SIGNATURE_PATHS);
 
 // Indian State Codes mapping for GST Place of Supply
 const STATE_GST_CODES = {
@@ -725,30 +733,58 @@ async function generateInvoicePdf(order) {
       // 6. STATUTORY NOTES & DECLARATION
       curY += 20;
 
+      const declarationText =
+        'Whether GST is payable on reverse-charge - No.\n\n' +
+        'Charges/Fees mentioned above (For instance, Delivery Charges, Surge Fees, Packaging Charges, etc.) ' +
+        'are apportioned to each product included in this invoice in the ratio of taxable value for computation ' +
+        'of applicable Goods and Services Tax and/or Compensation Cess, and accordingly, Goods and Services Tax ' +
+        'and/or Compensation Cess are computed, disclosed and collected in the invoice.';
+
+      const sigWidth = 155;
+      const sigX = rightMargin - sigWidth;
+      const companyHeading = `For ${SELLER_CONFIG.name}`;
+      const sigImgBoxW = 104;
+      const sigImgBoxH = 48;
+
+      doc.font('Helvetica').fontSize(7.5);
+      const declarationHeight = doc.heightOfString(declarationText, { width: 360, lineGap: 2 });
+      doc.font('Helvetica-Bold').fontSize(8);
+      const headingHeight = doc.heightOfString(companyHeading, { width: sigWidth });
+      const signatoryBlockHeight = headingHeight + 4 + sigImgBoxH + 14;
+
       // If close to page bottom, add page for clean signatory
-      if (curY + 110 > 800) {
+      if (curY + Math.max(declarationHeight, signatoryBlockHeight, 95) > 800) {
         doc.addPage();
         curY = 30;
       }
 
       doc.font('Helvetica').fontSize(7.5).fillColor('#333333').text(
-        'Whether GST is payable on reverse-charge - No.\n\n' +
-        'Charges/Fees mentioned above (For instance, Delivery Charges, Surge Fees, Packaging Charges, etc.) ' +
-        'are apportioned to each product included in this invoice in the ratio of taxable value for computation ' +
-        'of applicable Goods and Services Tax and/or Compensation Cess, and accordingly, Goods and Services Tax ' +
-        'and/or Compensation Cess are computed, disclosed and collected in the invoice.',
+        declarationText,
         startX,
         curY,
         { width: 360, lineGap: 2 }
       );
 
       // Authorized Signatory on the right
-      const sigX = rightMargin - 150;
       doc.font('Helvetica-Bold').fontSize(8).fillColor('#000000')
-        .text(`For ${SELLER_CONFIG.name}`, sigX, curY, { width: 150, align: 'right' });
+        .text(companyHeading, sigX, curY, { width: sigWidth, align: 'right' });
+
+      const sigImageY = curY + headingHeight + 3;
+      const signatureData = getSignatureData();
+      if (signatureData) {
+        try {
+          doc.image(signatureData, rightMargin - sigImgBoxW, sigImageY, {
+            fit: [sigImgBoxW, sigImgBoxH],
+            align: 'right',
+            valign: 'bottom',
+          });
+        } catch (err) {
+          console.warn('Signature image loading failed:', err.message);
+        }
+      }
 
       doc.font('Helvetica-Oblique').fontSize(8).fillColor('#555555')
-        .text('(Authorized Signatory)', sigX, curY + 45, { width: 150, align: 'right' });
+        .text('(Authorized Signatory)', sigX, sigImageY + sigImgBoxH + 2, { width: sigWidth, align: 'right' });
 
       doc.end();
     } catch (error) {
