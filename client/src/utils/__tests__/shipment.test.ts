@@ -5,7 +5,17 @@ import { DeliveryTracking, ShipmentSummary } from "../../components/admin/Delive
 import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
 import { orderApi, canDownloadInvoice } from "../../services/api/orderApi";
 import type { Order, TrackingInfo } from "../../types/order";
-import { applyTracking, scanTime, SHADOWFAX_TRACKING_PORTAL, shipmentView, trackingUrl } from "../shipment";
+import {
+  applyTracking,
+  BOOKED_EDD_UNAVAILABLE,
+  formatDeliveryDate,
+  mergeRefreshedOrder,
+  parseDeliveryDate,
+  scanTime,
+  SHADOWFAX_TRACKING_PORTAL,
+  shipmentView,
+  trackingUrl,
+} from "../shipment";
 import { verifiedCarrierDate } from "../orderProgress";
 
 const api = vi.hoisted(() => ({ post: vi.fn(), get: vi.fn(), patch: vi.fn(), put: vi.fn() }));
@@ -59,7 +69,7 @@ describe("Admin delivery and tracking", () => {
 
   it("keeps the verified forward estimate at a pickup-side hub", () => {
     const data = { ...normalized, order_status: "Shipped", status: "Received at pickup-side hub", status_code: "recd_at_rev_hub" };
-    expect(shipmentView(booked, data).expected).toBe("3 Mar 2027");
+    expect(shipmentView(booked, data).expected).toBe("Wednesday, 3 March 2027");
   });
 
   it("fetches a PDF and cancels through the atomic status endpoint without discarded stock reads", async () => {
@@ -78,46 +88,47 @@ describe("Admin delivery and tracking", () => {
       rejected: "Booking rejected", booked: "Booked" })[state]);
     expect(html).not.toContain("Refresh Tracking");
     expect(html).not.toContain("Track Order");
-    expect(html.includes("Awaiting delivery estimate from Shadowfax.")).toBe(state === "booked");
+    expect(html.includes(BOOKED_EDD_UNAVAILABLE)).toBe(state === "booked");
   });
 
   it("does not infer pickup from a booking, assignment or shipped stage", () => {
     expect(shipmentView(booked)).toMatchObject({ awb: "MOCK42", partner: "Shadowfax",
-      status: "Pickup assigned", pickup: "Not confirmed", expected: "Awaiting delivery estimate from Shadowfax." });
+      status: "Pickup assigned", pickup: "Not confirmed", expected: BOOKED_EDD_UNAVAILABLE });
     expect(shipmentView({ ...booked, status: "shipped" }).pickup).toBe("Not confirmed");
   });
 
   it("uses actual scans, revised estimates and exception remarks", () => {
     const view = shipmentView(booked, normalized);
     expect(view).toMatchObject({ status: "Not contactable", exception: true, location: "Hub", remarks: "No answer",
-      expected: "3 Mar 2027" });
+      expected: "Wednesday, 3 March 2027", expectedLabel: "Expected Delivery Date" });
     expect(view.pickup).toContain("1 Mar 2027");
     expect(view.last).toContain("IST");
     expect(scanTime({ _seconds: Date.parse(scan) / 1000 })).toBe(view.last);
     expect(scanTime("2027-01-05")).toBeNull();
-    expect(shipmentView(booked, { ...normalized, estimated_delivery_date: "2027-03-02" }).expected).toBe("2 Mar 2027");
+    expect(shipmentView(booked, { ...normalized, estimated_delivery_date: "2027-03-02" }).expected).toBe("Tuesday, 2 March 2027");
   });
 
   it.each(["2027-02-29", "5 days", null])("rejects invalid or absent estimates (%s)", date => {
     expect(shipmentView({ ...booked, estimated_delivery_date: date, estimated_delivery_source: "shadowfax_booking" }).expected)
-      .toBe("Awaiting delivery estimate from Shadowfax.");
+      .toBe(BOOKED_EDD_UNAVAILABLE);
   });
 
   it("suppresses artificial legacy dates and server receipt times", () => {
     const legacy = { ...booked, updated_at: scan, estimated_delivery_date: "2027-03-01",
       logistics: { ...booked.logistics, last_updated: scan, estimated_delivery_date: "2027-03-04" } };
-    expect(shipmentView({ ...legacy, estimated_delivery_source: "configured_fallback" }).expected).toMatch(/^Awaiting/);
-    expect(shipmentView({ ...legacy, estimated_delivery_source: "shadowfax_serviceability" }).expected).toMatch(/^Awaiting/);
+    expect(shipmentView({ ...legacy, estimated_delivery_source: "configured_fallback" }).expected).toBe(BOOKED_EDD_UNAVAILABLE);
+    expect(shipmentView({ ...legacy, estimated_delivery_source: "shadowfax_serviceability" }).expected).toBe(BOOKED_EDD_UNAVAILABLE);
     expect(shipmentView(legacy).last).toBeNull();
-    expect(shipmentView(legacy).expected).toBe("4 Mar 2027");
-    expect(shipmentView({ ...legacy, estimated_delivery_source: "shadowfax_booking" }).expected).toBe("1 Mar 2027");
+    expect(shipmentView(legacy).expected).toBe("Thursday, 4 March 2027");
+    expect(shipmentView({ ...legacy, estimated_delivery_source: "shadowfax_booking" }).expected).toBe("Monday, 1 March 2027");
     expect(renderToStaticMarkup(createElement(ShipmentSummary, { order: base }))).toBe("");
   });
 
-  it.each(["delivered", "cancelled", "returned", "return requested"] as const)("stops forward estimates for %s", status => {
+  it.each(["delivered", "cancelled", "returned", "return requested", "lost"] as const)("stops forward estimates for %s", status => {
     const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: { ...booked, status }, onUpdate: vi.fn() }));
     expect(html).not.toContain("Refresh Tracking");
-    expect(html).not.toContain("Awaiting delivery");
+    expect(html).not.toContain(BOOKED_EDD_UNAVAILABLE);
+    expect(html).not.toContain("Expected Delivery Date");
   });
 
   it("opens the stored carrier-provided link for the correct production AWB", () => {
@@ -211,7 +222,114 @@ describe("Admin delivery and tracking", () => {
     expect(html).toContain("Shadowfax staging");
     expect(html).toContain("Track Order");
     expect(html).toContain(SHADOWFAX_TRACKING_PORTAL);
-    expect(html).not.toContain("Awaiting delivery");
+    expect(html).not.toContain(BOOKED_EDD_UNAVAILABLE);
+    expect(html).not.toContain("Expected Delivery Date");
+  });
+
+  it("handles preliminary vs verified booking EDDs, IST formatting, delivered date, and temporary API failure preservation", () => {
+    // 1. Order Placed & Processing before booking show preliminary estimate separately (never as verified carrier date)
+    const placedPreliminary: Order = {
+      ...base,
+      status: "placed",
+      estimated_delivery_date: "2026-12-24",
+      estimated_delivery_source: "configured_fallback",
+    };
+    const placedView = shipmentView(placedPreliminary);
+    expect(placedView).toMatchObject({
+      isPreliminary: true,
+      expectedLabel: "Estimated Delivery Date (Preliminary)",
+      expected: "Thursday, 24 December 2026",
+    });
+    const processingUnbookedView = shipmentView({ ...placedPreliminary, status: "processing" });
+    expect(processingUnbookedView.expectedLabel).toBe("Estimated Delivery Date (Preliminary)");
+    expect(processingUnbookedView.expected).toBe("Thursday, 24 December 2026");
+
+    // 2. Placed without preliminary estimate shows nothing
+    expect(shipmentView(base).expected).toBeNull();
+    expect(shipmentView(base).deliveryValue).toBeNull();
+
+    // 3. Immediate verified Shadowfax EDD during Processing after booking
+    const processingBooked: Order = {
+      ...booked,
+      status: "processing",
+      estimated_delivery_date: "2026-12-21",
+      estimated_delivery_source: "shadowfax_booking",
+    };
+    const bookedHtml = renderToStaticMarkup(createElement(DeliveryTracking, { order: processingBooked, onUpdate: vi.fn() }));
+    expect(bookedHtml).toContain("Expected Delivery Date");
+    expect(bookedHtml).toContain("Monday, 21 December 2026");
+    expect(bookedHtml).not.toContain("Preliminary");
+    expect(bookedHtml).not.toContain("<input");
+
+    // 4. Out for delivery preserves messaging + latest verified Shadowfax EDD
+    const ofdView = shipmentView({
+      ...processingBooked,
+      status: "out for delivery",
+      logistics: { ...booked.logistics, status: "ofd" },
+    });
+    expect(ofdView).toMatchObject({
+      status: "Out for delivery",
+      expectedLabel: "Expected Delivery Date",
+      expected: "Monday, 21 December 2026",
+    });
+
+    // 5. IST rollover formatting across UTC midnight & Firestore timestamp / string formats
+    const utcLate = parseDeliveryDate("2026-12-20T20:00:00Z"); // 2026-12-21 01:30 AM IST
+    expect(utcLate && formatDeliveryDate(utcLate)).toBe("Monday, 21 December 2026");
+    expect(parseDeliveryDate("2026-12-21 14:15:00")).not.toBeNull();
+    expect(parseDeliveryDate({ _seconds: Math.floor(Date.parse("2026-12-21T00:00:00Z") / 1000) })).not.toBeNull();
+
+    // 6. Temporary API failure preserves last valid carrier-provided date
+    const failedRefresh: TrackingInfo = {
+      ...normalized,
+      refresh: "failed",
+      estimated_delivery_date: null,
+      last_tracking_event: { status: "In Transit", status_code: "recd_at_fwd_hub", timestamp: scan },
+    };
+    const preservedAfterFail = applyTracking(processingBooked, failedRefresh);
+    expect(preservedAfterFail.estimated_delivery_date).toBe("2026-12-21");
+    expect(shipmentView(preservedAfterFail, failedRefresh).expected).toBe("Monday, 21 December 2026");
+
+    // Null EDD on refresh does not wipe out existing verified EDD
+    const nullEddRefresh: TrackingInfo = { ...normalized, refresh: "ok", estimated_delivery_date: null };
+    const preservedAfterNull = applyTracking(processingBooked, nullEddRefresh);
+    expect(preservedAfterNull.estimated_delivery_date).toBe("2026-12-21");
+    expect(shipmentView(preservedAfterNull, nullEddRefresh).expected).toBe("Monday, 21 December 2026");
+
+    // mergeRefreshedOrder adopts revised valid carrier EDD cleanly, while resisting partial AWB/EDD regressions
+    const revised: Order = { ...processingBooked, estimated_delivery_date: "2026-12-22", estimated_delivery_source: "shadowfax_webhook" };
+    expect(mergeRefreshedOrder(processingBooked, revised).estimated_delivery_date).toBe("2026-12-22");
+    const staleIncomplete: Order = { ...booked, estimated_delivery_date: null };
+    expect(mergeRefreshedOrder(processingBooked, staleIncomplete).estimated_delivery_date).toBe("2026-12-21");
+
+    // 7. Delivered order hides forward EDD and displays Actual Delivery Date in IST
+    const deliveredOrder: Order = {
+      ...processingBooked,
+      status: "delivered",
+      deliveredDate: "2026-12-21T10:30:00Z",
+      logistics: { ...booked.logistics, status: "delivered", milestone_sources: { deliveredDate: "shadowfax" } },
+    };
+    const deliveredView = shipmentView(deliveredOrder);
+    expect(deliveredView.expected).toBeNull();
+    expect(deliveredView.actualDelivery).toBe("Monday, 21 December 2026");
+    expect(deliveredView.expectedLabel).toBe("Actual Delivery Date");
+    const deliveredHtml = renderToStaticMarkup(createElement(DeliveryTracking, { order: deliveredOrder, onUpdate: vi.fn() }));
+    expect(deliveredHtml).toContain("Actual Delivery Date");
+    expect(deliveredHtml).toContain("Monday, 21 December 2026");
+    expect(deliveredHtml).not.toContain("Expected Delivery Date");
+
+    // 8. Lost / Cancelled / Returned never display forward EDD or Actual Delivery Date
+    for (const exceptionOrder of [
+      { ...deliveredOrder, status: "cancelled" as const },
+      { ...deliveredOrder, status: "returned" as const },
+      { ...deliveredOrder, status: "lost" as const },
+      { ...deliveredOrder, logistics: { ...deliveredOrder.logistics, status: "lost" } },
+    ]) {
+      const excView = shipmentView(exceptionOrder);
+      expect(excView.expected).toBeNull();
+      expect(excView.actualDelivery).toBeNull();
+      expect(excView.deliveryValue).toBeNull();
+    }
   });
 
   it("renders cancellation restock notice only when restock is confirmed", () => {

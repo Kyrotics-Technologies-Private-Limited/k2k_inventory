@@ -3,18 +3,26 @@ import { Check, Copy, ExternalLink, RefreshCw, Truck } from "lucide-react";
 import { toast } from "react-toastify";
 import type { Order, Shipment, TrackingInfo } from "../../types/order";
 import { orderApi } from "../../services/api/orderApi";
-import { acceptsTrackingScan, SHADOWFAX_TRACKING_PORTAL, shipmentView } from "../../utils/shipment";
+import { acceptsTrackingScan, awbOf, parseDeliveryDate, SHADOWFAX_TRACKING_PORTAL, shipmentView } from "../../utils/shipment";
+import { ShippingLabelPanel } from "./ShippingLabelPanel";
 
 export function ShipmentSummary({ order, history = false }: {
   order: Shipment & { id: string; status: string }; history?: boolean;
 }) {
   const view = shipmentView(order);
   if (!view.awb && !order.shipmentBooking) return null;
+  const deliveryLine = view.actualDelivery
+    ? `Actual Delivery Date: ${view.actualDelivery}`
+    : view.expectedPending
+      ? view.expected
+      : view.expected
+        ? `${view.isPreliminary ? "Estimated Delivery (Preliminary)" : "Expected Delivery Date"}: ${view.expected}`
+        : null;
   return (
     <div className={`mt-1 whitespace-normal text-xs leading-5 text-gray-500 [overflow-wrap:anywhere] ${history ? "px-4 pb-2" : "max-w-48"}`}>
       <p>{view.partner && view.partner + " · "}{view.awb ? "AWB " + view.awb : view.booking}</p>
       {view.awb && <p className={view.exception ? "text-amber-700" : "capitalize text-gray-700"}>{view.status}</p>}
-      {view.expected && <p>{view.expected.startsWith("Awaiting") ? view.expected : "Expected " + view.expected}</p>}
+      {deliveryLine && <p>{deliveryLine}</p>}
       {history && view.url && <a className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
         href={view.url} target="_blank" rel="noopener noreferrer">Track Order <ExternalLink size={13} aria-hidden /></a>}
     </div>
@@ -30,8 +38,8 @@ const notices: Record<TrackingInfo["refresh"], string> = {
   ok: "",
 };
 
-export function DeliveryTracking({ order, onUpdate }: {
-  order: Order; onUpdate: (data: TrackingInfo) => void;
+export function DeliveryTracking({ order, onUpdate, showShippingLabel = true }: {
+  order: Order; onUpdate: (data: TrackingInfo) => void; showShippingLabel?: boolean;
 }) {
   const [info, setInfo] = useState<TrackingInfo>();
   const [loading, setLoading] = useState(false);
@@ -40,7 +48,11 @@ export function DeliveryTracking({ order, onUpdate }: {
   const [copied, setCopied] = useState(false);
   const busy = useRef(false);
   const mounted = useRef(false);
-  const view = shipmentView(order, info);
+  const orderAwb = awbOf(order);
+  const activeInfo = info && info.order_id === order.id && (!orderAwb || info.tracking_number === orderAwb)
+    ? info
+    : undefined;
+  const view = shipmentView(order, activeInfo);
 
   useEffect(() => {
     mounted.current = true;
@@ -75,8 +87,14 @@ export function DeliveryTracking({ order, onUpdate }: {
         throw new Error("Shipment changed");
       }
       setNotice(notices[data.refresh]);
-      if (acceptsTrackingScan(order, info, data)) {
-        setInfo(data);
+      if (acceptsTrackingScan(order, activeInfo, data)) {
+        const prevEdd = activeInfo?.estimated_delivery_date;
+        const incomingEddValid = parseDeliveryDate(data.estimated_delivery_date) || parseDeliveryDate(data.logistics?.estimated_delivery_date);
+        setInfo(
+          !incomingEddValid && prevEdd && parseDeliveryDate(prevEdd)
+            ? { ...data, estimated_delivery_date: prevEdd }
+            : data
+        );
       }
       // Even a failed/stale carrier lookup can contain newly persisted dates
       // from a late webhook. The parent merges them without regressing status.
@@ -103,7 +121,7 @@ export function DeliveryTracking({ order, onUpdate }: {
   const fields = [
     ["Shipment status", view.awb ? view.status : view.booking],
     ["Physical pickup", view.awb && !view.terminal && view.pickup === "Not confirmed" ? view.pickup : null],
-    ["Expected delivery", view.expected],
+    [view.expectedLabel || "Expected Delivery Date", view.deliveryValue],
     ["Last known location", view.location],
     ["Last carrier update", view.last],
     ["Delivery exception", view.exception ? view.remarks : null],
@@ -155,6 +173,7 @@ export function DeliveryTracking({ order, onUpdate }: {
         ) : null}
       </div>}
       {notice && <p role="status" className="mt-2 text-xs text-gray-600">{notice}</p>}
+      {showShippingLabel && <ShippingLabelPanel order={order} tracking={activeInfo} />}
     </section>
   );
 }

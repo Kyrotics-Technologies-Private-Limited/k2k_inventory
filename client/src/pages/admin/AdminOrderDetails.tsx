@@ -1,11 +1,11 @@
 import { orderPricing, rupees } from "../../orderPricing";
 import { deliveryCityFor } from "../../utils/deliveryCity";
-import React, { useEffect, useState, useMemo } from "react";
+import React, { useEffect, useRef, useState, useMemo } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import { DeliveryTracking } from "../../components/admin/DeliveryTracking";
 import { OrderProgress } from "../../components/admin/OrderProgress";
-import { applyTracking } from "../../utils/shipment";
+import { applyTracking, mergeRefreshedOrder } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
 import { productApi } from "../../services/api/productApi";
@@ -113,6 +113,7 @@ const AdminOrderDetailsPage: React.FC = () => {
 
   // Copy tooltip state
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const orderFetchSeqRef = useRef(0);
 
   const copyToClipboard = (text: string, key: string) => {
     if (!text || text === "N/A") return;
@@ -134,17 +135,24 @@ const AdminOrderDetailsPage: React.FC = () => {
     fetchOrderDetails(orderId);
   }, [params.orderId, params.id]);
 
-  const fetchOrderDetails = async (id: string) => {
+  const fetchOrderDetails = async (id: string, options?: { silent?: boolean }) => {
     if (!auth.currentUser) {
-      setError("Authentication required");
-      setLoading(false);
+      if (!options?.silent) {
+        setError("Authentication required");
+        setLoading(false);
+      }
       return;
     }
 
+    const reqId = ++orderFetchSeqRef.current;
+
     try {
-      setLoading(true);
-      setError(null);
+      if (!options?.silent) {
+        setLoading(true);
+        setError(null);
+      }
       const orderData = await orderApi.getOrderById(id);
+      if (reqId !== orderFetchSeqRef.current) return;
 
       if (!orderData) {
         throw new Error("Order not found");
@@ -155,18 +163,23 @@ const AdminOrderDetailsPage: React.FC = () => {
         status: (orderData.status?.toLowerCase() || "placed") as OrderStatus,
       };
 
-      setOrder(normalizedOrder);
+      setOrder((prev) => mergeRefreshedOrder(prev, normalizedOrder));
       setNewStatus(canManuallySetStatus(normalizedOrder, normalizedOrder.status) ? normalizedOrder.status : null);
       setDeliveryCity(deliveryCityFor(normalizedOrder));
 
       // Resolve product images asynchronously if missing from items
       resolveMissingProductImages(normalizedOrder.items || []);
     } catch (err: any) {
+      if (reqId !== orderFetchSeqRef.current) return;
       console.error("Failed to fetch order details:", err);
-      setError(err.message || "Failed to fetch order details");
+      if (!options?.silent) {
+        setError(err.message || "Failed to fetch order details");
+      }
       toast.error(err.message || "Failed to fetch order details");
     } finally {
-      setLoading(false);
+      if (!options?.silent && reqId === orderFetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -234,6 +247,31 @@ const AdminOrderDetailsPage: React.FC = () => {
       });
 
       if (booking?.awb) {
+        setOrder((prev) =>
+          prev && prev.id === currentOrderId
+            ? {
+                ...prev,
+                status: "processing",
+                tracking_number: prev.tracking_number || booking.awb,
+                carrier: prev.carrier || "Shadowfax",
+                shipmentBooking: { state: "booked" },
+                ...(booking.estimated_delivery_date
+                  ? {
+                      estimated_delivery_date: booking.estimated_delivery_date,
+                      estimated_delivery_source: booking.estimated_delivery_source || "shadowfax_booking",
+                    }
+                  : {}),
+                logistics: {
+                  ...prev.logistics,
+                  awb_number: prev.logistics?.awb_number || booking.awb,
+                  carrier: prev.logistics?.carrier || "Shadowfax",
+                  ...(booking.estimated_delivery_date
+                    ? { estimated_delivery_date: booking.estimated_delivery_date }
+                    : {}),
+                },
+              }
+            : prev
+        );
         toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
       } else if (newStatus === "cancelled") {
         toast.success("Order cancelled. Inventory has been restocked.");
@@ -243,7 +281,7 @@ const AdminOrderDetailsPage: React.FC = () => {
       }
 
       setIsStatusModalOpen(false);
-      await fetchOrderDetails(currentOrderId);
+      await fetchOrderDetails(currentOrderId, { silent: true });
     } catch (err: any) {
       console.error("Failed to update status:", err);
       toast.error(err.response?.data?.message || err.message || "Failed to update order status");
@@ -648,7 +686,7 @@ const AdminOrderDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          <DeliveryTracking key={order.id} order={order} onUpdate={data => {
+          <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)} onUpdate={data => {
             setOrder(prev => prev && applyTracking(prev, data));
           }} />
         </div>

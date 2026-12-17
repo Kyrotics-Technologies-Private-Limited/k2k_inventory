@@ -14,7 +14,13 @@ const {
 
 const firebaseAuth = require('../middleware/firebaseAuth');
 const requireAdmin = require('../middleware/requireAdmin');
-const { refreshTracking } = require('../services/processingShipment');
+const { refreshTracking, generateShippingLabel } = require('../services/processingShipment');
+
+// Temporary label links are private, including error responses.
+router.post('/:orderId/shipping-label', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  next();
+}, firebaseAuth, requireAdmin, generateShippingLabel);
 
 // All order routes require authentication
 router.use(firebaseAuth);

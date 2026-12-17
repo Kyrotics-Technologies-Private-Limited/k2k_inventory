@@ -50,10 +50,12 @@ api.interceptors.response.use(
     const originalRequest = error.config as InternalAxiosRequestConfig & {
       _remoteFallback?: boolean;
       _retry?: boolean;
+      skipRemoteFallback?: boolean;
     };
 
     if (
       import.meta.env.DEV &&
+      !originalRequest.skipRemoteFallback &&
       !originalRequest._remoteFallback &&
       remoteBaseUrl !== '/api' &&
       error.response?.status === 502 &&

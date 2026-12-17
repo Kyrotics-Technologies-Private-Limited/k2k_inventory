@@ -1,30 +1,78 @@
 import type { Order, Shipment, TrackingInfo } from "../types/order";
-import { CARRIER_MILESTONES, milestoneDate } from "./orderProgress";
+import { CARRIER_MILESTONES, isShadowfaxManaged, milestoneDate, verifiedCarrierDate } from "./orderProgress";
 
-type RecordWithShipment = Shipment & { id?: string; status: string; updated_at?: string };
+type RecordWithShipment = Shipment & {
+  id?: string;
+  status: string;
+  updated_at?: string;
+  deliveredDate?: Order["deliveredDate"];
+  delivered_at?: string;
+  last_tracking_event?: Order["last_tracking_event"];
+};
 const zone = "Asia/Kolkata";
 const day = new Intl.DateTimeFormat("en-IN", { timeZone: zone, day: "numeric", month: "short", year: "numeric" });
 const time = new Intl.DateTimeFormat("en-IN", { timeZone: zone, hour: "numeric", minute: "2-digit" });
+const fullDeliveryDay = new Intl.DateTimeFormat("en-IN", {
+  timeZone: zone,
+  weekday: "long",
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+});
 
-function parseDate(value: unknown): Date | null {
+export const BOOKED_EDD_UNAVAILABLE = "Delivery date will be updated soon";
+const VERIFIED_EDD_SOURCES = new Set(["shadowfax_booking", "shadowfax_tracking", "shadowfax_webhook", "shadowfax"]);
+const EXCEPTION_CARRIER_CODES = new Set([
+  "lost", "cancelled", "cancelled_by_customer", "rto", "rts",
+  "in_transit_return", "rts_in_process", "rto_nd", "rts_nd", "rto_d", "rts_d", "returned_to_client",
+]);
+
+export function formatDeliveryDate(date: Date): string {
+  const parts = fullDeliveryDay.formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(p => p.type === type)?.value ?? "";
+  const weekday = part("weekday");
+  const dayNum = part("day");
+  const month = part("month");
+  const year = part("year");
+  return weekday && dayNum && month && year
+    ? `${weekday}, ${dayNum} ${month} ${year}`
+    : fullDeliveryDay.format(date);
+}
+
+export function parseDeliveryDate(value: unknown): Date | null {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
   if (value && typeof value === "object") {
-    const stamp = value as { seconds?: number; _seconds?: number };
+    const stamp = value as { seconds?: number; _seconds?: number; toDate?: () => Date };
+    if (typeof stamp.toDate === "function") {
+      try {
+        const d = stamp.toDate();
+        return d instanceof Date && Number.isFinite(d.getTime()) ? d : null;
+      } catch {
+        return null;
+      }
+    }
     const seconds = stamp.seconds ?? stamp._seconds;
     if (typeof seconds !== "number") return null;
     const date = new Date(seconds * 1000);
     return Number.isFinite(date.getTime()) ? date : null;
   }
-  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\d(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(value)) return null;
-  const key = value.slice(0, 10);
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d\d-\d\d(?:[ T](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?$/.test(trimmed)) return null;
+  const key = trimmed.slice(0, 10);
   const midnight = new Date(key + "T00:00:00Z");
   if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== key) return null;
-  const date = new Date(value);
+  const isoCandidate = trimmed.length === 10
+    ? trimmed
+    : trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+  const needsZone = isoCandidate.length > 10 && !/(?:Z|[+-]\d\d:\d\d)$/.test(isoCandidate);
+  const date = new Date(needsZone ? `${isoCandidate}+05:30` : isoCandidate);
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
 export function scanTime(value: unknown) {
-  if (typeof value === "string" && value.length === 10) return null;
-  const date = parseDate(value);
+  if (typeof value === "string" && value.trim().length === 10) return null;
+  const date = parseDeliveryDate(value);
   return date ? day.format(date) + " · " + time.format(date) + " IST" : null;
 }
 
@@ -96,6 +144,30 @@ export function acceptsTrackingScan(order: Order, previous: TrackingInfo | undef
   return displayed === undefined || (incoming !== undefined && incoming >= displayed);
 }
 
+function getVerifiedCarrierEstimateRaw(order: Shipment): unknown {
+  const source = order.estimated_delivery_source;
+  const awb = awbOf(order);
+  const booked = order.shipmentBooking?.state === "booked" || Boolean(awb);
+  if (source) {
+    if (VERIFIED_EDD_SOURCES.has(source)) {
+      if (parseDeliveryDate(order.estimated_delivery_date)) return order.estimated_delivery_date;
+      if (parseDeliveryDate(order.logistics?.estimated_delivery_date)) return order.logistics?.estimated_delivery_date;
+    }
+    return null;
+  }
+  if (booked && awb && parseDeliveryDate(order.logistics?.estimated_delivery_date)) {
+    return order.logistics?.estimated_delivery_date;
+  }
+  return null;
+}
+
+function incomingTrackingEstimateRaw(data?: TrackingInfo): unknown {
+  if (!data) return null;
+  if (parseDeliveryDate(data.estimated_delivery_date)) return data.estimated_delivery_date;
+  if (parseDeliveryDate(data.logistics?.estimated_delivery_date)) return data.logistics?.estimated_delivery_date;
+  return null;
+}
+
 // Consume Storefront's persisted dates, even if a late pickup event fills a
 // milestone without changing the latest scan. Never persist to Firestore here.
 export function applyTracking(order: Order, data: TrackingInfo): Order {
@@ -117,15 +189,20 @@ export function applyTracking(order: Order, data: TrackingInfo): Order {
     if (scan?.location) logistics.last_location = scan.location;
     if (scan?.description) logistics.last_comment = scan.description;
     if (milestoneDate(scan?.timestamp, true)) logistics.last_updated = scan!.timestamp;
-    if (data.estimated_delivery_date !== undefined) {
-      patch.estimated_delivery_date = data.estimated_delivery_date;
-      // The existing normalized tracking response already validates the EDD.
-      if (data.estimated_delivery_date) patch.estimated_delivery_source = "shadowfax_tracking";
-    }
     if (scan && milestoneDate(scan.timestamp, true)) {
       if (stage === "cancelled" && (code === "cancelled" || code === "cancelled_by_customer")) patch.cancelledDate = scan.timestamp;
       if (stage === "returned" && (code === "rto_d" || code === "rts_d" || code === "returned_to_client")) patch.returnedDate = scan.timestamp;
     }
+  }
+  const existingEddRaw = getVerifiedCarrierEstimateRaw(order);
+  const existingEdd = parseDeliveryDate(existingEddRaw);
+  const incomingEddRaw = incomingTrackingEstimateRaw(data);
+  const incomingEdd = parseDeliveryDate(incomingEddRaw);
+  let changedEdd = false;
+  if (incomingEdd && (acceptScan || !existingEdd)) {
+    patch.estimated_delivery_date = typeof incomingEddRaw === "string" ? incomingEddRaw : incomingEdd.toISOString();
+    patch.estimated_delivery_source = "shadowfax_tracking";
+    changedEdd = !existingEdd || incomingEdd.getTime() !== existingEdd.getTime();
   }
   let changedMilestone = false;
   for (const key of CARRIER_MILESTONES) {
@@ -159,50 +236,130 @@ export function applyTracking(order: Order, data: TrackingInfo): Order {
       changedMilestone = true;
     }
   }
-  if (!acceptScan && !changedMilestone) return order;
+  if (!acceptScan && !changedMilestone && !changedEdd) return order;
   // Null/missing metadata in a response cannot erase verified milestone sources.
   logistics.milestone_sources = sources;
   return { ...order, ...patch, logistics };
 }
 
+export function mergeRefreshedOrder(prev: Order | null, incoming: Order): Order {
+  if (!prev || prev.id !== incoming.id) return incoming;
+  const prevAwb = awbOf(prev);
+  const nextAwb = awbOf(incoming);
+  if (prevAwb && nextAwb && prevAwb !== nextAwb) return incoming;
+
+  const incomingTerminal = ["delivered", "cancelled", "returned", "return requested", "lost"].includes(incoming.status);
+  const merged = { ...incoming };
+
+  if (prevAwb && !nextAwb && !incomingTerminal && prev.status === "processing") {
+    merged.tracking_number = prev.tracking_number;
+    merged.carrier = incoming.carrier ?? prev.carrier;
+    merged.shipmentBooking = incoming.shipmentBooking ?? prev.shipmentBooking;
+    merged.logistics = { ...prev.logistics, ...incoming.logistics, awb_number: prevAwb };
+  }
+
+  if (!incomingTerminal && !parseDeliveryDate(getVerifiedCarrierEstimateRaw(merged))) {
+    const prevVerified = getVerifiedCarrierEstimateRaw(prev);
+    if (parseDeliveryDate(prevVerified)) {
+      merged.estimated_delivery_date = typeof prevVerified === "string" ? prevVerified : parseDeliveryDate(prevVerified)!.toISOString();
+      merged.estimated_delivery_source = prev.estimated_delivery_source ?? "shadowfax_tracking";
+    }
+  }
+
+  return merged;
+}
+
 export function shipmentView(order: RecordWithShipment, info?: TrackingInfo) {
-  const logistics = info?.logistics ?? order.logistics;
-  const awb = info?.tracking_number || awbOf(order);
+  const awb = awbOf(order);
+  const matchedInfo = info && (!order.id || info.order_id === order.id) && (!awb || info.tracking_number === awb)
+    ? info
+    : undefined;
+  const logistics = matchedInfo?.logistics ?? order.logistics;
+  const activeAwb = matchedInfo?.tracking_number || awb;
   const state = order.shipmentBooking?.state;
-  const booked = state === "booked" || !!awb;
-  const booking = state ? bookingLabels[state] : awb ? "AWB assigned" : "Not booked";
-  const code = info?.status_code || logistics?.status || "";
-  const stage = (info?.order_status || order.status || "").toLowerCase();
+  const booked = state === "booked" || !!activeAwb;
+  const booking = state ? bookingLabels[state] : activeAwb ? "AWB assigned" : "Not booked";
+  const code = (matchedInfo?.status_code || logistics?.status || "").toLowerCase();
+  const stage = (matchedInfo?.order_status || order.status || "").toLowerCase();
   const terminal = ["delivered", "cancelled", "returned", "return requested", "lost"].includes(stage) ||
     ["lost", "delivered", "cancelled", "cancelled_by_customer", "rto_d", "rts_d", "returned_to_client"].includes(code);
   const returning = stage === "returning" || ["rto", "rts", "in_transit_return", "rts_in_process", "rto_nd", "rts_nd"].includes(code);
   const finalLabel = ["delivered", "cancelled", "returned", "return requested", "lost"].includes(stage)
     ? stage.charAt(0).toUpperCase() + stage.slice(1) : "";
-  const exceptionLabel = ["lost", "cancelled", "cancelled_by_customer", "rto", "rts", "in_transit_return",
-    "rts_in_process", "rto_nd", "rts_nd", "rto_d", "rts_d", "returned_to_client"].includes(code)
-    ? labels[code] || info?.status || logistics?.status_display || code.replace(/_/g, " ") : "";
-  const status = exceptionLabel || finalLabel || labels[code] || info?.status || logistics?.status_display || code.replace(/_/g, " ") ||
+  const exceptionLabel = EXCEPTION_CARRIER_CODES.has(code)
+    ? labels[code] || matchedInfo?.status || logistics?.status_display || code.replace(/_/g, " ") : "";
+  const status = exceptionLabel || finalLabel || labels[code] || matchedInfo?.status || logistics?.status_display || code.replace(/_/g, " ") ||
     (booked ? "No carrier scan yet" : "Unavailable");
-  const picked = scanTime(info?.picked_at || logistics?.picked_at);
-  const event = info?.last_tracking_event;
+  const picked = scanTime(matchedInfo?.picked_at || logistics?.picked_at);
+  const event = matchedInfo?.last_tracking_event;
   // Earlier webhooks stored the same server receipt time on both fields.
-  const oldReceipt = parseDate(logistics?.last_updated)?.getTime() === parseDate(order.updated_at)?.getTime();
-  const last = info ? scanTime(event?.timestamp) : oldReceipt ? null : scanTime(logistics?.last_updated);
-  const source = order.estimated_delivery_source;
-  const stored = source && ["shadowfax_booking", "shadowfax_tracking", "shadowfax_webhook"].includes(source)
-    ? order.estimated_delivery_date : !source && awb ? logistics?.estimated_delivery_date : null;
-  // The normalized response has already been verified by the Storefront.
-  const estimate = parseDate(info ? info.estimated_delivery_date : stored);
-  const partner = info?.carrier || partnerOf(order);
-  const expected = terminal || returning || !booked ? null : estimate ? day.format(estimate) :
-    partner && partner.toLowerCase() !== "shadowfax" ? null : "Awaiting delivery estimate from Shadowfax.";
+  const oldReceipt = parseDeliveryDate(logistics?.last_updated)?.getTime() === parseDeliveryDate(order.updated_at)?.getTime();
+  const last = matchedInfo ? scanTime(event?.timestamp) : oldReceipt ? null : scanTime(logistics?.last_updated);
+  const partner = matchedInfo?.carrier || partnerOf(order);
+  const isShadowfax = !partner || partner.toLowerCase() === "shadowfax";
+
+  // Actual delivery date when delivered without a contradicting carrier exception
+  let actualDelivery: string | null = null;
+  if (stage === "delivered" && !EXCEPTION_CARRIER_CODES.has(code)) {
+    const mergedForDelivery = matchedInfo
+      ? {
+          ...order,
+          status: stage,
+          carrier: partner,
+          deliveredDate: matchedInfo.deliveredDate ?? order.deliveredDate,
+          last_tracking_event: matchedInfo.last_tracking_event ?? order.last_tracking_event,
+          logistics: { ...order.logistics, ...matchedInfo.logistics },
+        } as Order
+      : (order as Order);
+    const managed = isShadowfaxManaged(mergedForDelivery);
+    const deliveredDt = managed
+      ? verifiedCarrierDate(mergedForDelivery, "deliveredDate")
+      : milestoneDate(mergedForDelivery.deliveredDate) || milestoneDate(mergedForDelivery.delivered_at);
+    if (deliveredDt) {
+      actualDelivery = formatDeliveryDate(deliveredDt);
+    }
+  }
+
+  let expected: string | null = null;
+  let isPreliminary = false;
+  if (!terminal && !returning) {
+    if (!booked) {
+      const prelimDt = parseDeliveryDate(order.estimated_delivery_date)
+        || parseDeliveryDate(order.logistics?.estimated_delivery_date);
+      if (prelimDt) {
+        expected = formatDeliveryDate(prelimDt);
+        isPreliminary = true;
+      }
+    } else {
+      const infoEdd = parseDeliveryDate(incomingTrackingEstimateRaw(matchedInfo));
+      const storedEdd = parseDeliveryDate(getVerifiedCarrierEstimateRaw(order));
+      const verifiedEstimate = infoEdd || storedEdd;
+      if (verifiedEstimate) {
+        expected = formatDeliveryDate(verifiedEstimate);
+      } else if (isShadowfax) {
+        expected = BOOKED_EDD_UNAVAILABLE;
+      }
+    }
+  }
+
+  const expectedPending = expected === BOOKED_EDD_UNAVAILABLE;
+  const expectedLabel = actualDelivery
+    ? "Actual Delivery Date"
+    : expected
+      ? isPreliminary
+        ? "Estimated Delivery Date (Preliminary)"
+        : "Expected Delivery Date"
+      : null;
+  const deliveryValue = actualDelivery ?? expected;
+
   return {
-    awb, booking, partner, status, last, expected, terminal,
-    pickup: picked || (info?.pickup_confirmed ? "Confirmed" : "Not confirmed"),
+    awb: activeAwb, booking, partner, status, last, expected, terminal,
+    actualDelivery, expectedLabel, deliveryValue, isPreliminary, expectedPending,
+    pickup: picked || (matchedInfo?.pickup_confirmed ? "Confirmed" : "Not confirmed"),
     location: event?.location || logistics?.last_location,
     remarks: event?.description || logistics?.last_comment,
     exception: stage === "lost" || code === "lost" || (!terminal && ["nc", "na", "cid", "on_hold", "reopen_ndr"].includes(code)),
-    url: trackingUrl({ ...order, status: stage, logistics, tracking_number: awb, carrier: partner,
-      customer_track_url: info?.customer_track_url || order.customer_track_url }),
+    url: trackingUrl({ ...order, status: stage, logistics, tracking_number: activeAwb, carrier: partner,
+      customer_track_url: matchedInfo?.customer_track_url || order.customer_track_url }),
   };
 }
