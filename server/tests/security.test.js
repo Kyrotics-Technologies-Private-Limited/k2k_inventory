@@ -689,6 +689,120 @@ describe('PHASE 2A: Advanced Authorization and Privilege Escalation Prevention T
     assert.equal((await request({ authorization })).status, 403);
   });
 
+  const shippingLabel = {
+    orderId: 'test-order', awb: 'SF12345', fileType: 'pdf',
+    labelUrl: 'https://storage.googleapis.com/labels/example.pdf?signature=mock',
+  };
+  const labelAdmin = { authorization: 'Bearer valid.admin.token' };
+  const requestLabel = (headers = labelAdmin, body = {}, orderId = 'test-order', query = '') => dispatch(app, {
+    method: 'POST', url: `/api/orders/${orderId}/shipping-label${query}`, headers, body,
+  });
+
+  it('restricts shipping labels to administrators and rejects caller-supplied shipment data', async t => {
+    const axios = require('axios');
+    const post = t.mock.method(axios, 'post', async () => ({ data: shippingLabel }));
+    for (const [headers, status] of [
+      [{}, 401], [{ authorization: 'Bearer invalid.token' }, 401],
+      [{ authorization: 'Bearer valid.customer.token' }, 403],
+    ]) {
+      const response = await requestLabel(headers);
+      assert.equal(response.status, status);
+      assert.equal(response.headers['cache-control'], 'private, no-store');
+    }
+    assert.equal((await requestLabel(labelAdmin, { awb: 'arbitrary' })).status, 400);
+    assert.equal((await requestLabel(labelAdmin, { labelUrl: 'https://evil.invalid' })).status, 400);
+    assert.equal((await requestLabel(labelAdmin, [])).status, 400);
+    assert.equal((await requestLabel(labelAdmin, {}, '%2F')).status, 400);
+    assert.equal((await requestLabel(labelAdmin, {}, '%2E%2E')).status, 400);
+    assert.equal((await requestLabel(labelAdmin, {}, 'test-order', '?awb=arbitrary')).status, 400);
+    assert.equal(post.mock.callCount(), 0);
+  });
+
+  it('delegates to the exact Storefront shipping-label endpoint and returns the documented flat response', async t => {
+    const axios = require('axios');
+    const post = t.mock.method(axios, 'post', async () => ({ data: { ...shippingLabel, private: 'redacted' } }));
+    const result = await requestLabel({ ...labelAdmin, 'x-forwarded-host': 'evil.invalid' });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, shippingLabel);
+    assert.equal(result.headers['cache-control'], 'private, no-store');
+    assert.equal(post.mock.callCount(), 1);
+    const [url, payload, config] = post.mock.calls[0].arguments;
+    assert.equal(new URL(url).pathname, '/api/orders/test-order/shipping-label');
+    assert.ok(!url.includes('evil.invalid'));
+    assert.deepEqual(payload, {});
+    assert.deepEqual(config.headers, { Authorization: labelAdmin.authorization, 'Content-Type': 'application/json' });
+    assert.equal(config.maxRedirects, 0);
+    assert.equal(config.timeout, 35000);
+    assert.equal(config.maxContentLength, 16384);
+  });
+
+  it('rejects mismatched orders, malformed AWBs and unsafe label URLs from Storefront', async t => {
+    const post = t.mock.method(require('axios'), 'post', async () => ({ data: shippingLabel }));
+    for (const invalid of [
+      null, { success: true, data: shippingLabel },
+      { ...shippingLabel, orderId: 'other-order' }, { ...shippingLabel, awb: '' },
+      { ...shippingLabel, awb: 'SF/123' }, { ...shippingLabel, fileType: 'prn' },
+      { ...shippingLabel, labelUrl: 'https://evil.invalid/labels/a.pdf' },
+      { ...shippingLabel, labelUrl: 'https://storage.googleapis.com.evil.invalid/labels/a.pdf' },
+      { ...shippingLabel, labelUrl: 'http://storage.googleapis.com/labels/a.pdf' },
+      { ...shippingLabel, labelUrl: 'https://user:pass@storage.googleapis.com/labels/a.pdf' },
+      { ...shippingLabel, labelUrl: 'https://storage.googleapis.com/labels/a.pdf#fragment' },
+      { ...shippingLabel, labelUrl: 'https://storage.googleapis.com/labels/' },
+    ]) {
+      post.mock.mockImplementation(async () => ({ data: invalid }));
+      const response = await requestLabel();
+      assert.equal(response.status, 502);
+      assert.equal(response.headers['cache-control'], 'private, no-store');
+      assert.equal(response.body.labelUrl, undefined);
+    }
+  });
+
+  it('maps every documented Storefront status, redacts upstream errors and does not retry', async t => {
+    const post = t.mock.method(require('axios'), 'post', async () => ({ data: shippingLabel }));
+    for (const [status, code] of [[400, 'INVALID_ORDER'], [401, 'AUTH_REQUIRED'], [403, 'ADMIN_REQUIRED'],
+      [404, 'ORDER_NOT_FOUND'], [409, 'NOT_ELIGIBLE'], [502, 'CARRIER_FAILURE'], [503, 'LABEL_UNAVAILABLE'], [504, 'CARRIER_TIMEOUT']]) {
+      const before = post.mock.callCount();
+      post.mock.mockImplementation(async () => { throw { response: { status, data: { message: 'private carrier details', labelUrl: shippingLabel.labelUrl } } }; });
+      const response = await requestLabel();
+      assert.equal(response.status, status);
+      assert.equal(response.body.code, code);
+      assert.equal(response.headers['cache-control'], 'private, no-store');
+      assert.doesNotMatch(JSON.stringify(response.body), /private carrier details|signature=mock/);
+      assert.equal(post.mock.callCount(), before + 1);
+    }
+    post.mock.mockImplementation(async () => { throw { response: { status: 404, data: 'route missing' } }; });
+    assert.equal((await requestLabel()).status, 503);
+    post.mock.mockImplementation(async () => { throw { response: { status: 302, headers: { location: 'https://evil.invalid' } } }; });
+    assert.equal((await requestLabel()).status, 503);
+    post.mock.mockImplementation(async () => { throw { code: 'ECONNABORTED' }; });
+    assert.equal((await requestLabel()).status, 504);
+    post.mock.mockImplementation(async () => { throw { code: 'ECONNREFUSED' }; });
+    assert.equal((await requestLabel()).status, 503);
+  });
+
+  it('uses the existing environment-isolated Storefront origins for shipping labels', async t => {
+    const post = t.mock.method(require('axios'), 'post', async () => ({ data: shippingLabel }));
+    const previousAppEnv = process.env.APP_ENV;
+    const previousService = process.env.K_SERVICE;
+    try {
+      for (const [env, service, origin] of [
+        ['testing', undefined, 'http://127.0.0.1:5567'],
+        ['testing', 'inventory-testing', 'https://k2k-storefront-api-42827689186.us-central1.run.app'],
+        ['production', 'inventory-production', 'https://univillage-backend-hdnhw5l6lq-uc.a.run.app'],
+      ]) {
+        process.env.APP_ENV = env;
+        if (service === undefined) delete process.env.K_SERVICE;
+        else process.env.K_SERVICE = service;
+        assert.equal((await requestLabel()).status, 200);
+        assert.equal(new URL(post.mock.calls.at(-1).arguments[0]).origin, origin);
+      }
+    } finally {
+      process.env.APP_ENV = previousAppEnv;
+      if (previousService === undefined) delete process.env.K_SERVICE;
+      else process.env.K_SERVICE = previousService;
+    }
+  });
+
   it('serves Inventory combos only to admins', async () => {
     const url = '/api/admin/combos';
     assert.equal((await dispatch(app, { url })).status, 401);

@@ -1,5 +1,7 @@
 //src/services/api/orderApi.ts
 import api from '../api/api';
+import { parseShippingLabel } from '../../utils/shippingLabel';
+import type { ShippingLabel } from '../../utils/shippingLabel';
 // import { getAuth } from 'firebase/auth';
 import type {
   Order,
@@ -30,6 +32,13 @@ async function fetchInvoicePdf(orderId: string): Promise<Blob> {
 }
 
 export const orderApi = {
+  generateShippingLabel: async (orderId: string, expectedAwb: string, signal?: AbortSignal): Promise<ShippingLabel> => {
+    // The AWB is used only for response matching, never sent to the backend.
+    // Avoid automatically falling back to a remote environment for this POST.
+    const config = { timeout: 45000, signal, skipRemoteFallback: true };
+    const { data } = await api.post<unknown>(`/orders/${encodeURIComponent(orderId)}/shipping-label`, {}, config);
+    return parseShippingLabel(data, orderId, expectedAwb);
+  },
   refreshTracking: async (orderId: string): Promise<TrackingInfo> => {
     const { data } = await api.post<TrackingInfo>(
       `/orders/${encodeURIComponent(orderId)}/track/refresh`, {}, { timeout: 20000 }
@@ -140,7 +149,10 @@ export const orderApi = {
     });
   },
 
-  updateOrderStatus: async (orderId: string, payload: UpdateOrderStatusPayload): Promise<{ awb?: string; existing?: boolean }> => {
+  updateOrderStatus: async (
+    orderId: string,
+    payload: UpdateOrderStatusPayload
+  ): Promise<{ awb?: string; existing?: boolean; estimated_delivery_date?: string | null; estimated_delivery_source?: string | null }> => {
     const response = await api.patch(`/orders/${orderId}/status`, payload);
     return response.data;
   },

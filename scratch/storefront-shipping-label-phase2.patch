@@ -1,0 +1,418 @@
+diff --git a/controllers/logisticsController.js b/controllers/logisticsController.js
+--- a/controllers/logisticsController.js
++++ b/controllers/logisticsController.js
+@@ -2,6 +2,7 @@
+ const { admin, db } = require('../firebase/firebase-config');
+ const shadowfaxService = require('../services/shadowfaxService');
+ const { createTrackingHandler } = require('../services/shipmentTracking');
++const { createLabelHandler } = require('../services/shippingLabel');
+ const { normalizeShadowfaxStatus } = require('../services/shipmentEvents');
+ const { restockOrderItems } = require('../services/orderService');
+ 
+@@ -21,6 +22,12 @@
+   const profile = (await db.collection('admin').doc(user.uid).get()).data();
+   return profile?.role === 'admin' || profile?.isAdmin === true;
+ }
++
++exports.generateShippingLabel = createLabelHandler({
++  db, isAuthorizedAdmin,
++  track: awb => shadowfaxService.trackForwardOrder(awb, { labelVerification: true }),
++  generate: (awb, clock) => shadowfaxService.generateForwardLabel(awb, clock),
++});
+ 
+ const RETURN_REVIEW_MESSAGE =
+   'Reverse pickup request unconfirmed. Check Shadowfax before retrying. No duplicate request was sent.';
+diff --git a/routes/logisticsRoutes.js b/routes/logisticsRoutes.js
+--- a/routes/logisticsRoutes.js
++++ b/routes/logisticsRoutes.js
+@@ -7,6 +7,10 @@
+ router.get('/serviceability', logisticsController.checkServiceability);
+ 
+ // Protected endpoints for orders
++router.post('/orders/:orderId/shipping-label', (_req, res, next) => {
++  res.setHeader('Cache-Control', 'private, no-store');
++  next();
++}, auth, logisticsController.generateShippingLabel);
+ router.post('/orders/:orderId/process-shipment', auth, logisticsController.dispatchOrder);
+ router.post('/orders/:orderId/dispatch', auth, logisticsController.dispatchOrder);
+ router.get('/orders/:orderId/track', auth, logisticsController.trackOrderShipment);
+diff --git a/services/shadowfaxService.js b/services/shadowfaxService.js
+--- a/services/shadowfaxService.js
++++ b/services/shadowfaxService.js
+@@ -16,6 +16,7 @@
+ const axios = require('axios');
+ const { eventOf } = require('./shipmentEvents');
+ const { parseAbsoluteDate } = require('./deliveryEstimateService');
++const { LabelError, mapCarrierError, labelMetadata } = require('./shippingLabel');
+ 
+ /**
+  * Whether the active Shadowfax environment is staging (non-production).
+@@ -393,7 +394,7 @@
+  * Tracks a forward order by AWB Number.
+  * @param {string} awbNumber
+  */
+-async function trackForwardOrder(awbNumber) {
++async function trackForwardOrder(awbNumber, { labelVerification = false } = {}) {
+   if (!awbNumber) {
+     throw new Error('AWB Number is required for tracking');
+   }
+@@ -405,7 +406,11 @@
+   }
+ 
+   try {
+-    const response = await client.get(`/v4/clients/orders/${encodeURIComponent(awbNumber)}/track/`, { timeout: 8000, shadowfaxMaxRetries: 0 });
++    if (labelVerification) assertLabelEnvironment();
++    const response = await client.get(`/v4/clients/orders/${encodeURIComponent(awbNumber)}/track/`, { timeout: 8000, shadowfaxMaxRetries: 0,
++      ...(labelVerification && { maxRedirects: 0, maxContentLength: 1024 * 1024 }) });
++    if (labelVerification && (response.status !== 200 || response.data?.message !== 'Success' || !response.data?.order_details))
++      throw new LabelError('INVALID_AWB');
+     const data = unwrapResponse(response);
+ 
+     const orderDetails = data.order_details || {};
+@@ -428,6 +433,7 @@
+       orderDetails,
+     };
+   } catch (err) {
++    if (labelVerification) throw mapCarrierError(err, true);
+     if (err.response?.data) {
+       unwrapResponse(err.response);
+     }
+@@ -660,6 +666,26 @@
+   }
+ }
+ 
++// Only the credential-owning service may call the official label endpoint.
++function assertLabelEnvironment() {
++  const production = process.env.APP_ENV === 'production';
++  const expected = production ? 'https://dale.shadowfax.in/api' : 'https://dale.staging.shadowfax.in/api';
++  if (getBaseUrl() !== expected || !getApiToken() ||
++      process.env.SHADOWFAX_ENV !== (production ? 'production' : 'staging')) throw new LabelError('LABEL_UNAVAILABLE');
++}
++
++async function generateForwardLabel(awb, clock = Date.now) {
++  assertLabelEnvironment();
++  if (typeof awb !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/.test(awb)) throw new LabelError('INVALID_AWB');
++  const startedAt = clock();
++  try {
++    const response = await createClient().post('/client/generate_label/', { awb_number: awb, file_type: 'pdf' },
++      { timeout: 20000, shadowfaxMaxRetries: 0, maxRedirects: 0, maxContentLength: 16384 });
++    if (response.status !== 200) throw new LabelError('LABEL_UNAVAILABLE');
++    return labelMetadata(response.data, startedAt, clock);
++  } catch (error) { throw mapCarrierError(error); }
++}
++
+ module.exports = {
+   DEFAULT_WAREHOUSE_CONFIG,
+   getWarehouseConfig,
+@@ -675,6 +701,7 @@
+   sendForwardOrder,
+   createForwardOrder,
+   trackForwardOrder,
++  generateForwardLabel,
+   cancelForwardOrder,
+   createReversePickup,
+   trackReversePickup,
+diff --git a/services/shippingLabel.js b/services/shippingLabel.js
+new file mode 100644
+--- /dev/null
++++ b/services/shippingLabel.js
+@@ -0,0 +1,130 @@
++const { awbOf, normalizeShadowfaxStatus, terminal, instant } = require('./shipmentEvents');
++
++const MAX_LINK_AGE = 47 * 60 * 60 * 1000;
++const validAwb = v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/.test(v);
++const code = v => typeof v === 'string' ? v.trim().toLowerCase().replace(/\s+/g, '_') : '';
++const errors = {
++  INVALID_ORDER: [400, 'Invalid order ID or request body.'],
++  ORDER_NOT_FOUND: [404, 'Order not found.'],
++  NOT_ELIGIBLE: [409, 'Shipment is not eligible for a shipping label.'],
++  NOT_BOOKED: [409, 'A confirmed Shadowfax shipment is required.'],
++  INVALID_AWB: [422, 'Shadowfax could not verify the shipment for this order.'],
++  UNSUPPORTED_SHIPMENT: [422, 'This shipment type does not support shipping labels.'],
++  CARRIER_REJECTED: [422, 'Shadowfax rejected the label request. Verify shipment eligibility.'],
++  LABEL_IN_PROGRESS: [409, 'A label request is already in progress.'],
++  LABEL_RATE_LIMIT: [429, 'Too many label requests. Try again later.'],
++  CARRIER_TIMEOUT: [504, 'Shadowfax did not respond in time. Try again later.'],
++  LABEL_UNAVAILABLE: [503, 'Shipping label temporarily unavailable.'],
++};
++
++class LabelError extends Error {
++  constructor(code) {
++    super(errors[code][1]);
++    this.code = code;
++    this.status = errors[code][0];
++  }
++}
++
++function mapCarrierError(error, tracking = false) {
++  if (error instanceof LabelError) return error;
++  const status = error.response?.status;
++  if (['ECONNABORTED', 'ETIMEDOUT'].includes(error.code) || [408, 504].includes(status)) return new LabelError('CARRIER_TIMEOUT');
++  if (status === 429) return new LabelError('LABEL_RATE_LIMIT');
++  if ([400, 404, 422].includes(status)) return new LabelError(tracking ? 'INVALID_AWB' : 'CARRIER_REJECTED');
++  return new LabelError('LABEL_UNAVAILABLE');
++}
++
++// Exact storage origin documented by the carrier. Never fetch links server-side.
++function validateLabelUrl(value) {
++  if (typeof value !== 'string' || !value.startsWith('https://') || value.length > 8192 || /[\s\x00-\x1f\x7f\\]/.test(value)) return false;
++  try {
++    const url = new URL(value);
++    return url.origin === 'https://storage.googleapis.com' && !url.username && !url.password &&
++      !url.hash && url.pathname.split('/').filter(Boolean).length >= 2;
++  } catch { return false; }
++}
++
++function labelMetadata(body, startedAt, clock = Date.now) {
++  if (body?.message !== 'Success') throw new LabelError('CARRIER_REJECTED');
++  const labelUrl = body.data?.label_url;
++  if (!validateLabelUrl(labelUrl)) throw new LabelError('LABEL_UNAVAILABLE');
++  const generated = clock();
++  // Conservative 47-hour bound from request start, not a verified timestamp.
++  let expiry = startedAt + MAX_LINK_AGE;
++  let expirySource = 'estimated';
++  if (body.data.expires_at != null) {
++    const explicit = instant(body.data.expires_at);
++    if (!explicit || Date.parse(explicit) <= generated) throw new LabelError('LABEL_UNAVAILABLE');
++    if (Date.parse(explicit) <= expiry) { expiry = Date.parse(explicit); expirySource = 'carrier'; }
++  }
++  if (expiry <= generated) throw new LabelError('LABEL_UNAVAILABLE');
++  return { labelUrl, generatedAt: new Date(generated).toISOString(), expiresAt: new Date(expiry).toISOString(), expirySource };
++}
++
++const unsupportedType = value => value != null && !['marketplace', 'warehouse', 'seller'].includes(code(value));
++
++function eligibleOrder(order, id) {
++  const logistics = order.logistics || {};
++  const awb = awbOf(order);
++  if (order.shipmentBooking?.state !== 'booked' ||
++      ![order.carrier, logistics.carrier].some(v => code(v) === 'shadowfax')) throw new LabelError('NOT_BOOKED');
++  if (!validAwb(awb) || (order.tracking_number && order.tracking_number !== awb) ||
++      (logistics.client_order_id && logistics.client_order_id !== id) ||
++      [order.carrier, logistics.carrier].some(v => v && code(v) !== 'shadowfax')) throw new LabelError('INVALID_AWB');
++  const stage = normalizeShadowfaxStatus(logistics.status);
++  if (code(order.status) !== 'processing' || terminal(order) || (stage && stage !== 'Processing') ||
++      logistics.picked_at || order.picked_at || order.shippedDate || order.outForDeliveryDate || order.deliveredDate ||
++      order.cancelledDate || order.returnedDate || order.returnLogistics?.awb_number) throw new LabelError('NOT_ELIGIBLE');
++  if (unsupportedType(logistics.order_type) || unsupportedType(logistics.pickup_type)) throw new LabelError('UNSUPPORTED_SHIPMENT');
++  return awb;
++}
++
++function verifyTracking(tracked, awb, order, id) {
++  const details = tracked?.orderDetails;
++  // Bind the authenticated carrier response to the exact Firestore order.
++  if (!details || details.awb_number !== awb || details.client_order_id !== id ||
++      (order.logistics?.shadowfax_order_id && details.id != null &&
++       String(details.id) !== String(order.logistics.shadowfax_order_id))) throw new LabelError('INVALID_AWB');
++  if (unsupportedType(details.order_type) || unsupportedType(details.pickup_details?.pickup_type)) throw new LabelError('UNSUPPORTED_SHIPMENT');
++  if (normalizeShadowfaxStatus(details.status) !== 'Processing' ||
++      (tracked.history || []).some(event => {
++        const stage = normalizeShadowfaxStatus(event.status_code);
++        return (stage && stage !== 'Processing') || code(event.status_code) === 'lost';
++      })) throw new LabelError('NOT_ELIGIBLE');
++  // Legacy bookings and the tracking schema may omit pickup type: the official
++  // label endpoint is the final eligibility authority for these records.
++}
++
++function createLabelHandler({ db, isAuthorizedAdmin, track, generate, clock = Date.now }) {
++  const pending = new Set();
++  return async function shippingLabel(req, res) {
++    res.setHeader('Cache-Control', 'private, no-store');
++    const fail = error => res.status(error.status).json({ success: false, code: error.code, message: error.message });
++    if (!req.user?.uid) return res.status(401).json({ success: false, message: 'Authentication required.' });
++    const id = req.params.orderId;
++    if (typeof id !== 'string' || !/^[^/\\\x00-\x1f\x7f]{1,256}$/.test(id) || id === '.' || id === '..' ||
++        (req.body !== undefined && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)))
++      return fail(new LabelError('INVALID_ORDER'));
++    try {
++      // Single business; verified project-wide admin role; isolated Firebase projects.
++      if (!(await isAuthorizedAdmin(req.user))) return res.status(403).json({ success: false, message: 'Administrator access required.' });
++      const doc = await db.collection('orders').doc(id).get();
++      if (!doc.exists) throw new LabelError('ORDER_NOT_FOUND');
++      const order = doc.data();
++      const awb = eligibleOrder(order, id);
++      if (pending.has(awb)) throw new LabelError('LABEL_IN_PROGRESS');
++      if (pending.size >= 20) throw new LabelError('LABEL_RATE_LIMIT');
++      pending.add(awb);
++      try {
++        let tracked;
++        try { tracked = await track(awb); } catch (error) { throw mapCarrierError(error, true); }
++        verifyTracking(tracked, awb, order, id);
++        // Read-only tracking, not the tracking HTTP handler that writes status.
++        const result = await generate(awb, clock);
++        return res.json({ success: true, data: { orderId: id, awbNumber: awb, fileType: 'pdf', ...result } });
++      } finally { pending.delete(awb); }
++    } catch (error) { return fail(mapCarrierError(error)); }
++  };
++}
++
++module.exports = { LabelError, mapCarrierError, labelMetadata, createLabelHandler };
+diff --git a/test/shippingLabel.test.js b/test/shippingLabel.test.js
+new file mode 100644
+--- /dev/null
++++ b/test/shippingLabel.test.js
+@@ -0,0 +1,152 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const axios = require('axios');
++const { createLabelHandler, labelMetadata } = require('../services/shippingLabel');
++const { generateForwardLabel, trackForwardOrder } = require('../services/shadowfaxService');
++
++const now = Date.parse('2026-12-17T10:00:00Z');
++const url = 'https://storage.googleapis.com/labels/test.pdf?signature=mock';
++const body = { message: 'Success', data: { label_url: url } };
++const order = { status: 'Processing', carrier: 'Shadowfax', tracking_number: 'SF123456',
++  shipmentBooking: { state: 'booked' }, logistics: { awb_number: 'SF123456', status: 'new', client_order_id: 'order1' } };
++const tracked = { orderDetails: { awb_number: 'SF123456', client_order_id: 'order1', status: 'new' }, history: [] };
++
++function setup(options = {}) {
++  let reads = 0, tracks = 0, generates = 0;
++  const handler = createLabelHandler({
++    db: { collection(name) { assert.equal(name, 'orders'); return { doc(id) { assert.equal(id, 'order1'); return { async get() {
++      reads++; return { exists: options.exists !== false, data: () => options.order || order };
++    } }; } }; } }, // no write APIs are provided
++    isAuthorizedAdmin: async user => user.isAdmin === true,
++    track: async awb => { tracks++; assert.equal(awb, 'SF123456'); return options.track ? options.track() : tracked; },
++    generate: async awb => { generates++; assert.equal(awb, 'SF123456'); return options.generate ? options.generate() : labelMetadata(body, now, () => now); },
++    clock: () => now,
++  });
++  async function run(overrides = {}) {
++    const result = { status: 200, headers: {} };
++    const res = { status(n) { result.status = n; return this; }, setHeader(k,v) { result.headers[k] = v; }, json(value) { result.body = value; return this; } };
++    await handler({ params: { orderId: 'order1' }, user: { uid: 'admin', isAdmin: true }, body: {}, ...overrides }, res);
++    assert.equal(result.headers['Cache-Control'], 'private, no-store');
++    return result;
++  }
++  return { run, counts: () => [reads, tracks, generates] };
++}
++
++test('eligible order: stored AWB, PDF, one read and zero writes or booking APIs', async () => {
++  const s = setup(); const r = await s.run();
++  assert.equal(r.status, 200); assert.deepEqual(s.counts(), [1,1,1]);
++  assert.deepEqual(r.body, { success: true, data: { orderId: 'order1', awbNumber: 'SF123456', fileType: 'pdf', labelUrl: url,
++    generatedAt: new Date(now).toISOString(), expiresAt: new Date(now + 47 * 3600000).toISOString(), expirySource: 'estimated' } });
++});
++
++for (const [name, options, request, status, expected] of [
++  ['anonymous', {}, { user: null }, 401],
++  ['customer, even if owner', {}, { user: { uid: 'customer' } }, 403],
++  ['caller AWB rejected', {}, { body: { awb: 'OTHER' } }, 400, 'INVALID_ORDER'],
++  ['invalid ID', {}, { params: { orderId: '..' } }, 400, 'INVALID_ORDER'],
++  ['missing order', { exists: false }, {}, 404, 'ORDER_NOT_FOUND'],
++  ['missing AWB', { order: { ...order, tracking_number: null, logistics: {} } }, {}, 422, 'INVALID_AWB'],
++  ['invalid AWB', { order: { ...order, tracking_number: '../bad', logistics: { awb_number: '../bad' } } }, {}, 422, 'INVALID_AWB'],
++  ['conflicting AWBs', { order: { ...order, tracking_number: 'OTHER' } }, {}, 422, 'INVALID_AWB'],
++  ['incomplete booking', { order: { ...order, shipmentBooking: { state: 'pending' } } }, {}, 409, 'NOT_BOOKED'],
++  ['placed', { order: { ...order, status: 'Placed' } }, {}, 409, 'NOT_ELIGIBLE'],
++  ['cancelled', { order: { ...order, status: 'Cancelled' } }, {}, 409, 'NOT_ELIGIBLE'],
++  ['lost', { order: { ...order, logistics: { ...order.logistics, status: 'lost' } } }, {}, 409, 'NOT_ELIGIBLE'],
++  ['picked milestone', { order: { ...order, shippedDate: '2026-12-17' } }, {}, 409, 'NOT_ELIGIBLE'],
++  ['delivered', { order: { ...order, status: 'Delivered' } }, {}, 409, 'NOT_ELIGIBLE'],
++  ['returning', { order: { ...order, status: 'Returning' } }, {}, 409, 'NOT_ELIGIBLE'],
++  ['unsupported local type', { order: { ...order, logistics: { ...order.logistics, order_type: 'hyperlocal' } } }, {}, 422, 'UNSUPPORTED_SHIPMENT'],
++  ['cross-order carrier ID', { track: () => ({ ...tracked, orderDetails: { ...tracked.orderDetails, client_order_id: 'other' } }) }, {}, 422, 'INVALID_AWB'],
++  ['cross-order carrier AWB', { track: () => ({ ...tracked, orderDetails: { ...tracked.orderDetails, awb_number: 'OTHER' } }) }, {}, 422, 'INVALID_AWB'],
++  ['stale local pre-pickup', { track: () => ({ ...tracked, orderDetails: { ...tracked.orderDetails, status: 'picked' } }) }, {}, 409, 'NOT_ELIGIBLE'],
++  ['carrier type', { track: () => ({ ...tracked, orderDetails: { ...tracked.orderDetails, order_type: 'reverse' } }) }, {}, 422, 'UNSUPPORTED_SHIPMENT'],
++  ['historical pickup', { track: () => ({ ...tracked, history: [{ status_code: 'picked' }] }) }, {}, 409, 'NOT_ELIGIBLE'],
++  ['unknown live status', { track: () => ({ ...tracked, orderDetails: { ...tracked.orderDetails, status: 'unknown' } }) }, {}, 409, 'NOT_ELIGIBLE'],
++]) test(name, async () => {
++  const s = setup(options); const r = await s.run(request);
++  assert.equal(r.status, status); if (expected) assert.equal(r.body.code, expected);
++  assert.equal(s.counts()[2], 0);
++});
++
++test('duplicate in-flight AWB is rejected and the lock releases', async () => {
++  let release, ready;
++  const started = new Promise(resolve => { ready = resolve; });
++  const gate = new Promise(resolve => { release = resolve; });
++  const s = setup({ generate: async () => { ready(); await gate; return labelMetadata(body, now, () => now); } });
++  const first = s.run(); await started;
++  assert.equal((await s.run()).body.code, 'LABEL_IN_PROGRESS'); release();
++  assert.equal((await first).status, 200); assert.equal((await s.run()).status, 200);
++});
++
++function configure(t, production) {
++  const values = { APP_ENV: production ? 'production' : 'testing', SHADOWFAX_ENV: production ? 'production' : 'staging',
++    SHADOWFAX_BASE_URL: production ? 'https://dale.shadowfax.in/api' : 'https://dale.staging.shadowfax.in/api', SHADOWFAX_API_TOKEN: 'mock-only' };
++  const previous = Object.fromEntries(Object.keys(values).map(k => [k,process.env[k]]));
++  Object.assign(process.env, values); t.after(() => { for (const [k,v] of Object.entries(previous)) if (v === undefined) delete process.env[k]; else process.env[k]=v; });
++}
++
++function mockClient(t, fn, method = 'post') {
++  t.mock.method(axios, 'create', options => ({ interceptors: { request: { use() {} }, response: { use() {} } },
++    [method]: (...args) => fn(options, ...args) }));
++}
++for (const production of [false, true]) test(`exact ${production ? 'production' : 'staging'} endpoint and existing token auth`, async t => {
++  configure(t, production); let calls = 0;
++  mockClient(t, (options, path, payload, config) => {
++    calls++; assert.equal(options.baseURL, production ? 'https://dale.shadowfax.in/api/' : 'https://dale.staging.shadowfax.in/api/');
++    assert.equal(options.headers.Authorization, 'Token mock-only'); assert.equal(path, '/client/generate_label/');
++    assert.deepEqual(payload, { awb_number: 'SF123456', file_type: 'pdf' }); assert.equal(config.shadowfaxMaxRetries, 0); assert.equal(config.maxRedirects, 0);
++    return { status: 200, data: body };
++  });
++  assert.equal((await generateForwardLabel('SF123456', () => now)).labelUrl, url); assert.equal(calls, 1);
++});
++
++test('mismatched environment is rejected before any request', async t => {
++  configure(t, false); process.env.SHADOWFAX_BASE_URL = 'https://dale.shadowfax.in/api';
++  mockClient(t, () => assert.fail('network call'));
++  await assert.rejects(generateForwardLabel('SF123456'), { code: 'LABEL_UNAVAILABLE' });
++});
++
++for (const [name, response, expected] of [
++  ['HTTP 200 failure', { status: 200, data: { message: 'Failure', errors: 'private' } }, 'CARRIER_REJECTED'],
++  ['missing label', { status: 200, data: { message: 'Success', data: {} } }, 'LABEL_UNAVAILABLE'],
++  ...['http://storage.googleapis.com/a/b', 'https://evil.example/a/b', 'https://storage.googleapis.com.evil.example/a/b', 'https://u:p@storage.googleapis.com/a/b', 'https://storage.googleapis.com/a', 'javascript:alert(1)'].map(v => ['unsafe origin '+v, { status: 200, data: { message: 'Success', data: { label_url: v } } }, 'LABEL_UNAVAILABLE']),
++]) test(name, async t => {
++  configure(t, false); mockClient(t, () => response);
++  await assert.rejects(generateForwardLabel('SF123456'), { code: expected });
++});
++
++for (const [name, err, expected] of [
++  ['invalid AWB', { response: { status: 400 } }, 'CARRIER_REJECTED'],
++  ['carrier authentication', { response: { status: 401, data: { token: 'secret' } } }, 'LABEL_UNAVAILABLE'],
++  ['timeout', { code: 'ECONNABORTED' }, 'CARRIER_TIMEOUT'],
++  ['rate limit', { response: { status: 429 } }, 'LABEL_RATE_LIMIT'],
++  ['server failure', { response: { status: 500 } }, 'LABEL_UNAVAILABLE'],
++]) test(name, async t => {
++  configure(t, false); let calls = 0; mockClient(t, () => { calls++; throw err; });
++  await assert.rejects(generateForwardLabel('SF123456'), { code: expected }); assert.equal(calls, 1);
++});
++
++test('explicit earlier expiry is preserved; already expired is rejected', () => {
++  const expiry = new Date(now + 3600000).toISOString();
++  assert.equal(labelMetadata({ ...body, data: { ...body.data, expires_at: expiry } }, now, () => now).expirySource, 'carrier');
++  assert.throws(() => labelMetadata({ ...body, data: { ...body.data, expires_at: new Date(now-1).toISOString() } }, now, () => now), { code: 'LABEL_UNAVAILABLE' });
++});
++
++test('strict tracking verifies envelope without following redirects or making writes', async t => {
++  configure(t, false); mockClient(t, (_options, path, config) => {
++    assert.equal(path, '/v4/clients/orders/SF123456/track/'); assert.equal(config.maxRedirects, 0);
++    return { status: 200, data: { message: 'Success', order_details: tracked.orderDetails, tracking_details: [] } };
++  }, 'get');
++  assert.deepEqual((await trackForwardOrder('SF123456', { labelVerification: true })).orderDetails, tracked.orderDetails);
++});
++
++test('existing tracking still returns the carrier delivery promise and history', async t => {
++  configure(t, false); mockClient(t, (_options, _path, config) => {
++    assert.equal(config.shadowfaxMaxRetries, 0);
++    return { status: 200, data: { message: 'Success', order_details: { ...tracked.orderDetails,
++      promised_delivery_date: '2026-12-18T20:00:00Z' }, tracking_details: [{ awb_number: 'SF123456', status_id: 'picked', created: '2026-12-17T10:00:00Z' }] } };
++  }, 'get');
++  const result = await trackForwardOrder('SF123456');
++  assert.equal(result.estimated_delivery_date, '2026-12-19');
++  assert.equal(result.history[0].status_code, 'picked');
++});
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -5,7 +5,7 @@
+   "main": "index.js",
+   "scripts": {
+     "start": "node index.js",
+-    "test": "node --test test/customerIdentity.test.js test/orderPricing.test.js test/pricingParity.test.js test/gstAlignment.test.js test/auditScript.test.js test/metaCapi.test.js test/outboxMonitoring.test.js test/membershipPhase1A.test.js test/shadowfaxForwardBooking.test.js",
++    "test": "node --test test/customerIdentity.test.js test/orderPricing.test.js test/pricingParity.test.js test/gstAlignment.test.js test/auditScript.test.js test/metaCapi.test.js test/outboxMonitoring.test.js test/membershipPhase1A.test.js test/shadowfaxForwardBooking.test.js test/shippingLabel.test.js",
+ 
+     "audit:gst": "node scripts/audit_gst_phase3.js",
+     "dev": "nodemon index.js",
