@@ -83,7 +83,7 @@ describe("Admin delivery and tracking", () => {
   });
   it.each(["pending", "review", "rejected", "booked"] as const)("handles %s without an AWB", state => {
     const order = { ...base, shipmentBooking: { state } };
-    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order, onUpdate: vi.fn() }));
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order }));
     expect(html).toContain(({ pending: "Booking pending", review: "Check Shadowfax 360",
       rejected: "Booking rejected", booked: "Booked" })[state]);
     expect(html).not.toContain("Refresh Tracking");
@@ -125,7 +125,7 @@ describe("Admin delivery and tracking", () => {
   });
 
   it.each(["delivered", "cancelled", "returned", "return requested", "lost"] as const)("stops forward estimates for %s", status => {
-    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: { ...booked, status }, onUpdate: vi.fn() }));
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: { ...booked, status } }));
     expect(html).not.toContain("Refresh Tracking");
     expect(html).not.toContain(BOOKED_EDD_UNAVAILABLE);
     expect(html).not.toContain("Expected Delivery Date");
@@ -137,8 +137,8 @@ describe("Admin delivery and tracking", () => {
     expect(trackingUrl(linked, "production")).toBe(url);
     expect(trackingUrl(linked, "testing")).toBe(SHADOWFAX_TRACKING_PORTAL);
     vi.stubEnv("MODE", "production");
-    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: linked, onUpdate: vi.fn() }));
-    expect(html).toContain('aria-label="Refresh Tracking"');
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: linked }));
+    expect(html).not.toContain('aria-label="Refresh Tracking"');
     expect(html).toContain("Track Order");
     expect(html).toContain(`href="${url}"`);
     expect(html).toContain('target="_blank"');
@@ -160,7 +160,7 @@ describe("Admin delivery and tracking", () => {
     expect(trackingUrl(base, "production")).toBeNull();
     expect(trackingUrl({ ...booked, logistics: { ...booked.logistics, status: "cancelled_by_customer" } }, "production")).toBeNull();
     vi.stubEnv("MODE", "production");
-    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked, onUpdate: vi.fn() }));
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked }));
     expect(html).toContain(`href="${SHADOWFAX_TRACKING_PORTAL}"`);
     expect(html).toContain("Copy the AWB to track on Shadowfax.");
   });
@@ -206,7 +206,7 @@ describe("Admin delivery and tracking", () => {
     expect(cancelledHistoryHtml).not.toContain("Track Order");
   });
 
-  it("keeps Refresh Tracking enabled for returning shipments while hiding forward estimates", () => {
+  it("keeps tracking details visible for returning shipments while hiding forward estimates", () => {
     const returningOrder: Order = {
       ...booked,
       status: "returning",
@@ -217,8 +217,8 @@ describe("Admin delivery and tracking", () => {
     expect(view.terminal).toBe(false);
     expect(view.expected).toBeNull();
 
-    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: returningOrder, onUpdate: vi.fn() }));
-    expect(html).toContain("Refresh Tracking");
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: returningOrder }));
+    expect(html).not.toContain("Refresh Tracking");
     expect(html).toContain("Shadowfax staging");
     expect(html).toContain("Track Order");
     expect(html).toContain(SHADOWFAX_TRACKING_PORTAL);
@@ -255,7 +255,7 @@ describe("Admin delivery and tracking", () => {
       estimated_delivery_date: "2026-12-21",
       estimated_delivery_source: "shadowfax_booking",
     };
-    const bookedHtml = renderToStaticMarkup(createElement(DeliveryTracking, { order: processingBooked, onUpdate: vi.fn() }));
+    const bookedHtml = renderToStaticMarkup(createElement(DeliveryTracking, { order: processingBooked }));
     expect(bookedHtml).toContain("Expected Delivery Date");
     expect(bookedHtml).toContain("Monday, 21 December 2026");
     expect(bookedHtml).not.toContain("Preliminary");
@@ -313,7 +313,7 @@ describe("Admin delivery and tracking", () => {
     expect(deliveredView.expected).toBeNull();
     expect(deliveredView.actualDelivery).toBe("Monday, 21 December 2026");
     expect(deliveredView.expectedLabel).toBe("Actual Delivery Date");
-    const deliveredHtml = renderToStaticMarkup(createElement(DeliveryTracking, { order: deliveredOrder, onUpdate: vi.fn() }));
+    const deliveredHtml = renderToStaticMarkup(createElement(DeliveryTracking, { order: deliveredOrder }));
     expect(deliveredHtml).toContain("Actual Delivery Date");
     expect(deliveredHtml).toContain("Monday, 21 December 2026");
     expect(deliveredHtml).not.toContain("Expected Delivery Date");

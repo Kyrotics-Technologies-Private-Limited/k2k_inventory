@@ -1,14 +1,13 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import type { Order } from "../../types/order";
-import { deliveryCityFor } from "../../utils/deliveryCity";
-import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
-import { trackingUrl } from "../../utils/shipment";
-import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
-import { FiTruck } from "react-icons/fi";
+import { OrderListStatus, canStartProcessing, statusLabel } from "../../components/admin/OrderListStatus";
+import { OrderShippingLabelAction } from "../../components/admin/OrderShippingLabelAction";
+import { shipmentView } from "../../utils/shipment";
+import { milestoneDate, isShadowfaxManaged } from "../../utils/orderProgress";
 import { toast } from "react-toastify";
-import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader } from "react-icons/fi";
+import { FiEye, FiSearch, FiCalendar, FiPrinter, FiLoader } from "react-icons/fi";
 import { auth } from "../../services/firebase/firebase";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -50,29 +49,21 @@ const ORDER_STATUSES = [
 ] as const;
 
 // Helper functions for date and time formatting
-const formatDate = (timestamp: any) => {
-  if (!timestamp) return "-";
-  try {
-    let date;
-    // Handle Firestore Timestamp
-    if (timestamp?.seconds) {
-      date = new Date(timestamp.seconds * 1000);
-    } else {
-      // Handle ISO string or number
-      date = new Date(timestamp);
-    }
+const placedDateFormat = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric",
+});
+const formatDate = (timestamp: unknown) => {
+  const date = milestoneDate(timestamp);
+  return date ? placedDateFormat.format(date).replace(/ /g, "-") : "-";
+};
 
-    if (isNaN(date.getTime())) return "-";
-
-    const day = String(date.getDate()).padStart(2, "0");
-    const month = date.toLocaleString("default", { month: "short" });
-    const year = date.getFullYear();
-
-    return `${day}-${month}-${year}`;
-  } catch (error) {
-    console.error("Error formatting date:", error);
-    return "-";
-  }
+const placedDate = (order: Order) => order.createdAt ?? order.created_at ?? order.placedDate;
+const expectedDelivery = (order: Order) => {
+  const view = shipmentView(order);
+  return {
+    value: view.expectedPending ? "Awaiting update" : view.expected?.replace(/^[^,]+, /, "") || "—",
+    preliminary: view.isPreliminary,
+  };
 };
 
 const formatDateForDatePicker = (timestamp: any) => {
@@ -114,16 +105,15 @@ const AdminOrdersPage: React.FC = () => {
   const [endDate, setEndDate] = useState<Date | null>(null);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
-  const [selectedStatus, setSelectedStatus] = useState<Order['status'] | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const fetchSequence = useRef(0);
+  const inFlight = useRef(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [revenueFilter, setRevenueFilter] = useState<boolean>(false);
   const [page, setPage] = useState(0);
   const [showAllOrders, setShowAllOrders] = useState(false);
   const ordersPerPage = 50;
-
-  useEffect(() => {
-    void fetchOrders();
-  }, []);
 
   // Handle URL parameters for status filtering, revenue filtering, and date range
   useEffect(() => {
@@ -155,25 +145,61 @@ const AdminOrdersPage: React.FC = () => {
     }
   }, [searchParams]);
 
-  const fetchOrders = async () => {
+  const fetchOrders = useCallback(async (silent = false, force = false) => {
+    if (inFlight.current && !force) return;
     if (!auth.currentUser) {
-      setError("Authentication required");
+      if (!silent) {
+        setError("Authentication required");
+        setLoading(false);
+      }
       return;
     }
-
+    const seq = ++fetchSequence.current;
+    inFlight.current = true;
     try {
-      setLoading(true);
-      setError(null);
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
       const data = await orderApi.getAllOrdersForAdmin();
+      if (seq !== fetchSequence.current) return;
       setOrders(data);
+      setRefreshFailed(false);
     } catch (err: any) {
-      console.error("Error fetching admin orders:", err);
-      setError(err.message || "Failed to fetch orders");
-      toast.error(err.message || "Failed to fetch orders");
+      if (seq !== fetchSequence.current) return;
+      if (silent) setRefreshFailed(true);
+      else {
+        setError(err.message || "Failed to fetch orders");
+        toast.error(err.message || "Failed to fetch orders");
+      }
     } finally {
-      setLoading(false);
+      if (seq === fetchSequence.current) {
+        inFlight.current = false;
+        setLoading(false);
+      }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    void fetchOrders(false, true);
+    return () => { fetchSequence.current++; inFlight.current = false; };
+  }, [fetchOrders]);
+
+  // Read persisted webhook updates, not the carrier API, and only poll when
+  // an active shipment is displayed in a visible tab.
+  const hasActiveShipments = orders.some(order => isShadowfaxManaged(order) &&
+    ["placed", "processing", "shipped", "out for delivery", "returning"].includes(order.status));
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible" && !savingRef.current) void fetchOrders(true);
+    };
+    document.addEventListener("visibilitychange", refresh);
+    const timer = hasActiveShipments ? window.setInterval(refresh, 60000) : undefined;
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [fetchOrders, hasActiveShipments]);
 
   const [printingId, setPrintingId] = useState<string | null>(null);
   const handlePrint = async (id: string) => {
@@ -187,40 +213,27 @@ const AdminOrdersPage: React.FC = () => {
     }
   };
 
-  const [deliveryCity, setDeliveryCity] = useState("");
-  const [savingStatus, setSavingStatus] = useState(false);
-  const handleStatusUpdate = async (
-    orderId: string,
-    status: Order["status"]
-  ) => {
+  const handleStatusUpdate = async (orderId: string, city: string) => {
     const order = orders.find(item => item.id === orderId);
-    if (!order || !canManuallySetStatus(order, status)) {
-      toast.error(order ? SHADOWFAX_MANAGED_MESSAGE : "Order not found");
-      return;
-    }
+    if (savingRef.current || refreshFailed || !order || !canStartProcessing(order) || !city.trim()) return;
+    savingRef.current = true;
+    setSavingId(orderId);
+    // Discard any background read started before the booking.
+    fetchSequence.current++;
+    inFlight.current = false;
     try {
-      setSavingStatus(true);
       const booking = await orderApi.updateOrderStatus(orderId, {
-        status, deliveryCity: status === "processing" ? deliveryCity.trim() : undefined,
+        status: "processing", deliveryCity: city.trim(),
       });
-      await fetchOrders();
-      
-      // Show specific message for cancellation and refresh inventory
-      if (booking?.awb) {
-        toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
-      } else if (status.toLowerCase() === 'cancelled') {
-        toast.success("Order cancelled successfully. Inventory has been restocked.");
-        // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
-      } else {
-        toast.success("Order status updated successfully");
-      }
-      
-      setEditingOrderId(null);
+      toast.success(booking?.awb ? "Shadowfax pickup booked" : "Order status updated");
     } catch (err: any) {
-      console.error("Failed to update order status:", err);
       toast.error(err.response?.data?.message || err.message || "Failed to update order status");
     } finally {
-      setSavingStatus(false);
+      // Re-read even on failure: an uncertain carrier response may be saved as
+      // pending/review, and must never enable an unsafe repeat booking.
+      await fetchOrders(true, true);
+      savingRef.current = false;
+      setSavingId(null);
     }
   };
 
@@ -241,7 +254,7 @@ const AdminOrdersPage: React.FC = () => {
 
       let dateMatch = true;
       if (startMs !== null || endMs !== null) {
-        const orderDate = formatDateForDatePicker(order.created_at);
+        const orderDate = formatDateForDatePicker(placedDate(order));
         if (!orderDate) {
           dateMatch = false;
         } else {
@@ -291,7 +304,8 @@ const AdminOrdersPage: React.FC = () => {
         "Payment Method": order.payment_method,
         "Shipping Method": order.shipping_method,
         Status: order.status,
-        "Order Date": formatDate(order.created_at),
+        "Order Date": formatDate(placedDate(order)),
+        EDD: expectedDelivery(order).value,
       };
 
       // Dynamically add item columns
@@ -363,7 +377,7 @@ const AdminOrdersPage: React.FC = () => {
             </div>
           </div>
           <button
-            onClick={fetchOrders}
+            onClick={() => void fetchOrders()}
             className="mt-4 px-4 py-2 bg-red-100 text-red-700 rounded hover:bg-red-200"
           >
             Try Again
@@ -413,7 +427,7 @@ const AdminOrdersPage: React.FC = () => {
                 <option value="all">All</option>
                 {ORDER_STATUSES.map((status) => (
                   <option key={status} value={status}>
-                    {status.charAt(0).toUpperCase() + status.slice(1)}
+                    {statusLabel(status)}
                   </option>
                 ))}
               </select>
@@ -508,6 +522,14 @@ const AdminOrdersPage: React.FC = () => {
         </div>
       </div>
 
+      {refreshFailed && (
+        <div role="status" className="flex items-center gap-3 rounded bg-amber-50 p-3 text-sm text-amber-800">
+          Could not refresh orders. Showing saved information.
+          <button type="button" onClick={() => void fetchOrders(true, true)} disabled={savingId !== null}
+            className="font-semibold underline">Retry</button>
+        </div>
+      )}
+
       {/* Orders Table */}
       {filteredOrders.length === 0 ? (
         <div className="bg-white p-8 rounded-lg shadow-sm text-center">
@@ -571,153 +593,70 @@ const AdminOrdersPage: React.FC = () => {
           <table className="min-w-full divide-y divide-gray-200">
             <thead>
               <tr>
-                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Order Number
                 </th>
-                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   User
                 </th>
-                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Date
                 </th>
-                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th title="Estimated Delivery Date" className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                  EDD
+                </th>
+                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Status
                 </th>
-                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Total
                 </th>
-                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Actions
                 </th>
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-gray-100">
               {visibleOrders.map((order) => {
-                const trackUrl = trackingUrl(order);
+                const delivery = expectedDelivery(order);
                 return (
                 <tr
                   key={order.id}
                   className="hover:bg-gray-50 transition-colors duration-150"
                 >
-                  <td className="px-6 py-4 whitespace-nowrap">
+                  <td className="px-4 py-4 whitespace-nowrap">
                     <button
                       onClick={() => viewDetails(order.id)}
                       className="text-sm font-medium text-blue-600 hover:text-blue-800 hover cursor-pointer transition-colors duration-150"
                     >
                       {order.orderNumber || order.id}
                     </button>
-                    <ShipmentSummary order={order} />
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
+                  <td className="px-4 py-4 whitespace-nowrap">
                     <div className="text-sm text-gray-900">
                       {order.username || "Profile unavailable"}
                     </div>
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
+                  <td className="px-4 py-4 whitespace-nowrap">
                     <div className="text-sm text-gray-900">
-                      {formatDate(order.created_at)}
+                      {formatDate(placedDate(order))}
                     </div>
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
-  {editingOrderId === order.id ? (
-    (() => {
-      // Build allowed statuses based on current order.status
-      let availableStatuses: Order['status'][] = [];
-      switch (order.status) {
-        case "placed":
-          availableStatuses = ["processing", "cancelled"];
-          break;
-        case "processing":
-          availableStatuses = ["shipped", "cancelled"];
-          break;
-        case "shipped":
-          availableStatuses = ["out for delivery", "delivered", "returned", "cancelled"];
-          break;
-        case "out for delivery":
-          availableStatuses = ["delivered", "returned", "cancelled"];
-          break;
-        case "returning":
-        case "return requested":
-          availableStatuses = ["returned"];
-          break;
-        case "delivered":
-        case "cancelled":
-        case "returned":
-          availableStatuses = [];
-          break;
-      }
+                  <td className="px-4 py-4 whitespace-nowrap text-sm">
+                    <span className={delivery.value === "Awaiting update" || delivery.value === "—" ? "text-gray-500" : "text-gray-900"}>
+                      {delivery.value}
+                    </span>
+                    {delivery.preliminary && <span className="block text-xs text-gray-500">Preliminary</span>}
+                  </td>
+                  <td className="px-4 py-4 whitespace-nowrap">
+                    <OrderListStatus order={order} saving={savingId === order.id}
+                      disabled={savingId !== null || refreshFailed} onProcess={handleStatusUpdate} />
+                  </td>
 
-      // Ensure the current status is present in the option list (so select value always matches an option)
-      const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
-
-      const currentValue = selectedStatus ?? order.status;
-      const needsCity = order.status === "placed" && !order.address?.city?.trim()
-        && !order.tracking_number && !order.logistics?.awb_number;
-
-      return (
-        <div className="flex flex-col gap-1">
-        {needsCity && (
-          <input aria-label="Delivery city for Shadowfax" placeholder="Delivery city"
-            className="border rounded px-2 py-1 text-sm w-44" value={deliveryCity}
-            maxLength={50} disabled={savingStatus} onChange={e => setDeliveryCity(e.target.value)} />
-        )}
-        <select
-          disabled={savingStatus}
-          value={currentValue}
-          onChange={async (e) => {
-            const newStatus = e.target.value as Order['status'];
-            setSelectedStatus(newStatus);
-
-            // Immediately update the status (if desired). handleStatusUpdate will fetch orders & clear edit mode.
-            await handleStatusUpdate(order.id, newStatus);
-            // handleStatusUpdate already calls setEditingOrderId(null) when done.
-            setSelectedStatus(null);
-          }}
-          className="border rounded px-2 py-1 text-sm"
-          autoFocus
-        >
-          {options.map((s) => (
-            <option key={s} value={s} disabled={!canManuallySetStatus(order, s) || (s === "processing" && needsCity && !deliveryCity.trim())}>
-              {s === "processing" && order.status === "placed" ? "Processing · Book Shadowfax" : s.charAt(0).toUpperCase() + s.slice(1)}
-            </option>
-          ))}
-        </select>
-        {needsCity && !deliveryCity.trim() && <span className="text-xs text-gray-500">Enter city to book pickup</span>}
-        {isShadowfaxManaged(order) && <span className="max-w-52 whitespace-normal text-xs text-gray-500">{SHADOWFAX_MANAGED_MESSAGE}</span>}
-        </div>
-      );
-    })()
-  ) : (
-    <span
-      className={`px-2 py-1 inline-flex text-xs leading-5 font-semibold rounded-full 
-        ${
-          order.status === "cancelled"
-            ? "bg-red-100 text-red-800"
-            : order.status === "delivered"
-            ? "bg-green-100 text-green-800"
-            : order.status === "returned"
-            ? "bg-yellow-100 text-yellow-800"
-            : order.status === "processing"
-            ? "bg-purple-100 text-purple-800"
-            : order.status === "shipped"
-            ? "bg-indigo-100 text-indigo-800"
-            : order.status === "out for delivery"
-            ? "bg-sky-100 text-sky-800"
-            : order.status === "returning" || order.status === "return requested"
-            ? "bg-amber-100 text-amber-800"
-            : "bg-gray-100 text-gray-800"
-        }`}
-    >
-      {order.status.charAt(0).toUpperCase() + order.status.slice(1)}
-    </span>
-  )}
-</td>
-
-
-                  <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                  <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-500">
                     ₹{order.total_amount.toFixed(2)}
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                  <td className="px-4 py-4 whitespace-nowrap text-sm font-medium">
                     <div className="flex items-center gap-1">
                       <OrderAction
                         label="View Order"
@@ -727,16 +666,6 @@ const AdminOrdersPage: React.FC = () => {
                       >
                         <FiEye />
                       </OrderAction>
-                      {trackUrl && (
-                        <OrderAction
-                          label="Track Order"
-                          orderId={order.orderNumber || order.id}
-                          onClick={() => window.open(trackUrl, "_blank", "noopener,noreferrer")}
-                          className="text-blue-600 hover:bg-blue-50"
-                        >
-                          <FiTruck />
-                        </OrderAction>
-                      )}
                       {canDownloadInvoice(order.status) && (
                         <OrderAction
                           label={printingId === order.id ? "Preparing…" : "Print Invoice"}
@@ -748,22 +677,7 @@ const AdminOrdersPage: React.FC = () => {
                           {printingId === order.id ? <FiLoader className="animate-spin" /> : <FiPrinter />}
                         </OrderAction>
                       )}
-                      {order.status !== "delivered" && order.status !== "cancelled" && order.status !== "returned" && (
-                        <OrderAction
-                          label={editingOrderId === order.id ? "Cancel Edit" : "Update Status"}
-                          disabled={savingStatus}
-                          orderId={order.orderNumber || order.id}
-                          onClick={() => {
-                            const editing = editingOrderId === order.id;
-                            setDeliveryCity(deliveryCityFor(order));
-                            setEditingOrderId(editing ? null : order.id);
-                            setSelectedStatus(editing ? null : order.status);
-                          }}
-                          className="text-blue-600 hover:bg-blue-50"
-                        >
-                          {editingOrderId === order.id ? <FiX /> : <FiEdit2 />}
-                        </OrderAction>
-                      )}
+                      <OrderShippingLabelAction order={order} disabled={refreshFailed || savingId !== null} />
                     </div>
                   </td>
                 </tr>

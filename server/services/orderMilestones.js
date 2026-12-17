@@ -24,6 +24,12 @@ function isCarrierStage(status) {
   return CARRIER_STAGES.includes(String(status).toLowerCase());
 }
 
+function requiresShadowfaxForwardUpdates(order = {}) {
+  return isShadowfaxManaged(order) ||
+    (![order.carrier, order.logistics?.carrier].some(value => typeof value === 'string' && value.trim()) &&
+      !order.tracking_number && !order.logistics?.awb_number);
+}
+
 // Only carrier-confirmed terminal return scans establish physical return.
 // A return request, lost parcel, or an in-transit return is not stock received.
 function carrierReturnConfirmed(order) {
@@ -81,4 +87,4 @@ function serializeMilestones(record) {
   return result;
 }
 
-module.exports = { isShadowfaxManaged, isCarrierStage, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate };
+module.exports = { isShadowfaxManaged, isCarrierStage, requiresShadowfaxForwardUpdates, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate };

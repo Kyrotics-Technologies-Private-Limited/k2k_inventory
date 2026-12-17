@@ -25,7 +25,17 @@ export function isShadowfaxManaged(order: Shipment): boolean {
   });
 }
 
-export function canManuallySetStatus(order: Shipment, status: OrderStatus): boolean {
+// New unbooked online orders must not bypass the Processing/booking step.
+// Preserve the existing legacy path for orders with independent courier metadata.
+export function requiresShadowfaxForwardUpdates(order: Shipment): boolean {
+  return isShadowfaxManaged(order) ||
+    (!order.carrier?.trim() && !order.logistics?.carrier?.trim() &&
+      !order.tracking_number && !order.logistics?.awb_number);
+}
+
+export function canManuallySetStatus(order: Shipment & { status?: OrderStatus }, status: OrderStatus): boolean {
+  if (status === "processing" && order.status && !["placed", "processing"].includes(order.status)) return false;
+  if (CARRIER_STAGES.includes(status) && requiresShadowfaxForwardUpdates(order)) return false;
   if (!isShadowfaxManaged(order)) return true;
   const carrierStatus = String(order.logistics?.status || '').toLowerCase();
   const booking = order.shipmentBooking?.state;

@@ -2,6 +2,7 @@
 import api from '../api/api';
 import { parseShippingLabel } from '../../utils/shippingLabel';
 import type { ShippingLabel } from '../../utils/shippingLabel';
+import { printPdf } from '../../utils/printPdf';
 // import { getAuth } from 'firebase/auth';
 import type {
   Order,
@@ -107,40 +108,7 @@ export const orderApi = {
   },
 
   printInvoice: async (orderId: string): Promise<void> => {
-    const url = URL.createObjectURL(await fetchInvoicePdf(orderId));
-    const frame = document.createElement("iframe");
-    frame.title = "Invoice print preview";
-    frame.style.cssText = "position:fixed;left:-9999px;width:1px;height:1px;border:0";
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        window.clearTimeout(timer);
-        frame.remove();
-        URL.revokeObjectURL(url);
-      };
-      const fail = () => {
-        cleanup();
-        reject(new Error("Unable to open invoice for printing"));
-      };
-      let timer = window.setTimeout(fail, 30000);
-      frame.onerror = fail;
-      frame.onload = () => {
-        const viewer = frame.contentWindow;
-        if (!viewer) return fail();
-        window.clearTimeout(timer);
-        // Some browser PDF viewers do not dispatch afterprint.
-        timer = window.setTimeout(cleanup, 120000);
-        try {
-          viewer.addEventListener("afterprint", cleanup, { once: true });
-          viewer.focus();
-          viewer.print();
-          resolve();
-        } catch {
-          fail();
-        }
-      };
-      frame.src = url;
-      document.body.appendChild(frame);
-    });
+    await printPdf(await fetchInvoicePdf(orderId), "Invoice print preview");
   },
 
   updateOrderStatus: async (

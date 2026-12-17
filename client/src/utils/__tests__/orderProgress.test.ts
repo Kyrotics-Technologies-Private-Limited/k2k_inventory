@@ -24,6 +24,37 @@ const fixture = (overrides: Partial<TrackingInfo> = {}): TrackingInfo => ({
 });
 
 describe("Five-stage Inventory progress", () => {
+  it.each([["processing", 25], ["shipped", 50], ["out for delivery", 75]] as const)(
+    "shows a verified delivery estimate inside the %s progress card without changing progress", (status, percent) => {
+      const order: Order = { ...booked, status, estimated_delivery_date: "2027-01-12",
+        estimated_delivery_source: "shadowfax_tracking", logistics: { ...booked.logistics,
+          status: status === "processing" ? "new" : status === "shipped" ? "picked" : "ofd" } };
+      const html = renderToStaticMarkup(createElement(OrderProgress, { order }));
+      expect(html).toContain("Expected Delivery Date");
+      expect(html).toContain("Tuesday, 12 January 2027");
+      expect(html).toContain(`aria-valuenow="${percent}"`);
+    },
+  );
+
+  it("shows a pending message for booked legacy orders without a verified estimate", () => {
+    const order = { ...booked, estimated_delivery_date: "2027-01-12", estimated_delivery_source: "configured_fallback" };
+    const html = renderToStaticMarkup(createElement(OrderProgress, { order }));
+    expect(html).toContain("Delivery date will be updated soon");
+    expect(html).not.toContain("Tuesday, 12 January 2027");
+    expect(html).toContain('aria-valuenow="25"');
+  });
+
+  it("replaces the expected date with a verified actual delivery date once delivered", () => {
+    const order: Order = { ...booked, status: "delivered", deliveredDate: delivered,
+      estimated_delivery_date: "2027-01-12", estimated_delivery_source: "shadowfax_booking",
+      logistics: { ...booked.logistics, status: "delivered", milestone_sources: { deliveredDate: "shadowfax" } } };
+    const html = renderToStaticMarkup(createElement(OrderProgress, { order }));
+    expect(html).toContain("Actual Delivery Date");
+    expect(html).toContain("Monday, 11 January 2027");
+    expect(html).not.toContain("Tuesday, 12 January 2027");
+    expect(html).toContain('aria-valuenow="100"');
+  });
+
   it.each([
     ["placed", 0], ["processing", 25], ["shipped", 50], ["out for delivery", 75], ["delivered", 100],
   ] as const)("maps %s to %s percent", (status, percent) => {
