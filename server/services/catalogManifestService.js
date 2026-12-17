@@ -1,4 +1,5 @@
 const { db } = require('../firebase/firebase-config');
+const { createRequestDocumentReader } = require('./requestDocumentReader');
 
 const CATEGORIES = 'categories';
 const PRODUCTS = 'products';
@@ -82,13 +83,14 @@ async function getFeaturedProductsForCategory(categoryId, disabledCategoryIds) {
     .orderBy('sortOrder')
     .get();
 
+  const featuredDocs = membershipSnap.docs.filter(memDoc => memDoc.data().isFeatured);
+  const productReader = createRequestDocumentReader(db.collection(PRODUCTS));
+  await productReader.prime(featuredDocs.map(doc => doc.id));
+
   const featured = [];
-
-  for (const memDoc of membershipSnap.docs) {
+  for (const memDoc of featuredDocs) {
     const membership = memDoc.data();
-    if (!membership.isFeatured) continue;
-
-    const productSnap = await db.collection(PRODUCTS).doc(memDoc.id).get();
+    const productSnap = await productReader.get(memDoc.id);
     if (!productSnap.exists) continue;
 
     const product = productSnap.data();

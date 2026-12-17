@@ -1,9 +1,9 @@
-import React, {  useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { Product, ProductStatus } from "../../types";
 import { productApi } from "../../services/api/productApi";
 import { categoryApi, type Category } from "../../services/api/categoryApi";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { fetchDashboardStats, type outOfStockVariants } from "../../services/api/dashApi";
+import type { outOfStockVariants } from "../../services/api/dashApi";
 // import { Dialog, Transition } from "@headlessui/react";
 import {
   CheckIcon,
@@ -47,7 +47,6 @@ const AdminProductPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [products, setProducts] = useState<Product[]>([]);
-  const [filteredProducts, setFilteredProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [outOfStockVariants, setOutOfStockVariants] = useState<outOfStockVariants[]>([]);
 
@@ -88,15 +87,11 @@ const AdminProductPage: React.FC = () => {
     const fetchData = async () => {
       try {
         setLoading(true);
-        const [fetchedProducts, dashboardStats] = await Promise.all([
-          productApi.getAllProducts(),
-          fetchDashboardStats(),
-        ]);
+        const { products: fetchedProducts, outOfStockVariants } = await productApi.getCatalogWithStockAlerts();
 
         const sorted = sortProductsByRank(fetchedProducts);
         setProducts(sorted);
-        setFilteredProducts(sorted);
-        setOutOfStockVariants(dashboardStats.outOfStockVariants || []);
+        setOutOfStockVariants(outOfStockVariants || []);
       } catch (e) {
         setError("Failed to fetch data. Please try again.");
         console.error("Fetch error:", e);
@@ -116,9 +111,9 @@ const AdminProductPage: React.FC = () => {
   }, [searchParams, outOfStockVariants, navigate]);
 
   // Client-side Product filter
-  useEffect(() => {
+  const filteredProducts = useMemo(() => {
     if (searchTerm.trim() === "") {
-      setFilteredProducts(products);
+      return products;
     } else {
       const lowerSearch = searchTerm.toLowerCase();
       const filtered = products.filter(
@@ -129,7 +124,7 @@ const AdminProductPage: React.FC = () => {
           (product.origin && product.origin.toLowerCase().includes(lowerSearch)) ||
           (product.sku && product.sku.toLowerCase().includes(lowerSearch))
       );
-      setFilteredProducts(filtered);
+      return filtered;
     }
   }, [searchTerm, products]);
 

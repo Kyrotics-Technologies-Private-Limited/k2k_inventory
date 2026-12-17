@@ -1,7 +1,6 @@
 const express = require('express');
 const router = express.Router();
 const {
-  createOrder,
   getAllOrders,
   getOrderById,
   cancelOrder,
@@ -15,19 +14,24 @@ const {
 
 const firebaseAuth = require('../middleware/firebaseAuth');
 const requireAdmin = require('../middleware/requireAdmin');
+const { refreshTracking } = require('../services/processingShipment');
 
 // All order routes require authentication
 router.use(firebaseAuth);
 
 // Admin routes - strictly restricted to administrators
 router.get('/', requireAdmin, getAllOrdersForAdmin);
+// Register the specific customer route before the parameterized admin route.
+router.get('/my-orders', getAllOrders);
 router.get('/:orderId/invoice', requireAdmin, getOrGenerateInvoice);
 router.get('/:orderId', requireAdmin, adminGetOrderById);
 router.patch('/:orderId/status', requireAdmin, adminUpdateOrderStatus);
+router.post('/:orderId/track/refresh', requireAdmin, refreshTracking);
 
 // User routes - authenticated customer operations
-router.post('/create', createOrder);
-router.get('/my-orders', getAllOrders);
+// Checkout and payment authority belong to the Storefront. Retire the legacy
+// customer write route rather than allowing caller-supplied payment totals.
+router.post('/create', (_req, res) => res.status(410).json({ message: 'Place orders through the UniVillage Storefront.' }));
 router.put('/:orderId/cancel', cancelOrder);
 router.put('/:orderId', updateOrder);
 router.get('/:orderId/track', trackOrder);

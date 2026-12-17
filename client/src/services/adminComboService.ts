@@ -1,16 +1,6 @@
-import { db } from "./firebase/firebase";
 import api from "./api/api";
-import {
-  collection,
-  doc,
-  getDocs,
-  setDoc,
-  deleteDoc,
-  query,
-  orderBy,
-  updateDoc,
-  serverTimestamp,
-} from "firebase/firestore";
+import { productApi } from "./api/productApi";
+import variantApi from "./api/variantApi";
 
 export interface ComboItemInput {
   productId: string;
@@ -76,8 +66,8 @@ export interface ProductSnapshot {
   variants?: { id: string; weight: string; price: number }[];
 }
 
-const COMBOS_COLLECTION = "combos";
-const PRODUCTS_COLLECTION = "products";
+// const COMBOS_COLLECTION = "combos";
+// const PRODUCTS_COLLECTION = "products";
 
 /**
  * Fetch all combos through the Inventory admin API
@@ -132,133 +122,61 @@ export async function getAllCombos(): Promise<ComboDocument[]> {
  * Search active products for constituent item picker
  */
 export async function getProductsForPicker(): Promise<ProductSnapshot[]> {
-  const productsRef = collection(db, PRODUCTS_COLLECTION);
-  const snapshot = await getDocs(productsRef);
-  
-  // For each product, also query its variants subcollection if variants aren't embedded
-  const products = await Promise.all(
-    snapshot.docs.map(async (d) => {
-      const data = d.data();
-      let variants = Array.isArray(data.variants) ? data.variants : [];
+  const [products, allVariants] = await Promise.all([
+    productApi.getAllProducts(),
+    variantApi.getVariants(),
+  ]);
 
-      if (variants.length === 0) {
-        try {
-          const variantsRef = collection(db, PRODUCTS_COLLECTION, d.id, "variants");
-          const variantsSnap = await getDocs(variantsRef);
-          variants = variantsSnap.docs.map((vDoc) => {
-            const vData = vDoc.data();
-            return {
-              id: vDoc.id,
-              weight: vData.weight || "Standard",
-              price: typeof vData.price === "number" ? vData.price : 0,
-            };
-          });
-        } catch (e) {
-          console.warn(`Failed to fetch subcollection variants for product ${d.id}`, e);
-        }
-      }
+  const variantsByProduct = new Map<string, { id: string; weight: string; price: number }[]>();
+  for (const v of allVariants) {
+    if (!v.productId) continue;
+    const list = variantsByProduct.get(v.productId) || [];
+    list.push({
+      id: v.id,
+      weight: v.weight || "Standard",
+      price: typeof v.price === "number" ? v.price : 0,
+    });
+    variantsByProduct.set(v.productId, list);
+  }
 
-      return {
-        id: d.id,
-        name: data.name || "Product",
-        isSample: Boolean(data.isSample),
-        variants,
-      };
-    })
-  );
-
-  return products;
+  return products.map((p) => {
+    const embeddedVariants = Array.isArray((p as any).variants) ? (p as any).variants : [];
+    const fetchedVariants = variantsByProduct.get(p.id) || [];
+    return {
+      id: p.id,
+      name: p.name || "Product",
+      isSample: Boolean(p.isSample),
+      variants: embeddedVariants.length > 0 ? embeddedVariants : fetchedVariants,
+    };
+  });
 }
 
 /**
- * Create a new Combo document in Firestore
+ * Create a new Combo document via admin API
  */
 export async function createCombo(input: ComboInput): Promise<string> {
-  const combosRef = collection(db, COMBOS_COLLECTION);
-  const newComboRef = doc(combosRef);
-  const comboId = newComboRef.id;
-
-  const comboData: Record<string, any> = {
-    title: input.name,
-    name: input.name,
-    slug: input.slug,
-    description: input.description || "",
-    shortDescription: input.shortDescription || "",
-    images: input.images,
-    comboPrice: Number(input.pricing.comboPrice) || 0,
-    kpMemberPrice: input.pricing.kpMemberPrice ? Number(input.pricing.kpMemberPrice) : null,
-    originalTotalPrice: Number(input.pricing.originalTotalPrice) || 0,
-    pricing: {
-      comboPrice: Number(input.pricing.comboPrice) || 0,
-      kpMemberPrice: input.pricing.kpMemberPrice ? Number(input.pricing.kpMemberPrice) : null,
-      originalTotalPrice: Number(input.pricing.originalTotalPrice) || 0,
-      savingsAmount: Number(input.pricing.savingsAmount) || 0,
-      gstPercentage: Number(input.pricing.gstPercentage) || 5,
-    },
-    items: input.items || [],
-    status: input.status || "active",
-    categoryIds: input.categoryIds || ["combo-packs"],
-    isBestseller: Boolean(input.isBestseller),
-    isSample: Boolean(input.isSample),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  if ((input as any).origin) comboData.origin = (input as any).origin;
-  if ((input as any).sku) comboData.sku = (input as any).sku;
-  if ((input as any).warehouseName) comboData.warehouseName = (input as any).warehouseName;
-  if ((input as any).rank !== undefined && (input as any).rank !== null) comboData.rank = (input as any).rank;
-  if ((input as any).badges && (input as any).badges.length > 0) comboData.badges = (input as any).badges;
-  if ((input as any).healthBadges && (input as any).healthBadges.length > 0) comboData.healthBadges = (input as any).healthBadges;
-
-  await setDoc(newComboRef, comboData);
-
-  return comboId;
+  const { data } = await api.post<{ id: string }>("/admin/combos", input);
+  return data.id;
 }
 
 /** Update combo details and composition. */
 export async function updateCombo(comboId: string, input: Partial<ComboInput>): Promise<void> {
-  await updateDoc(doc(db, COMBOS_COLLECTION, comboId), {
-    ...input,
-    ...(input.name ? { title: input.name } : {}),
-    ...(input.pricing?.comboPrice !== undefined ? { comboPrice: input.pricing.comboPrice } : {}),
-    ...(input.pricing?.kpMemberPrice !== undefined ? { kpMemberPrice: input.pricing.kpMemberPrice } : {}),
-    ...(input.pricing?.originalTotalPrice !== undefined ? { originalTotalPrice: input.pricing.originalTotalPrice } : {}),
-    updatedAt: serverTimestamp(),
-  });
+  await api.put(`/admin/combos/${encodeURIComponent(comboId)}`, input);
 }
 
 /**
  * Fetch stock history audit log for a combo
  */
 export async function getComboStockHistory(comboId: string): Promise<StockHistoryEntry[]> {
-  const historyRef = collection(db, COMBOS_COLLECTION, comboId, "stockHistory");
-  const q = query(historyRef, orderBy("timestamp", "desc"));
-  const snapshot = await getDocs(q);
-
-  return snapshot.docs.map((docSnap) => {
-    const d = docSnap.data();
-    let ts = d.timestamp;
-    if (ts && typeof ts.toDate === "function") {
-      ts = ts.toDate().toISOString();
-    } else {
-      ts = new Date().toISOString();
-    }
-    return {
-      id: docSnap.id,
-      changeType: d.changeType || "manual_adjustment",
-      previousStock: d.previousStock ?? 0,
-      changeQuantity: d.changeQuantity ?? 0,
-      newStock: d.newStock ?? 0,
-      referenceId: d.referenceId || "",
-      timestamp: String(ts),
-    };
-  });
+  const { data } = await api.get<StockHistoryEntry[]>(
+    `/admin/combos/${encodeURIComponent(comboId)}/stock-history`
+  );
+  return data;
 }
 
 /**
  * Delete a Combo document
  */
 export async function deleteCombo(comboId: string): Promise<void> {
-  await deleteDoc(doc(db, COMBOS_COLLECTION, comboId));
+  await api.delete(`/admin/combos/${encodeURIComponent(comboId)}`);
 }

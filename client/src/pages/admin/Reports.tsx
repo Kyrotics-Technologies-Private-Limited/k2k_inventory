@@ -2,12 +2,13 @@ import React, { useState, useEffect } from "react";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
 import { ArrowDownTrayIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
-import * as XLSX from "xlsx";
-import { saveAs } from "file-saver";
 import api from "../../services/api/api";
+import { orderApi } from "../../services/api/orderApi";
+import { toast } from "react-toastify";
 
 interface InvoiceData {
   orderId: string;
+  orderNumber?: string;
   customerName: string;
   invoiceNumber: string;
   invoiceDate: string;
@@ -33,7 +34,6 @@ interface InvoiceData {
   igst: number;
   cessRate: number;
   invoiceValue: number;
-  invoiceUrl?: string | null;
   itemIndex: number;
 }
 
@@ -42,28 +42,42 @@ const fmt = (n: number) => `\u20B9${n.toFixed(2)}`;
 const Reports: React.FC = () => {
   const [invoices, setInvoices] = useState<InvoiceData[]>([]);
   const [loading, setLoading] = useState(true);
-  const [startDate, setStartDate] = useState("2025-09-01");
-  const [endDate, setEndDate] = useState(new Date().toISOString().split("T")[0]);
+  const [startDate, setStartDate] = useState(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    return d.toISOString().split("T")[0];
+  });
+  const [endDate, setEndDate] = useState(() => new Date().toISOString().split("T")[0]);
 
   useEffect(() => {
-    fetchInvoiceData();
+    const controller = new AbortController();
+    fetchInvoiceData(controller.signal);
+    return () => controller.abort();
   }, [startDate, endDate]);
 
-  const fetchInvoiceData = async () => {
+  const fetchInvoiceData = async (signal?: AbortSignal) => {
     try {
       setLoading(true);
       const response = await api.get("/admin/reports/invoices", {
         params: { startDate, endDate },
+        signal,
       });
-      setInvoices(response.data);
-    } catch (error) {
+      if (!signal?.aborted) {
+        setInvoices(response.data);
+      }
+    } catch (error: any) {
+      if (error?.name === "CanceledError" || error?.code === "ERR_CANCELED") {
+        return;
+      }
       console.error("Error fetching invoice data:", error);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   };
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (invoices.length === 0) {
       alert("No data to export");
       return;
@@ -78,7 +92,7 @@ const Reports: React.FC = () => {
         [periodText],
         [""],
         [
-          "Order ID",
+          "Order Number",
           "Invoice Number",
           "Invoice Date",
           "Customer Name",
@@ -98,7 +112,7 @@ const Reports: React.FC = () => {
       ];
 
       const dataRows = invoices.map((invoice) => [
-        invoice.orderId || "",
+        invoice.orderNumber || invoice.orderId || "",
         invoice.invoiceNumber || "",
         invoice.invoiceDate ? new Date(invoice.invoiceDate).toLocaleDateString() : "-",
         invoice.customerName || "",
@@ -124,7 +138,8 @@ const Reports: React.FC = () => {
 
       const allData = [...headerData, ...dataRows];
 
-      const worksheet = XLSX.utils.aoa_to_sheet(allData);
+      const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
+    const worksheet = XLSX.utils.aoa_to_sheet(allData);
       if (worksheet["A1"]) worksheet["A1"].s = { font: { bold: true, sz: 16 } };
       if (worksheet["A2"]) worksheet["A2"].s = { font: { bold: true, sz: 12 } };
 
@@ -209,7 +224,7 @@ const Reports: React.FC = () => {
             <table className="min-w-full divide-y divide-gray-200">
               <thead className="bg-green-100">
                 <tr>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Order ID</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Order Number</th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Invoice No</th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Invoice Date</th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Customer</th>
@@ -233,7 +248,7 @@ const Reports: React.FC = () => {
                     key={`${invoice.orderId}-${invoice.itemIndex}`}
                     className={`hover:bg-gray-50 ${invoice.gstMissing ? "bg-amber-50" : ""}`}
                   >
-                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{invoice.orderId}</td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{invoice.orderNumber || invoice.orderId}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{invoice.invoiceNumber}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                       {invoice.invoiceDate ? new Date(invoice.invoiceDate).toLocaleDateString() : "-"}
@@ -266,18 +281,14 @@ const Reports: React.FC = () => {
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{fmt(invoice.sgst)}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{invoice.place}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                      {invoice.invoiceUrl ? (
-                        <a
-                          href={invoice.invoiceUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-green-600 hover:text-green-900"
-                        >
-                          Download
-                        </a>
-                      ) : (
-                        <span className="text-gray-400">N/A</span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => orderApi.downloadInvoiceFile(invoice.orderId, invoice.orderNumber)
+                          .catch(() => toast.error("Could not download the invoice PDF"))}
+                        className="cursor-pointer text-green-600 hover:text-green-900"
+                      >
+                        Download
+                      </button>
                     </td>
                   </tr>
                 ))}

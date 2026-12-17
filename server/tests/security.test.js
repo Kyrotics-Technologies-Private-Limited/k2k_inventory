@@ -667,6 +667,28 @@ describe('PHASE 2A: Advanced Authorization and Privilege Escalation Prevention T
     assert.match(res.body.error, /Administrator privileges required/);
   });
 
+  it('restricts shipment refresh to admins and forwards only their bearer token', async t => {
+    const axios = require('axios');
+    const get = t.mock.method(axios, 'get', async () => ({ data: { tracking_number: 'MOCK' } }));
+    const request = headers => dispatch(app, {
+      method: 'POST', url: '/api/orders/test-order/track/refresh', headers,
+    });
+    assert.equal((await request({})).status, 401);
+    assert.equal((await request({ authorization: 'Bearer valid.customer.token' })).status, 403);
+    assert.equal(get.mock.callCount(), 0);
+    const authorization = 'Bearer valid.admin.token';
+    const result = await request({ authorization, 'x-forwarded-host': 'example.invalid' });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.tracking_number, 'MOCK');
+    const [url, options] = get.mock.calls[0].arguments;
+    assert.equal(new URL(url).pathname, '/api/logistics/orders/test-order/track');
+    assert.ok(!url.includes('example.invalid'));
+    assert.deepEqual(options.headers, { Authorization: authorization });
+    assert.equal(options.maxRedirects, 0);
+    get.mock.mockImplementation(async () => { throw { response: { status: 403 } }; });
+    assert.equal((await request({ authorization })).status, 403);
+  });
+
   it('serves Inventory combos only to admins', async () => {
     const url = '/api/admin/combos';
     assert.equal((await dispatch(app, { url })).status, 401);

@@ -1,6 +1,10 @@
 const { account, ownerId, profilesForOrders, verifiedPhones } = require('../services/customerIdentity');
+const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const admin = require('firebase-admin');
-const PDFDocument = require('pdfkit');
+const { generateInvoicePdf, formatInvoiceNumber } = require('../services/invoicePdf');
+const { availableOrderNumber } = require('../services/orderNumber');
+const { processOrder, bookingPending, refreshTracking } = require('../services/processingShipment');
+const { isShadowfaxManaged, isCarrierStage, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
 const { bucket, auth } = require('../firebase/firebase-config');
 const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
@@ -41,8 +45,11 @@ exports.createOrder = async (req, res) => {
     const placed = await db.runTransaction(async transaction => {
       const profile = (await transaction.get(usersCollection.doc(userId))).data();
       if (account(profile, req.user.claims?.phone_number).profileStatus !== 'complete') return false;
+      const number = await availableOrderNumber(db, transaction);
       const inventory = await deductOrderStock(transaction, docRef, items, userId);
+      transaction.set(number, { orderId: docRef.id });
       transaction.create(docRef, {
+        orderNumber: number.id,
         userId,
         address_id: address_id ?? null,
         total_amount,
@@ -54,12 +61,12 @@ exports.createOrder = async (req, res) => {
         createdAt: getTimestamp(),
         updatedAt: getTimestamp(),
       });
-      return true;
+      return number.id;
     });
     if (!placed) return res.status(400).json({
       code: 'profile_incomplete', message: 'Save your name and verify your account phone before continuing.',
     });
-    res.status(201).json({ message: 'Order placed successfully.', orderId: docRef.id });
+    res.status(201).json({ message: 'Order placed successfully.', orderId: docRef.id, orderNumber: placed });
   } catch (error) {
     if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
     res.status(500).json({ message: 'Failed to place order.', error: error.message });
@@ -77,7 +84,8 @@ exports.getAllOrders = async (req, res) => {
       return {
         id: doc.id,
         ...data,
-        created_at: toISO(data.createdAt),
+        ...serializeMilestones(data),
+        created_at: serializeDate(data.createdAt ?? data.created_at),
         updated_at: toISO(data.updatedAt),
         status: data.status ? data.status.toLowerCase() : undefined
       };
@@ -105,7 +113,10 @@ exports.cancelOrder = async (req, res) => {
       const order = doc.data();
       const status = order.status?.toLowerCase();
       if (status === 'cancelled') return;
-      if (status === 'delivered' || status === 'returned') {
+      if (hasActiveShipment(order) || (order.payment_id || order.transaction_id || String(order.payment_status || '').toLowerCase() === 'paid')) {
+        throw new StockError('Contact support to cancel an active shipment.', 409);
+      }
+      if (!['placed', 'processing'].includes(status)) {
         throw new StockError(`Order cannot be cancelled. Current status: ${order.status}`);
       }
       const review = !order.restocked && await restoreOrderStock(transaction, docRef, order, userId);
@@ -132,23 +143,20 @@ exports.updateOrder = async (req, res) => {
     const { address_id, payment_method } = req.body;
 
     const docRef = ordersCollection.doc(orderId);
-    const doc = await docRef.get();
-
-    if (!doc.exists || doc.data().userId !== userId) {
-      return res.status(404).json({ message: 'Order not found or unauthorized.' });
-    }
-
-    const updates = {
-      updatedAt: getTimestamp()
-    };
-
-    if (address_id) updates.address_id = address_id;
-    if (payment_method) updates.payment_method = payment_method;
-
-    await docRef.update(updates);
+    await db.runTransaction(async transaction => {
+      const doc = await transaction.get(docRef);
+      if (!doc.exists || doc.data().userId !== userId) throw new StockError('Order not found or unauthorized.', 404);
+      const order = doc.data();
+      if (String(order.status || '').toLowerCase() !== 'placed' || hasActiveShipment(order) || order.payment_id || order.transaction_id || String(order.payment_status || '').toLowerCase() === 'paid') {
+        throw new StockError('Order details cannot be changed after payment or shipment booking.', 409);
+      }
+      // This service does not own checkout address validation or payment selection.
+      if (address_id !== undefined || payment_method !== undefined) throw new StockError('Contact support to change checkout details.', 409);
+    });
 
     res.status(200).json({ message: 'Order updated successfully.' });
   } catch (error) {
+    if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
     res.status(500).json({ message: 'Failed to update order.', error: error.message });
   }
 };
@@ -165,8 +173,7 @@ exports.trackOrder = async (req, res) => {
       return res.status(404).json({ message: 'Order not found or unauthorized.' });
     }
 
-    const status = doc.data().status;
-    res.status(200).json({ orderId: doc.id, status });
+    return refreshTracking(req, res);
   } catch (error) {
     res.status(500).json({ message: 'Failed to track order.', error: error.message });
   }
@@ -191,7 +198,8 @@ exports.getAllOrdersForAdmin = async (req, res) => {
         userId,
         username: customerName,
         customerName,
-        created_at: toISO(data.createdAt),
+        ...serializeMilestones(data),
+        created_at: serializeDate(data.createdAt ?? data.created_at),
         updated_at: toISO(data.updatedAt),
         status: data.status ? data.status.toLowerCase() : undefined
       };
@@ -212,22 +220,44 @@ exports.adminUpdateOrderStatus = async (req, res) => {
     const { status } = req.body;
 
     const orderRef = ordersCollection.doc(orderId);
-    if (typeof status !== 'string' || !['placed', 'processing', 'shipped', 'delivered', 'cancelled', 'returned'].includes(status.toLowerCase())) {
+    if (typeof status !== 'string' || !['placed', 'processing', 'shipped', 'out for delivery', 'delivered', 'cancelled', 'returned'].includes(status.toLowerCase())) {
       throw new StockError('Invalid order status.');
     }
     const nextStatus = status.toLowerCase();
-    const timestampField = `${nextStatus}Date`;
+    if (nextStatus === 'processing') {
+      const snapshot = await orderRef.get();
+      if (!snapshot.exists) throw new StockError('Order not found', 404);
+      if (!['placed', 'processing'].includes(String(snapshot.data().status || '').toLowerCase())) {
+        throw new StockError('Only Placed or Processing orders can be booked.', 409);
+      }
+      return processOrder(req, res);
+    }
+    const timestampField = nextStatus === 'out for delivery' ? 'outForDeliveryDate' : `${nextStatus}Date`;
     await db.runTransaction(async transaction => {
       const orderDoc = await transaction.get(orderRef);
       if (!orderDoc.exists) throw new StockError('Order not found', 404);
       const order = orderDoc.data();
       const previous = order.status?.toLowerCase();
+      const managed = isShadowfaxManaged(order);
+      if (managed && isCarrierStage(nextStatus)) {
+        throw new StockError(SHADOWFAX_MANAGED_MESSAGE, 409);
+      }
+      if (previous === nextStatus) return;
+      if (bookingPending(order)) {
+        throw new StockError('Check the pending booking in Shadowfax 360 before changing status.', 409);
+      }
+      if (managed && nextStatus === 'placed') throw new StockError('A managed shipment cannot be moved back to Placed.', 409);
+      if (managed && nextStatus === 'cancelled' && hasActiveShipment(order) && !carrierCancellationConfirmed(order)) {
+        throw new StockError('Cancel the shipment in Shadowfax first.', 409);
+      }
+      if (managed && nextStatus === 'returned' && !carrierReturnConfirmed(order)) {
+        throw new StockError('Wait for the carrier to confirm the goods have been returned before restoring stock.', 409);
+      }
       const finalStatuses = ['cancelled', 'returned'];
       const restock = finalStatuses.includes(nextStatus);
-      if (finalStatuses.includes(previous) && !restock) {
+      if (finalStatuses.includes(previous) || previous === 'lost') {
         throw new StockError('A cancelled or returned order cannot be reopened.', 409);
       }
-      if (previous === nextStatus && restock) return;
 
       const update = { status, updatedAt: getTimestamp(), [timestampField]: getTimestamp() };
       if (restock && !order.restocked && !finalStatuses.includes(previous)) {
@@ -248,172 +278,8 @@ if (status.toLowerCase() === 'delivered') {
     const updatedDoc = await orderRef.get();
     const updatedOrder = { id: updatedDoc.id, ...updatedDoc.data() };
     
-    console.log('Order data retrieved:', updatedOrder.id);
-
-    // Generate invoice PDF in memory using PDFKit
-    const doc = new PDFDocument({ size: 'A4', margin: 50 });
-    const chunks = [];
-    doc.on('data', (data) => chunks.push(data));
-    const pdfDone = new Promise((resolve) => doc.on('end', resolve));
-
-    // Generate unique invoice number
-    const invoiceNumber = `K2K-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${updatedOrder.id.slice(-6)}`;
-    const deliveredDate = updatedOrder.deliveredDate?.toDate?.() || new Date();
-    const invoiceDate = deliveredDate.toLocaleDateString('en-GB');
-
-    console.log('PDF instance created, invoice number:', invoiceNumber);
-
-    // Helper function to get GST rates for variants
-    const getVariantGstRates = (items) => {
-      const variantGst = {};
-      if (Array.isArray(items)) {
-        items.forEach(item => {
-          const variantId = item.variantId || item.variant_id;
-          variantGst[variantId] = item.gstPercentage || 5; // Default to 5% if not specified
-        });
-      }
-      return variantGst;
-    };
-
-    // Calculate shipping fee
-    const calculatedShipping = updatedOrder.shipping_fee || 0;
-    const items = Array.isArray(updatedOrder.items) ? updatedOrder.items : [];
-    const variantGst = getVariantGstRates(items);
-
-    console.log('Items count:', items.length);
-
-    // ===== HEADER =====
-    doc.fontSize(18).text("KISHAN2KITCHEN", { align: "center" });
-    doc.moveDown(0.3);
-    doc.fontSize(9).text("Webel Bhavan, Monibhandar Premises, 7th Floor, Block - EP & GP,", { align: "center" });
-    doc.text("Salt Lake, Sector - V, Kolkata - 700091, West Bengal", { align: "center" });
-    doc.text("GSTIN: 19AAKCC1645G1ZM   FSSAI: 12822999000310", { align: "center" });
-    doc.moveDown(1);
-
-    // ===== TITLE =====
-    doc.fontSize(12).text("TAX INVOICE / BILL OF SUPPLY", { align: "center" });
-    doc.moveDown(1);
-
-    console.log('Header added');
-
-    // ===== INVOICE DETAILS =====
-    doc.fontSize(10);
-    doc.text(`Invoice No.: ${invoiceNumber}`);
-    doc.text(`Order No.: ${updatedOrder.id}`);
-    doc.text(`Date: ${invoiceDate}`);
-    doc.text(`Place Of Supply: WEST BENGAL`);
-    doc.moveDown(1);
-
-    console.log('Invoice details added');
-
-    // ===== Get customer and address information safely =====
-    let customerName = "Customer";
-    let billingAddress = "-";
-    let shippingAddress = "-";
-
-    // Try to get customer name from various possible fields
-    if (updatedOrder.customerName) {
-      customerName = updatedOrder.customerName;
-    } else if (updatedOrder.username) {
-      customerName = updatedOrder.username;
-    }
-
-    // Try to get address information
-    if (updatedOrder.address) {
-      const addr = updatedOrder.address;
-      const addressParts = [
-        addr.name || customerName,
-        addr.appartment || addr.apartment,
-        addr.address,
-        addr.city,
-        addr.state,
-        addr.pincode
-      ].filter(part => part && part.trim() !== '');
-      
-      billingAddress = addressParts.join(', ');
-      shippingAddress = billingAddress;
-    } else if (updatedOrder.billingAddress) {
-      billingAddress = updatedOrder.billingAddress;
-      shippingAddress = updatedOrder.shippingAddress || billingAddress;
-    }
-
-    // ===== BILL TO / SHIP TO =====
-    doc.fontSize(11).text("Bill To:", { underline: true });
-    doc.fontSize(9).text(billingAddress);
-    doc.moveDown(0.5);
-
-    doc.fontSize(11).text("Ship To:", { underline: true });
-    doc.fontSize(9).text(shippingAddress);
-    doc.moveDown(1);
-
-    console.log('Billing/shipping information added');
-
-    // ===== ITEMS TABLE HEADER =====
-    doc.fontSize(11).text("Items:", { underline: true });
-    doc.moveDown(0.5);
-    doc.fontSize(8).text("# | Item | HSN | Qty | Rate | Disc. | Taxable | CGST | SGST | IGST | CESS | Total");
-    doc.moveDown(0.3);
-
-    // ===== ITEMS TABLE CONTENT =====
-    let itemTotal = 0;
-    const isIntraState = true; // Assuming West Bengal to West Bengal (intra-state)
-    
-    items.forEach((item, index) => {
-      const quantity = Number(item.quantity) || 0;
-      const unitPrice = Number(item.unit_price || item.price) || 0;
-      const taxableAmount = quantity * unitPrice;
-      const discount = Number(item.discount) || 0;
-      const taxableAfterDiscount = taxableAmount - discount;
-      
-      const variantId = item.variantId || item.variant_id;
-      const gstRate = (variantGst[variantId] || 5) / 100; // Defaulting to 5% GST
-      let cgst = 0, sgst = 0, igst = 0;
-
-      if (isIntraState) {
-        cgst = taxableAfterDiscount * (gstRate / 2);
-        sgst = taxableAfterDiscount * (gstRate / 2);
-      } else {
-        igst = taxableAfterDiscount * gstRate;
-      }
-
-      const lineTotal = taxableAfterDiscount + cgst + sgst + igst;
-      itemTotal += lineTotal;
-
-      const itemName = item.name || item.product_name || 'Item';
-      const variantName = item.variant_name || '';
-      const hsn = item.hsn || 'N/A';
-
-      doc.fontSize(8).text(
-        `${index + 1} | ${itemName} ${variantName} | ${hsn} | ${quantity} | ₹${unitPrice.toFixed(2)} | ₹${discount.toFixed(2)} | ₹${taxableAfterDiscount.toFixed(2)} | ₹${cgst.toFixed(2)} | ₹${sgst.toFixed(2)} | ₹${igst.toFixed(2)} | ₹0.00 | ₹${lineTotal.toFixed(2)}`
-      );
-    });
-
-    doc.moveDown(1);
-
-    console.log('Items table added');
-
-    // ===== TOTALS =====
-    const totalAmount = Number(updatedOrder.total_amount) || itemTotal + calculatedShipping;
-    
-    doc.fontSize(10);
-    doc.text(`Item Total: ₹${itemTotal.toFixed(2)}`);
-    doc.text(`Handling Fee (Inclusive of Taxes): ₹${calculatedShipping.toFixed(2)}`);
-    doc.fontSize(11).text(`Invoice Value: ₹${totalAmount.toFixed(2)}`, { underline: true });
-    doc.moveDown(1);
-
-    console.log('Totals section added');
-
-    // ===== FOOTER =====
-    doc.fontSize(9).text("Thank you for your business! This is a system-generated invoice.", { align: "center" });
-
-    console.log('Footer added');
-
-    doc.end();
-    await pdfDone;
-    const pdfBuffer = Buffer.concat(chunks);
-
-    console.log('PDF buffer generated, size:', pdfBuffer.length);
-
+    const invoiceNumber = updatedOrder.invoiceNumber || formatInvoiceNumber(updatedOrder.id, updatedOrder.created_at || updatedOrder.createdAt);
+    const pdfBuffer = await generateInvoicePdf(updatedOrder);
     // Upload to Firebase Storage
     const fileName = `invoices/${updatedOrder.id}-${Date.now()}.pdf`;
     const file = bucket.file(fileName);
@@ -432,18 +298,10 @@ if (status.toLowerCase() === 'delivered') {
 
     // Public download URL
     const invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(fileName)}?alt=media&token=${uuid}`;
-
-    // Calculate total discount from all items
-    const totalDiscount = items.reduce((sum, item) => {
-      const discount = Number(item.discount) || 0;
-      return sum + discount;
-    }, 0);
-
     await orderRef.update({
       invoiceUrl,
       invoiceNumber,
       invoiceDate: admin.firestore.FieldValue.serverTimestamp(),
-      discount: totalDiscount,
     });
 
     console.log('Order updated with invoice information');
@@ -477,12 +335,21 @@ exports.adminGetOrderById = async (req, res) => {
     const orderData = doc.data();
 
     const userId = ownerId(orderData);
-    const profile = userId ? (await usersCollection.doc(userId).get()).data() : undefined;
-    const phones = await verifiedPhones(auth, [userId]);
+    const [userSnap, phones] = await Promise.all([
+      userId ? usersCollection.doc(userId).get() : Promise.resolve(null),
+      userId ? verifiedPhones(auth, [userId]) : Promise.resolve(new Map()),
+    ]);
+    const profile = userSnap?.data();
     const customer = account(profile, phones.get(userId));
 
     // Enrich items with original product images and details if missing
     let items = Array.isArray(orderData.items) ? orderData.items : [];
+    const productReader = createRequestDocumentReader(db.collection('products'), ['name', 'images', 'image', 'imageUrl']);
+    await productReader.prime(
+      items
+        .filter(item => !(item.image || item.imageUrl) || !(item.name || item.productName))
+        .map(item => item.productId || item.product_id),
+    );
     items = await Promise.all(
       items.map(async (item) => {
         const productId = item.productId || item.product_id;
@@ -492,7 +359,7 @@ exports.adminGetOrderById = async (req, res) => {
 
         if (productId && (!image || !name)) {
           try {
-            const productDoc = await db.collection('products').doc(productId).get();
+            const productDoc = await productReader.get(productId);
             if (productDoc.exists) {
               const pData = productDoc.data();
               if (!name) name = pData.name;
@@ -531,12 +398,10 @@ exports.adminGetOrderById = async (req, res) => {
       customerPhone: customer.phone,
       profileStatus: customer.profileStatus,
       items,
-      created_at: toISO(orderData.createdAt),
+      ...serializeMilestones(orderData),
+      created_at: serializeDate(orderData.createdAt ?? orderData.created_at),
       updated_at: toISO(orderData.updatedAt),
       placedDate: toISO(orderData.placedDate || orderData.createdAt),
-      processingDate: toISO(orderData.processingDate),
-      shippedDate: toISO(orderData.shippedDate),
-      deliveredDate: toISO(orderData.deliveredDate),
       cancelledDate: toISO(orderData.cancelledDate),
       returnedDate: toISO(orderData.returnedDate),
       invoiceDate: toISO(orderData.invoiceDate),
@@ -550,196 +415,6 @@ exports.adminGetOrderById = async (req, res) => {
 };
 
 
-// Helper to generate official K2K Tax Invoice PDF using PDFKit
-const generateInvoiceBuffer = async (orderData, orderId) => {
-  const doc = new PDFDocument({ size: 'A4', margin: 40 });
-  const chunks = [];
-  doc.on('data', (data) => chunks.push(data));
-  const pdfDone = new Promise((resolve) => doc.on('end', resolve));
-
-  const invoiceNumber = orderData.invoiceNumber || `K2K-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${orderId.slice(-6).toUpperCase()}`;
-  const deliveredDate = orderData.deliveredDate?.toDate?.() || orderData.deliveredDate || orderData.createdAt?.toDate?.() || orderData.created_at || new Date();
-  const invoiceDate = new Date(deliveredDate).toLocaleDateString('en-GB');
-
-  const items = Array.isArray(orderData.items) ? orderData.items : [];
-  const calculatedShipping = Number(orderData.shipping_fee || 0);
-
-  // ===== COMPANY HEADER =====
-  doc.fontSize(18).font('Helvetica-Bold').text('KISHAN2KITCHEN', { align: 'center' });
-  doc.moveDown(0.2);
-  doc.fontSize(8.5).font('Helvetica').text('Webel Bhavan, Monibhandar Premises, 7th Floor, Block - EP & GP,', { align: 'center' });
-  doc.text('Salt Lake, Sector - V, Kolkata - 700091, West Bengal', { align: 'center' });
-  doc.text('GSTIN: 19AAKCC1645G1ZM    FSSAI: 12822999000310', { align: 'center' });
-  doc.moveDown(0.8);
-
-  // Horizontal line
-  doc.strokeColor('#d1d5db').lineWidth(1).moveTo(40, doc.y).lineTo(555, doc.y).stroke();
-  doc.moveDown(0.6);
-
-  // ===== TITLE =====
-  doc.fontSize(12).font('Helvetica-Bold').text('TAX INVOICE / BILL OF SUPPLY', { align: 'center' });
-  doc.moveDown(0.8);
-
-  // ===== INVOICE & ORDER DETAILS =====
-  const metaY = doc.y;
-  doc.fontSize(9).font('Helvetica');
-  doc.text(`Invoice No.: ${invoiceNumber}`, 40, metaY);
-  doc.text(`Order No.: ${orderId}`, 40, metaY + 14);
-  doc.text(`Date: ${invoiceDate}`, 40, metaY + 28);
-  doc.text('Place Of Supply: WEST BENGAL (19)', 40, metaY + 42);
-
-  // Bill To / Ship To
-  let customerName = orderData.customerName || orderData.username || 'Customer';
-  let addressText = '-';
-  if (orderData.address) {
-    const addr = orderData.address;
-    customerName = [addr.first_name, addr.last_name].filter(Boolean).join(' ') || addr.name || customerName;
-    const parts = [
-      addr.appartment || addr.apartment,
-      addr.street || addr.address,
-      addr.city,
-      addr.state,
-      addr.postal_code || addr.pincode,
-    ].filter(Boolean);
-    addressText = parts.join(', ');
-  } else if (orderData.billingAddress) {
-    addressText = orderData.billingAddress;
-  }
-
-  doc.font('Helvetica-Bold').text('Bill To & Ship To:', 320, metaY);
-  doc.font('Helvetica').text(customerName, 320, metaY + 14);
-  doc.text(addressText, 320, metaY + 28, { width: 235 });
-
-  doc.y = Math.max(doc.y, metaY + 65);
-  doc.moveDown(0.8);
-
-  // ===== ITEMS TABLE =====
-  const startX = 40;
-  const colWidths = { num: 20, item: 165, hsn: 45, qty: 30, rate: 45, disc: 40, taxable: 50, gst: 60, total: 60 };
-
-  const tableHeaderY = doc.y;
-  doc.rect(startX, tableHeaderY, 515, 20).fill('#f3f4f6');
-  doc.fillColor('#111827').font('Helvetica-Bold').fontSize(8);
-
-  let curX = startX + 4;
-  doc.text('#', curX, tableHeaderY + 5, { width: colWidths.num });
-  curX += colWidths.num;
-  doc.text('Item Description', curX, tableHeaderY + 5, { width: colWidths.item });
-  curX += colWidths.item;
-  doc.text('HSN', curX, tableHeaderY + 5, { width: colWidths.hsn });
-  curX += colWidths.hsn;
-  doc.text('Qty', curX, tableHeaderY + 5, { width: colWidths.qty, align: 'center' });
-  curX += colWidths.qty;
-  doc.text('Rate', curX, tableHeaderY + 5, { width: colWidths.rate, align: 'right' });
-  curX += colWidths.rate;
-  doc.text('Disc.', curX, tableHeaderY + 5, { width: colWidths.disc, align: 'right' });
-  curX += colWidths.disc;
-  doc.text('Taxable', curX, tableHeaderY + 5, { width: colWidths.taxable, align: 'right' });
-  curX += colWidths.taxable;
-  doc.text('GST (CGST+SGST)', curX, tableHeaderY + 5, { width: colWidths.gst, align: 'right' });
-  curX += colWidths.gst;
-  doc.text('Total', curX, tableHeaderY + 5, { width: colWidths.total, align: 'right' });
-
-  doc.y = tableHeaderY + 24;
-
-  let itemTotal = 0;
-  let totalDiscount = 0;
-
-  doc.font('Helvetica').fontSize(8).fillColor('#1f2937');
-
-  items.forEach((item, index) => {
-    const qty = Number(item.quantity) || 1;
-    const unitPrice = Number(item.unit_price || item.price) || 0;
-    const gross = qty * unitPrice;
-    const discount = Number(item.discount) || 0;
-    const taxable = Math.max(0, gross - discount);
-    totalDiscount += discount;
-
-    const gstPct = Number(item.gstPercentage || 5);
-    const gstRate = gstPct / 100;
-    const gstAmount = taxable * gstRate;
-    const lineTotal = taxable + gstAmount;
-    itemTotal += lineTotal;
-
-    const rowY = doc.y;
-    if (index % 2 === 1) {
-      doc.rect(startX, rowY - 2, 515, 18).fill('#f9fafb');
-      doc.fillColor('#1f2937');
-    }
-
-    let rX = startX + 4;
-    doc.text(String(index + 1), rX, rowY, { width: colWidths.num });
-    rX += colWidths.num;
-
-    const itemName = `${item.name || item.productName || 'Item'} ${item.variant_name || ''}`.trim();
-    doc.text(itemName, rX, rowY, { width: colWidths.item, height: 16, ellipsis: true });
-    rX += colWidths.item;
-
-    doc.text(item.hsn || 'N/A', rX, rowY, { width: colWidths.hsn });
-    rX += colWidths.hsn;
-
-    doc.text(String(qty), rX, rowY, { width: colWidths.qty, align: 'center' });
-    rX += colWidths.qty;
-
-    doc.text(`Rs. ${unitPrice.toFixed(2)}`, rX, rowY, { width: colWidths.rate, align: 'right' });
-    rX += colWidths.rate;
-
-    doc.text(discount > 0 ? `Rs. ${discount.toFixed(2)}` : '-', rX, rowY, { width: colWidths.disc, align: 'right' });
-    rX += colWidths.disc;
-
-    doc.text(`Rs. ${taxable.toFixed(2)}`, rX, rowY, { width: colWidths.taxable, align: 'right' });
-    rX += colWidths.taxable;
-
-    doc.text(`${gstPct}% (Rs. ${gstAmount.toFixed(2)})`, rX, rowY, { width: colWidths.gst, align: 'right' });
-    rX += colWidths.gst;
-
-    doc.text(`Rs. ${lineTotal.toFixed(2)}`, rX, rowY, { width: colWidths.total, align: 'right' });
-
-    doc.y = rowY + 18;
-  });
-
-  doc.moveDown(0.6);
-  doc.strokeColor('#d1d5db').lineWidth(1).moveTo(startX, doc.y).lineTo(555, doc.y).stroke();
-  doc.moveDown(0.8);
-
-  // ===== TOTALS =====
-  const finalTotal = Number(orderData.total_amount) || (itemTotal + calculatedShipping);
-  const totalsX = 330;
-  doc.fontSize(9).font('Helvetica');
-  doc.text('Item Total:', totalsX, doc.y, { width: 110 });
-  doc.text(`Rs. ${itemTotal.toFixed(2)}`, totalsX + 110, doc.y, { width: 75, align: 'right' });
-  doc.moveDown(0.3);
-
-  if (totalDiscount > 0) {
-    doc.text('Total Discount:', totalsX, doc.y, { width: 110 });
-    doc.text(`- Rs. ${totalDiscount.toFixed(2)}`, totalsX + 110, doc.y, { width: 75, align: 'right' });
-    doc.moveDown(0.3);
-  }
-
-  doc.text('Shipping Fee:', totalsX, doc.y, { width: 110 });
-  doc.text(calculatedShipping > 0 ? `Rs. ${calculatedShipping.toFixed(2)}` : 'FREE', totalsX + 110, doc.y, { width: 75, align: 'right' });
-  doc.moveDown(0.4);
-
-  doc.font('Helvetica-Bold').fontSize(11);
-  doc.text('Invoice Value:', totalsX, doc.y, { width: 110 });
-  doc.text(`Rs. ${finalTotal.toFixed(2)}`, totalsX + 110, doc.y, { width: 75, align: 'right' });
-  doc.moveDown(1.5);
-
-  // ===== FOOTER =====
-  doc.fontSize(8.5).font('Helvetica').fillColor('#6b7280');
-  doc.text('Thank you for your business! This is an official computer-generated Tax Invoice / Bill of Supply.', 40, doc.y, { align: 'center' });
-
-  doc.end();
-  await pdfDone;
-  return {
-    pdfBuffer: Buffer.concat(chunks),
-    invoiceNumber,
-    invoiceDate,
-    totalDiscount,
-  };
-};
-
-// GET /api/orders/:orderId/invoice
 exports.getOrGenerateInvoice = async (req, res) => {
   try {
     const { orderId } = req.params;
@@ -749,59 +424,19 @@ exports.getOrGenerateInvoice = async (req, res) => {
     }
 
     const orderData = orderDoc.data();
-    const isDirectDownload = req.query.download === 'true' || req.headers.accept?.includes('application/pdf');
-
-    // If invoiceUrl already exists and direct download was not forced, return cached URL
-    if (orderData.invoiceUrl && !isDirectDownload) {
-      return res.status(200).json({
-        invoiceUrl: orderData.invoiceUrl,
-        invoiceNumber: orderData.invoiceNumber || `K2K-${orderId.slice(-6).toUpperCase()}`,
-      });
+    const status = String(orderData.status || '').toLowerCase();
+    if (!['processing', 'shipped', 'out for delivery', 'delivered'].includes(status)) {
+      return res.status(409).json({ message: 'Invoices are available from processing through delivery.' });
     }
 
-    // Generate PDF buffer
-    const { pdfBuffer, invoiceNumber, totalDiscount } = await generateInvoiceBuffer(orderData, orderId);
-
-    // Upload to Firebase Storage
-    let invoiceUrl = orderData.invoiceUrl;
-    try {
-      const fileName = `invoices/${orderId}-${Date.now()}.pdf`;
-      const file = bucket.file(fileName);
-      const uuid = uuidv4();
-
-      await file.save(pdfBuffer, {
-        contentType: 'application/pdf',
-        metadata: {
-          metadata: {
-            firebaseStorageDownloadTokens: uuid,
-          },
-        },
-      });
-
-      invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(fileName)}?alt=media&token=${uuid}`;
-
-      await ordersCollection.doc(orderId).update({
-        invoiceUrl,
-        invoiceNumber,
-        invoiceDate: admin.firestore.FieldValue.serverTimestamp(),
-        discount: totalDiscount,
-      });
-    } catch (storageErr) {
-      console.warn('Storage upload error for invoice, will stream directly:', storageErr.message);
-    }
-
-    if (isDirectDownload || !invoiceUrl) {
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="Invoice-${invoiceNumber}.pdf"`);
-      return res.send(pdfBuffer);
-    }
-
-    res.status(200).json({
-      invoiceUrl,
-      invoiceNumber,
-    });
+    // Stream privately so early admin downloads never publish a customer URL.
+    const pdf = await generateInvoicePdf({ id: orderId, ...orderData });
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename="Invoice-' + (orderData.orderNumber || orderId).replace(/[^a-zA-Z0-9_-]/g, '_') + '.pdf"');
+    return res.end(pdf);
   } catch (error) {
-    console.error('Error in getOrGenerateInvoice:', error);
-    res.status(500).json({ message: 'Failed to generate invoice', error: error.message });
+    console.error('Invoice generation failed:', error.message);
+    return res.status(500).json({ message: 'Failed to generate invoice' });
   }
 };

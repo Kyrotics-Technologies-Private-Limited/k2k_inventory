@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { toast } from "react-toastify";
 import { FiEdit2, FiLayers, FiPlus, FiRefreshCw, FiTag, FiTrash2, FiUsers } from "react-icons/fi";
 import { membershipApi } from "../../services/api/membershipApi";
@@ -20,15 +20,19 @@ const MembershipPage: React.FC = () => {
   const [tab, setTab] = useState<(typeof tabs)[number]["id"]>("members");
   const [couponsOpened, setCouponsOpened] = useState(false);
   const [memberships, setMemberships] = useState<Membership[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const plansLoaded = useRef(false);
   const [savingPlan, setSavingPlan] = useState(false);
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [editingMembership, setEditingMembership] = useState<Membership | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Membership | null>(null);
 
   useEffect(() => {
-    void fetchMemberships();
-  }, []);
+    if (tab !== "members" && !plansLoaded.current) {
+      plansLoaded.current = true;
+      void fetchMemberships();
+    }
+  }, [tab]);
 
   const fetchMemberships = async () => {
     setLoading(true);
@@ -153,7 +157,7 @@ const MembershipPage: React.FC = () => {
               >
                 <Icon className="h-4 w-4" aria-hidden="true" />
                 <span>{label}</span>
-                {id === "plans" && !loading && (
+                {id === "plans" && plansLoaded.current && !loading && (
                   <span
                     className={`ml-0.5 rounded-full px-2 py-0.5 text-xs font-semibold ${
                       active ? "bg-blue-500/40 text-white" : "bg-gray-100 text-gray-600"

@@ -1,22 +1,49 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { orderApi } from "../../services/api/orderApi";
+import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import type { Order } from "../../types/order";
+import { deliveryCityFor } from "../../utils/deliveryCity";
+import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
+import { trackingUrl } from "../../utils/shipment";
+import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
+import { FiTruck } from "react-icons/fi";
 import { toast } from "react-toastify";
-import { FiEye, FiSearch, FiCalendar } from "react-icons/fi";
+import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader } from "react-icons/fi";
 import { auth } from "../../services/firebase/firebase";
-import { onAuthStateChanged } from "firebase/auth";
-import * as XLSX from "xlsx";
-import { saveAs } from "file-saver";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
 
+function OrderAction({ label, orderId, children, className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  label: string;
+  orderId: string;
+}) {
+  return (
+    <span className="group relative inline-flex">
+      <button
+        type="button"
+        aria-label={`${label} for order ${orderId}`}
+        className={`inline-flex size-9 items-center justify-center rounded-lg text-lg transition-colors focus-visible:ring-2 disabled:opacity-50 ${className}`}
+        {...props}
+      >
+        {children}
+      </button>
+      <span aria-hidden="true" className="pointer-events-none absolute bottom-full right-0 z-20 mb-1 hidden rounded-md bg-gray-900 px-2 py-1 text-xs text-white shadow-md group-hover:block group-focus-within:block">
+        {label}
+      </span>
+    </span>
+  );
+}
+
 const ORDER_STATUSES = [
   "placed",
   "processing",
   "shipped",
+  "out for delivery",
+  "returning",
+  "return requested",
+  "lost",
   "delivered",
   "cancelled",
   "returned",
@@ -90,20 +117,13 @@ const AdminOrdersPage: React.FC = () => {
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
   const [selectedStatus, setSelectedStatus] = useState<Order['status'] | null>(null);
   const [revenueFilter, setRevenueFilter] = useState<boolean>(false);
-
+  const [page, setPage] = useState(0);
+  const [showAllOrders, setShowAllOrders] = useState(false);
+  const ordersPerPage = 50;
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      if (user) {
-        fetchOrders();
-      } else {
-        setError("Please log in to view orders");
-        navigate("/admin/login");
-      }
-    });
-
-    return () => unsubscribe();
-  }, [navigate]);
+    void fetchOrders();
+  }, []);
 
   // Handle URL parameters for status filtering, revenue filtering, and date range
   useEffect(() => {
@@ -111,31 +131,26 @@ const AdminOrdersPage: React.FC = () => {
     const revenueFromUrl = searchParams.get('revenue');
     const startDateFromUrl = searchParams.get('startDate');
     const endDateFromUrl = searchParams.get('endDate');
-    
-    console.log('URL Parameters:', { statusFromUrl, revenueFromUrl, startDateFromUrl, endDateFromUrl });
-    
+
     if (statusFromUrl && ORDER_STATUSES.includes(statusFromUrl as any)) {
       setStatusFilter(statusFromUrl);
     }
-    
+
     if (revenueFromUrl === 'true') {
       setRevenueFilter(true);
     }
-    
-    // Handle date range from URL parameters
+
     if (startDateFromUrl) {
-      const startDate = new Date(startDateFromUrl + 'T00:00:00'); // Add time to avoid timezone issues
+      const startDate = new Date(startDateFromUrl + 'T00:00:00');
       if (!isNaN(startDate.getTime())) {
         setStartDate(startDate);
-        console.log('Set start date:', startDate);
       }
     }
-    
+
     if (endDateFromUrl) {
-      const endDate = new Date(endDateFromUrl + 'T23:59:59'); // Add time to avoid timezone issues
+      const endDate = new Date(endDateFromUrl + 'T23:59:59');
       if (!isNaN(endDate.getTime())) {
         setEndDate(endDate);
-        console.log('Set end date:', endDate);
       }
     }
   }, [searchParams]);
@@ -160,23 +175,42 @@ const AdminOrdersPage: React.FC = () => {
     }
   };
 
+  const [printingId, setPrintingId] = useState<string | null>(null);
+  const handlePrint = async (id: string) => {
+    setPrintingId(id);
+    try {
+      await orderApi.printInvoice(id);
+    } catch {
+      toast.error("Could not print the invoice. Try downloading it from order details.");
+    } finally {
+      setPrintingId(null);
+    }
+  };
+
+  const [deliveryCity, setDeliveryCity] = useState("");
+  const [savingStatus, setSavingStatus] = useState(false);
   const handleStatusUpdate = async (
     orderId: string,
-    status: (typeof ORDER_STATUSES)[number]
+    status: Order["status"]
   ) => {
+    const order = orders.find(item => item.id === orderId);
+    if (!order || !canManuallySetStatus(order, status)) {
+      toast.error(order ? SHADOWFAX_MANAGED_MESSAGE : "Order not found");
+      return;
+    }
     try {
-      await orderApi.updateOrderStatus(orderId, { status });
+      setSavingStatus(true);
+      const booking = await orderApi.updateOrderStatus(orderId, {
+        status, deliveryCity: status === "processing" ? deliveryCity.trim() : undefined,
+      });
       await fetchOrders();
       
       // Show specific message for cancellation and refresh inventory
-      if (status.toLowerCase() === 'cancelled') {
+      if (booking?.awb) {
+        toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
+      } else if (status.toLowerCase() === 'cancelled') {
         toast.success("Order cancelled successfully. Inventory has been restocked.");
-        // Refresh inventory data in the background
-        try {
-          await orderApi.refreshInventoryAfterCancellation(orderId);
-        } catch (error) {
-          console.warn('Failed to refresh inventory data:', error);
-        }
+        // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
       } else {
         toast.success("Order status updated successfully");
       }
@@ -184,54 +218,55 @@ const AdminOrdersPage: React.FC = () => {
       setEditingOrderId(null);
     } catch (err: any) {
       console.error("Failed to update order status:", err);
-      toast.error(err.message || "Failed to update order status");
+      toast.error(err.response?.data?.message || err.message || "Failed to update order status");
+    } finally {
+      setSavingStatus(false);
     }
   };
 
-  const filteredOrders = orders.filter((order) => {
-    // Apply revenue filter - exclude cancelled and returned orders
-    const revenueMatch = !revenueFilter || (order.status !== 'cancelled' && order.status !== 'returned');
+  const filteredOrders = useMemo(() => {
+    const queryLower = searchQuery.trim().toLowerCase();
+    const startMs = startDate ? new Date(startDate).setHours(0, 0, 0, 0) : null;
+    const endMs = endDate ? new Date(endDate).setHours(23, 59, 59, 999) : null;
 
-    // Apply status filter
-    const statusMatch = statusFilter === "all" || order.status === statusFilter;
+    return orders.filter((order) => {
+      const revenueMatch = !revenueFilter || (order.status !== 'cancelled' && order.status !== 'returned');
+      const statusMatch = statusFilter === "all" || order.status === statusFilter;
+      const searchMatch =
+        queryLower === "" ||
+        order.orderNumber?.toLowerCase().includes(queryLower) ||
+        order.id.toLowerCase().includes(queryLower) ||
+        (order.username && order.username.toLowerCase().includes(queryLower)) ||
+        (order.userId && order.userId.toLowerCase().includes(queryLower));
 
-    // Apply search filter
-    const searchMatch =
-      searchQuery === "" ||
-      (order.username &&
-        order.username.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (order.userId &&
-        order.userId.toLowerCase().includes(searchQuery.toLowerCase()));
-
-    // Apply date filter
-    let dateMatch = true;
-    if (startDate || endDate) {
-      const orderDate = formatDateForDatePicker(order.created_at);
-      if (!orderDate) {
-        dateMatch = false;
-      } else {
-        // Reset time components for comparison
-        const orderDateAtMidnight = new Date(orderDate);
-        orderDateAtMidnight.setHours(0, 0, 0, 0);
-
-        if (startDate) {
-          const startDateAtMidnight = new Date(startDate);
-          startDateAtMidnight.setHours(0, 0, 0, 0);
-          dateMatch = orderDateAtMidnight >= startDateAtMidnight;
-        }
-
-        if (endDate && dateMatch) {
-          const endDateAtMidnight = new Date(endDate);
-          endDateAtMidnight.setHours(23, 59, 59, 999);
-          dateMatch = orderDateAtMidnight <= endDateAtMidnight;
+      let dateMatch = true;
+      if (startMs !== null || endMs !== null) {
+        const orderDate = formatDateForDatePicker(order.created_at);
+        if (!orderDate) {
+          dateMatch = false;
+        } else {
+          const orderAtMidnight = new Date(orderDate).setHours(0, 0, 0, 0);
+          if (startMs !== null) dateMatch = orderAtMidnight >= startMs;
+          if (endMs !== null && dateMatch) dateMatch = orderAtMidnight <= endMs;
         }
       }
-    }
 
-    return revenueMatch && statusMatch && searchMatch && dateMatch;
-  });
+      return revenueMatch && statusMatch && searchMatch && dateMatch;
+    });
+  }, [orders, revenueFilter, statusFilter, searchQuery, startDate, endDate]);
 
-  const handleExportExcel = () => {
+  useEffect(() => {
+    setPage(0);
+  }, [revenueFilter, statusFilter, searchQuery, startDate, endDate]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / ordersPerPage));
+  const currentPage = Math.min(page, totalPages - 1);
+  const visibleOrders = showAllOrders
+    ? filteredOrders
+    : filteredOrders.slice(currentPage * ordersPerPage, (currentPage + 1) * ordersPerPage);
+
+  const handleExportExcel = async () => {
+    try {
     const maxItemsCount = Math.max(
       ...filteredOrders.map((order) =>
         Array.isArray(order.items) ? order.items.length : 0
@@ -248,7 +283,7 @@ const AdminOrdersPage: React.FC = () => {
       ].filter(Boolean).join(", ") : "";
 
       const row: Record<string, any> = {
-        "Order ID": order.id,
+        "Order Number": order.orderNumber || order.id,
         "User ID": order.userId,
         Username: order.username || "",
         Address: fullAddress,
@@ -278,6 +313,7 @@ const AdminOrdersPage: React.FC = () => {
       return row;
     });
 
+    const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Orders");
@@ -289,6 +325,10 @@ const AdminOrdersPage: React.FC = () => {
 
     const data = new Blob([excelBuffer], { type: "application/octet-stream" });
     saveAs(data, `orders_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    } catch (error) {
+      console.error("Excel export failed:", error);
+      window.alert("Could not export Excel. Please try again.");
+    }
   };
 
   const clearDateFilters = () => {
@@ -390,7 +430,7 @@ const AdminOrdersPage: React.FC = () => {
             </div>
             <input
               type="text"
-              placeholder="Search by username or user ID..."
+              placeholder="Search by order number, username or user ID..."
               className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -491,14 +531,48 @@ const AdminOrdersPage: React.FC = () => {
         </div>
       ) : (
         <div className="overflow-x-auto ring-1 ring-gray-200 rounded-lg bg-white shadow-sm">
-          <div className="p-2 bg-gray-50 text-right text-sm text-gray-500">
-            Showing {filteredOrders.length} of {orders.length} orders
+          <div className="p-2 bg-gray-50 flex flex-wrap items-center justify-between gap-2 text-sm text-gray-500">
+            <span>
+              Showing {visibleOrders.length} of {filteredOrders.length} filtered orders ({orders.length} total)
+            </span>
+            {filteredOrders.length > ordersPerPage && (
+              <div className="flex items-center gap-2">
+                {!showAllOrders && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPage((p) => Math.max(0, p - 1))}
+                      disabled={currentPage === 0}
+                      className="px-2.5 py-1 border rounded bg-white text-gray-700 disabled:opacity-40 cursor-pointer"
+                    >
+                      Prev
+                    </button>
+                    <span>Page {currentPage + 1} / {totalPages}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                      disabled={currentPage >= totalPages - 1}
+                      className="px-2.5 py-1 border rounded bg-white text-gray-700 disabled:opacity-40 cursor-pointer"
+                    >
+                      Next
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAllOrders((prev) => !prev)}
+                  className="px-2.5 py-1 border rounded bg-white text-blue-600 hover:bg-blue-50 cursor-pointer"
+                >
+                  {showAllOrders ? "Paginate (50/page)" : "Show all"}
+                </button>
+              </div>
+            )}
           </div>
           <table className="min-w-full divide-y divide-gray-200">
             <thead>
               <tr>
                 <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  Order ID
+                  Order Number
                 </th>
                 <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   User
@@ -518,7 +592,9 @@ const AdminOrdersPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-gray-100">
-              {filteredOrders.map((order) => (
+              {visibleOrders.map((order) => {
+                const trackUrl = trackingUrl(order);
+                return (
                 <tr
                   key={order.id}
                   className="hover:bg-gray-50 transition-colors duration-150"
@@ -528,8 +604,9 @@ const AdminOrdersPage: React.FC = () => {
                       onClick={() => viewDetails(order.id)}
                       className="text-sm font-medium text-blue-600 hover:text-blue-800 hover cursor-pointer transition-colors duration-150"
                     >
-                      {order.id.substring(0, 8)}...
+                      {order.orderNumber || order.id}
                     </button>
+                    <ShipmentSummary order={order} />
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
                     <div className="text-sm text-gray-900">
@@ -554,7 +631,14 @@ const AdminOrdersPage: React.FC = () => {
           availableStatuses = ["shipped", "cancelled"];
           break;
         case "shipped":
+          availableStatuses = ["out for delivery", "delivered", "returned", "cancelled"];
+          break;
+        case "out for delivery":
           availableStatuses = ["delivered", "returned", "cancelled"];
+          break;
+        case "returning":
+        case "return requested":
+          availableStatuses = ["returned"];
           break;
         case "delivered":
         case "cancelled":
@@ -564,12 +648,21 @@ const AdminOrdersPage: React.FC = () => {
       }
 
       // Ensure the current status is present in the option list (so select value always matches an option)
-      const options = [order.status, ...availableStatuses.filter((s) => s !== order.status)];
+      const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
 
       const currentValue = selectedStatus ?? order.status;
+      const needsCity = order.status === "placed" && !order.address?.city?.trim()
+        && !order.tracking_number && !order.logistics?.awb_number;
 
       return (
+        <div className="flex flex-col gap-1">
+        {needsCity && (
+          <input aria-label="Delivery city for Shadowfax" placeholder="Delivery city"
+            className="border rounded px-2 py-1 text-sm w-44" value={deliveryCity}
+            maxLength={50} disabled={savingStatus} onChange={e => setDeliveryCity(e.target.value)} />
+        )}
         <select
+          disabled={savingStatus}
           value={currentValue}
           onChange={async (e) => {
             const newStatus = e.target.value as Order['status'];
@@ -584,11 +677,14 @@ const AdminOrdersPage: React.FC = () => {
           autoFocus
         >
           {options.map((s) => (
-            <option key={s} value={s}>
-              {s.charAt(0).toUpperCase() + s.slice(1)}
+            <option key={s} value={s} disabled={!canManuallySetStatus(order, s) || (s === "processing" && needsCity && !deliveryCity.trim())}>
+              {s === "processing" && order.status === "placed" ? "Processing · Book Shadowfax" : s.charAt(0).toUpperCase() + s.slice(1)}
             </option>
           ))}
         </select>
+        {needsCity && !deliveryCity.trim() && <span className="text-xs text-gray-500">Enter city to book pickup</span>}
+        {isShadowfaxManaged(order) && <span className="max-w-52 whitespace-normal text-xs text-gray-500">{SHADOWFAX_MANAGED_MESSAGE}</span>}
+        </div>
       );
     })()
   ) : (
@@ -605,6 +701,10 @@ const AdminOrdersPage: React.FC = () => {
             ? "bg-purple-100 text-purple-800"
             : order.status === "shipped"
             ? "bg-indigo-100 text-indigo-800"
+            : order.status === "out for delivery"
+            ? "bg-sky-100 text-sky-800"
+            : order.status === "returning" || order.status === "return requested"
+            ? "bg-amber-100 text-amber-800"
             : "bg-gray-100 text-gray-800"
         }`}
     >
@@ -618,35 +718,57 @@ const AdminOrdersPage: React.FC = () => {
                     ₹{order.total_amount.toFixed(2)}
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
-                    <button
-                      onClick={() => viewDetails(order.id)}
-                      className="button text-indigo-600 hover:text-indigo-900 mr-4"
-                      title="View order details"
-                    >
-                      <FiEye className="inline-block" /> View
-                    </button>
-                    {order.status !== "delivered" &&
-                      order.status !== "cancelled" && (
-                        <button
-  onClick={() => {
-    if (editingOrderId === order.id) {
-      setEditingOrderId(null);
-      setSelectedStatus(null);
-    } else {
-      setEditingOrderId(order.id);
-      setSelectedStatus(order.status); // init local selection
-    }
-  }}
-  className="button text-blue-600 hover:text-blue-900"
-  title="Update order status"
->
-  {editingOrderId === order.id ? "Cancel" : "Update"}
-</button>
-
+                    <div className="flex items-center gap-1">
+                      <OrderAction
+                        label="View Order"
+                        orderId={order.orderNumber || order.id}
+                        onClick={() => viewDetails(order.id)}
+                        className="text-indigo-600 hover:bg-indigo-50"
+                      >
+                        <FiEye />
+                      </OrderAction>
+                      {trackUrl && (
+                        <OrderAction
+                          label="Track Order"
+                          orderId={order.orderNumber || order.id}
+                          onClick={() => window.open(trackUrl, "_blank", "noopener,noreferrer")}
+                          className="text-blue-600 hover:bg-blue-50"
+                        >
+                          <FiTruck />
+                        </OrderAction>
                       )}
+                      {canDownloadInvoice(order.status) && (
+                        <OrderAction
+                          label={printingId === order.id ? "Preparing…" : "Print Invoice"}
+                          orderId={order.orderNumber || order.id}
+                          onClick={() => handlePrint(order.id)}
+                          disabled={printingId !== null}
+                          className="text-emerald-700 hover:bg-emerald-50"
+                        >
+                          {printingId === order.id ? <FiLoader className="animate-spin" /> : <FiPrinter />}
+                        </OrderAction>
+                      )}
+                      {order.status !== "delivered" && order.status !== "cancelled" && order.status !== "returned" && (
+                        <OrderAction
+                          label={editingOrderId === order.id ? "Cancel Edit" : "Update Status"}
+                          disabled={savingStatus}
+                          orderId={order.orderNumber || order.id}
+                          onClick={() => {
+                            const editing = editingOrderId === order.id;
+                            setDeliveryCity(deliveryCityFor(order));
+                            setEditingOrderId(editing ? null : order.id);
+                            setSelectedStatus(editing ? null : order.status);
+                          }}
+                          className="text-blue-600 hover:bg-blue-50"
+                        >
+                          {editingOrderId === order.id ? <FiX /> : <FiEdit2 />}
+                        </OrderAction>
+                      )}
+                    </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

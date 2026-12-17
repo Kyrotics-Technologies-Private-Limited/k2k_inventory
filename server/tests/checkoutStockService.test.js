@@ -86,6 +86,33 @@ beforeEach(() => {
   });
 });
 
+test('admin invoices enforce status even with a cached URL and stream privately', async () => {
+  const { getOrGenerateInvoice } = require('../controllers/orderController');
+  const params = { orderId: 'order_12345678' };
+  const order = {
+    created_at: '2026-12-15T10:00:00Z', invoiceUrl: 'legacy',
+    items: [{ name: 'Ghee', quantity: 1, price: 100 }], total_amount: 100,
+  };
+  records.set('orders/' + params.orderId, order);
+  for (const status of ['placed', 'pending', 'cancelled', 'returned', undefined]) {
+    order.status = status;
+    assert.equal((await request(getOrGenerateInvoice, {}, params)).code, 409);
+  }
+  for (const status of ['Processing', 'shipped', 'out for delivery', 'delivered']) {
+    order.status = status;
+    const headers = {};
+    let pdf;
+    await getOrGenerateInvoice({ params }, {
+      setHeader(key, value) { headers[key] = value; },
+      end(buffer) { pdf = buffer; },
+    });
+    assert.equal(headers['Content-Type'], 'application/pdf');
+    assert.equal(headers['Cache-Control'], 'private, no-store');
+    assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+    assert.equal(order.invoiceUrl, 'legacy');
+  }
+});
+
 async function request(controller, body, params = {}) {
   const response = {
     status(code) { this.code = code; return this; },
@@ -103,6 +130,9 @@ test('combo and standalone sales aggregate stock and restore the original quanti
   const order = await request(createOrder, { items: [combo, oil('3L')], total_amount: 200 });
   assert.equal(order.code, 201);
   const { orderId } = order.data;
+  assert.match(order.data.orderNumber, /^UV\d{9}$/);
+  assert.equal(records.get(`orders/${orderId}`).orderNumber, order.data.orderNumber);
+  assert.equal(records.get(`orderNumbers/${order.data.orderNumber}`).orderId, orderId);
   const deduction = records.get(`orders/${orderId}`).stockDeduction;
   assert.deepEqual(deduction.warehouse, { ghee250: 1, mustardOil1L: 8 });
   assert.equal(records.get('stockBalances/mustardOil1L').quantity, 2);
@@ -190,6 +220,175 @@ test('profile joins batch distinct owners and never infer the account from shipp
   assert.equal(account({ name: '   ' }).name, 'Profile incomplete');
   assert.equal(account({ name: 'Owner', phone: 'untrusted' }).phone, null);
   assert.equal(rows[0].address.name, 'Recipient');
+});
+
+test('Inventory customer tracking checks ownership before forwarding', async t => {
+  const { trackOrder } = require('../controllers/orderController');
+  const get = t.mock.method(require('axios'), 'get', async () => ({ data: { refresh: 'failed', status: 'picked' } }));
+  records.set('orders/internal', { userId: 'owner' });
+  const req = { params: { orderId: 'internal' }, user: { uid: 'other' }, headers: { authorization: 'Bearer mock' } };
+  const run = () => trackOrder(req, {
+    status(code) { this.code = code; return this; },
+    json(data) { return { code: this.code || 200, ...data }; },
+  });
+  assert.equal((await run()).code, 404);
+  assert.equal(get.mock.callCount(), 0);
+  req.user.uid = 'owner';
+  assert.equal((await run()).refresh, 'failed');
+  assert.equal(get.mock.callCount(), 1);
+});
+
+test('Processing delegates once to the storefront and never commits a status on a rejection', async t => {
+  const axios = require('axios');
+  const req = {
+    params: { orderId: 'internal' }, headers: { authorization: 'Bearer mock' },
+    body: { status: 'Processing', deliveryCity: 'Kolkata', tracking_number: 'ignore' },
+  };
+  const response = {
+    status(code) { this.code = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  records.set('orders/internal', { status: 'Placed' });
+  const post = t.mock.method(axios, 'post', async () => {
+    throw { response: { status: 422, data: { message: 'Booking rejected' } } };
+  });
+  await adminUpdateOrderStatus(req, response);
+  assert.equal(response.code, 422);
+  assert.equal(records.get('orders/internal').status, 'Placed');
+  const [url, payload, config] = post.mock.calls[0].arguments;
+  assert.match(url, /\/api\/logistics\/orders\/internal\/process-shipment$/);
+  assert.deepEqual(payload, { deliveryCity: 'Kolkata' });
+  assert.equal(config.headers.Authorization, 'Bearer mock');
+  assert.equal(config.maxRedirects, 0);
+  const processingDate = new Date('2027-01-10T02:00:00Z');
+  post.mock.mockImplementation(async () => {
+    // Simulate the Storefront-owned transaction; Inventory must not overwrite it.
+    records.set('orders/internal', { status: 'Processing', processingDate, shipmentBooking: { state: 'booked' },
+      logistics: { awb_number: 'SF123', carrier: 'Shadowfax' } });
+    return { data: { awb: 'SF123', existing: false } };
+  });
+  await adminUpdateOrderStatus(req, response);
+  assert.equal(response.body.awb, 'SF123');
+  assert.equal(post.mock.callCount(), 2);
+  assert.equal(records.get('orders/internal').processingDate, processingDate);
+  assert.equal(records.get('orders/internal').shippedDate, undefined);
+});
+
+test('Shadowfax carrier stages are rejected atomically for every reliable ownership signal', async () => {
+  const evidence = [
+    { carrier: 'Shadowfax' },
+    { logistics: { carrier: 'shadowfax' } },
+    { shipmentBooking: { state: 'pending' } },
+    { shipmentBooking: { state: 'rejected' } },
+    { shipmentBooking: { state: 'booked' } },
+    { logistics: { milestone_sources: { shippedDate: 'shadowfax' } } },
+    { tracking_number: 'MOCK', customer_track_url: 'https://tracker.shadowfax.in/#/track/MOCK/Fwd/token' },
+  ];
+  for (const entry of evidence) {
+    const order = { status: 'Processing', processingDate: new Date('2027-01-10T02:00:00Z'), ...entry };
+    records.set('orders/managed', order);
+    for (const status of ['Shipped', 'Out for Delivery', 'Delivered']) {
+      const result = await request(adminUpdateOrderStatus, { status }, { orderId: 'managed' });
+      assert.equal(result.code, 409);
+      assert.match(result.data.message, /managed automatically by Shadowfax/);
+      assert.equal(records.get('orders/managed'), order, 'No status or timestamps may be written');
+    }
+  }
+});
+
+test('generic tracking and explicit non-Shadowfax orders keep manual status and restock behavior', async () => {
+  for (const carrier of [undefined, 'Other courier']) {
+    records.set('orders/manual', { status: 'Processing', tracking_number: 'SF123', carrier, items: [], restocked: false });
+    const shipped = await request(adminUpdateOrderStatus, { status: 'Shipped' }, { orderId: 'manual' });
+    assert.equal(shipped.code, 200);
+    assert.ok(records.get('orders/manual').shippedDate);
+    const ofd = await request(adminUpdateOrderStatus, { status: 'Out for Delivery' }, { orderId: 'manual' });
+    assert.equal(ofd.code, 200);
+    assert.equal(ofd.data.timestampField, 'outForDeliveryDate');
+    assert.ok(records.get('orders/manual').outForDeliveryDate);
+    const returned = await request(adminUpdateOrderStatus, { status: 'Returned' }, { orderId: 'manual' });
+    assert.equal(returned.code, 200);
+    assert.equal(records.get('orders/manual').status, 'Returned');
+  }
+});
+
+test('Shadowfax return and cancellation continue existing restock safeguards', async () => {
+  records.set('orders/return', { status: 'Returning', carrier: 'Shadowfax', shipmentBooking: { state: 'booked' },
+    logistics: { status: 'rto_d' }, items: [], restocked: false });
+  const returned = await request(adminUpdateOrderStatus, { status: 'Returned' }, { orderId: 'return' });
+  assert.equal(returned.code, 200);
+  assert.equal(records.get('orders/return').status, 'Returned');
+  assert.equal(records.get('orders/return').restocked, true);
+  records.set('orders/cancel', { status: 'Processing', carrier: 'Shadowfax', shipmentBooking: { state: 'booked' },
+    logistics: { status: 'new' }, items: [] });
+  assert.equal((await request(adminUpdateOrderStatus, { status: 'Cancelled' }, { orderId: 'cancel' })).code, 409);
+  assert.equal(records.get('orders/cancel').status, 'Processing');
+});
+
+test('active legacy and booked shipments cannot rewind, cancel or return to stock', async () => {
+  for (const booking of [undefined, { state: 'booked' }]) {
+    const order = { userId: 'customer', status: 'Shipped', carrier: 'Shadowfax', shipmentBooking: booking,
+      logistics: { awb_number: 'MOCK', status: 'in_transit' }, items: [oil('3L')] };
+    records.set('orders/active', order);
+    assert.equal((await request(cancelOrder, {}, { orderId: 'active' })).code, 409);
+    for (const status of ['Placed', 'Cancelled', 'Returned', 'Processing']) {
+      assert.equal((await request(adminUpdateOrderStatus, { status }, { orderId: 'active' })).code, 409);
+    }
+    assert.equal(records.get('orders/active'), order);
+    assert.equal(records.get('stockBalances/mustardOil1L').quantity, 10);
+  }
+});
+
+test('invoice number uses the saved order date for Firestore Timestamp, ISO and IST midnight', () => {
+  const { Timestamp } = require('firebase-admin/firestore');
+  const { formatInvoiceNumber } = require('../services/invoicePdf');
+  const iso = '2024-03-31T20:00:00Z';
+  assert.equal(formatInvoiceNumber('ORDER123', Timestamp.fromDate(new Date(iso))), '2404CORDER123');
+  assert.equal(formatInvoiceNumber('ORDER123', iso), '2404CORDER123');
+  assert.throws(() => formatInvoiceNumber('ORDER123', undefined), /original order date/);
+});
+
+test('Admin detail and delegated tracking serialize persisted milestones and provenance without a database write', async t => {
+  const { auth } = require('../firebase/firebase-config');
+  const { adminGetOrderById } = require('../controllers/orderController');
+  const { refreshTracking } = require('../services/processingShipment');
+  const axios = require('axios');
+  t.mock.method(auth, 'getUsers', async () => ({ users: [] }));
+  const createdAt = new Date('2027-01-10T01:00:00Z');
+  const processingDate = new Date('2027-01-10T02:00:00Z');
+  const shippedDate = new Date('2027-01-10T03:00:00Z');
+  const outForDeliveryDate = { _seconds: Date.parse('2027-01-11T04:00:00Z') / 1000 };
+  const deliveredDate = new Date('2027-01-11T05:00:00Z');
+  const milestone_sources = { shippedDate: 'shadowfax', outForDeliveryDate: 'shadowfax', deliveredDate: 'shadowfax' };
+  const order = { userId: 'customer', status: 'Delivered', createdAt, processingDate, shippedDate, outForDeliveryDate, deliveredDate,
+    logistics: { awb_number: 'MOCK', picked_at: shippedDate, milestone_sources }, items: [] };
+  records.set('orders/internal', order);
+  const detail = await request(adminGetOrderById, {}, { orderId: 'internal' });
+  assert.equal(detail.code, 200);
+  const expected = { createdAt: createdAt.toISOString(), processingDate: processingDate.toISOString(),
+    shippedDate: shippedDate.toISOString(), outForDeliveryDate: '2027-01-11T04:00:00.000Z', deliveredDate: deliveredDate.toISOString() };
+  for (const [key, value] of Object.entries(expected)) assert.equal(detail.data[key], value);
+  assert.equal(detail.data.created_at, expected.createdAt);
+  assert.equal(detail.data.logistics.picked_at, expected.shippedDate);
+  assert.deepEqual(detail.data.logistics.milestone_sources, milestone_sources);
+  const get = t.mock.method(axios, 'get', async () => ({ data: {
+    order_id: 'internal', tracking_number: 'MOCK', refresh: 'cooldown', ...order,
+  } }));
+  let body;
+  await refreshTracking({ params: { orderId: 'internal' }, headers: { authorization: 'Bearer mock' } }, { json: value => { body = value; } });
+  for (const [key, value] of Object.entries(expected)) assert.equal(body[key], value);
+  assert.deepEqual(body.logistics.milestone_sources, milestone_sources);
+  assert.equal(get.mock.callCount(), 1);
+  assert.equal(records.get('orders/internal'), order);
+});
+
+test('order number collisions skip existing reservations', async () => {
+  const { availableOrderNumber } = require('../services/orderNumber');
+  records.set('orderNumbers/UV123456789', { orderId: 'existing' });
+  const candidates = [123456789, 987654321];
+  const ref = await availableOrderNumber(db, { get: read }, () => candidates.shift());
+  assert.equal(ref.id, 'UV987654321');
+  assert.equal(records.get('orderNumbers/UV123456789').orderId, 'existing');
 });
 
 test('missing profile returns mixed order history without borrowing delivery identity', async t => {

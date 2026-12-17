@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   FiAlertCircle,
@@ -65,60 +65,85 @@ export default function MembershipMembers() {
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(0);
 
-  const loadMembers = useCallback(async () => {
+  const loadMembers = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError(false);
     try {
-      const { data } = await api.get<Member[]>("/admin/users");
+      const { data } = await api.get<Member[]>("/admin/users", {
+        params: { view: "members" },
+        signal,
+      });
+      if (signal?.aborted) return;
       if (!Array.isArray(data)) throw new Error("Invalid customer response");
       setMembers(data);
-    } catch {
+    } catch (err: any) {
+      if (signal?.aborted || err?.name === "CanceledError" || err?.name === "AbortError") return;
       setError(true);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadMembers();
+    const controller = new AbortController();
+    void loadMembers(controller.signal);
+    return () => controller.abort();
   }, [loadMembers]);
 
-  const now = Date.now();
-  const rows = members
-    .filter((member) => (member.isMember ?? member.isKpMember) || member.membershipType || member.membershipEnd || member.uvm)
-    .map((member) => {
-      const end = expiryTime(member.membershipEnd);
-      const active = (member.isMember ?? member.isKpMember) === true && end > now;
-      const payment = member.membershipPaymentId || member.membershipRazorpayOrderId;
-      const memberSource = member.membershipSource ?? (payment ? "razorpay" : null);
-      return {
-        ...member,
-        end,
-        customer: member.name || member.displayName || member.email || "Unnamed customer",
-        phoneNumber: member.phone || member.phoneNumber || "",
-        source: memberSource === "razorpay" ? "Online" : memberSource === "coupon" ? "Offline" : "Unknown",
-        status: active ? ("Active" as const) : end <= now ? ("Expired" as const) : ("Inactive" as const),
-      };
-    });
+  const { rows, activeCount, expiredCount, onlineCount, offlineCount } = useMemo(() => {
+    const now = Date.now();
+    let activeTotal = 0;
+    let expiredTotal = 0;
+    let onlineTotal = 0;
+    let offlineTotal = 0;
 
-  const term = query.trim().toLowerCase();
-  const filtered = rows.filter(
-    (row) =>
-      (!source || row.source === source) &&
-      (!status || row.status === status) &&
-      [row.uvm, row.customer, row.phoneNumber, row.email].some((value) =>
-        String(value ?? "").toLowerCase().includes(term)
-      )
-  );
+    const mapped = members
+      .filter((member) => (member.isMember ?? member.isKpMember) || member.membershipType || member.membershipEnd || member.uvm)
+      .map((member) => {
+        const end = expiryTime(member.membershipEnd);
+        const active = (member.isMember ?? member.isKpMember) === true && end > now;
+        const payment = member.membershipPaymentId || member.membershipRazorpayOrderId;
+        const memberSource = member.membershipSource ?? (payment ? "razorpay" : null);
+        const sourceLabel = memberSource === "razorpay" ? "Online" : memberSource === "coupon" ? "Offline" : "Unknown";
+        const statusLabel = active ? ("Active" as const) : end <= now ? ("Expired" as const) : ("Inactive" as const);
+        if (statusLabel === "Active") activeTotal += 1;
+        else if (statusLabel === "Expired") expiredTotal += 1;
+        if (sourceLabel === "Online") onlineTotal += 1;
+        else if (sourceLabel === "Offline") offlineTotal += 1;
+        return {
+          ...member,
+          end,
+          customer: member.name || member.displayName || member.email || "Unnamed customer",
+          phoneNumber: member.phone || member.phoneNumber || "",
+          source: sourceLabel,
+          status: statusLabel,
+        };
+      });
+
+    return {
+      rows: mapped,
+      activeCount: activeTotal,
+      expiredCount: expiredTotal,
+      onlineCount: onlineTotal,
+      offlineCount: offlineTotal,
+    };
+  }, [members]);
+
+  const filtered = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return rows.filter(
+      (row) =>
+        (!source || row.source === source) &&
+        (!status || row.status === status) &&
+        [row.uvm, row.customer, row.phoneNumber, row.email].some((value) =>
+          String(value ?? "").toLowerCase().includes(term)
+        )
+    );
+  }, [rows, query, source, status]);
 
   const lastPage = Math.max(0, Math.ceil(filtered.length / pageSize) - 1);
   const currentPage = Math.min(page, lastPage);
   const visibleRows = filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
-
-  const activeCount = rows.filter((row) => row.status === "Active").length;
-  const expiredCount = rows.filter((row) => row.status === "Expired").length;
-  const onlineCount = rows.filter((row) => row.source === "Online").length;
-  const offlineCount = rows.filter((row) => row.source === "Offline").length;
 
   const hasActiveFilters = Boolean(query.trim() || source || status);
 

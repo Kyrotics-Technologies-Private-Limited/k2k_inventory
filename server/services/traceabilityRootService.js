@@ -1,4 +1,5 @@
 const { db, FieldValue } = require('../firebase/firebase-config');
+const { createRequestDocumentReader } = require('./requestDocumentReader');
 const {
   COLLECTION_PRODUCTS,
   COLLECTION_TRACEABILITY_ROOTS,
@@ -665,10 +666,12 @@ async function reconcileTraceabilityRoots({ dryRun = false } = {}) {
 
   // Products whose root is missing entirely -> create/relink
   const productsSnap = await db.collection(COLLECTION_PRODUCTS).get();
+  const rootReader = createRequestDocumentReader(db.collection(COLLECTION_TRACEABILITY_ROOTS), ['productId']);
+  await rootReader.prime(productsSnap.docs.map(pDoc => pDoc.data()?.traceabilityDocId));
   for (const pDoc of productsSnap.docs) {
     const p = pDoc.data() || {};
     if (p.traceabilityDocId) {
-      const rSnap = await db.collection(COLLECTION_TRACEABILITY_ROOTS).doc(p.traceabilityDocId).get();
+      const rSnap = await rootReader.get(p.traceabilityDocId);
       if (rSnap.exists && (rSnap.data() || {}).productId === pDoc.id) continue;
     }
 
@@ -780,11 +783,13 @@ async function validateProductTraceability(productId) {
 async function findOrphanRoots({ limit = 200 } = {}) {
   const issues = [];
   const snap = await db.collection(COLLECTION_TRACEABILITY_ROOTS).limit(limit).get();
+  const prodReader = createRequestDocumentReader(db.collection(COLLECTION_PRODUCTS), ['productId']);
+  await prodReader.prime(snap.docs.map(doc => doc.data()?.productId));
   for (const doc of snap.docs) {
     const d = doc.data() || {};
     const pid = d.productId;
     if (!pid || typeof pid !== 'string') continue;
-    const p = await db.collection(COLLECTION_PRODUCTS).doc(pid).get();
+    const p = await prodReader.get(pid);
     if (!p.exists) {
       issues.push({
         type: ISSUE.ORPHAN_ROOT,

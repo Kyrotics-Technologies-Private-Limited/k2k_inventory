@@ -114,6 +114,40 @@ function membershipDate(value) {
   return value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
 }
 
+function summarizeUserMembership(userId, user, isAdmin = false) {
+  if (!user) return null;
+  const isMember = (user.isMember ?? user.isKpMember) === true;
+  const refundReview = isAdmin && user.membershipRefundReview?.status === 'needs_review'
+    ? user.membershipRefundReview : null;
+  if (!isMember && !user.membershipType && !refundReview) return null;
+
+  const membershipStart = membershipDate(user.membershipStart);
+  const membershipEnd = membershipDate(user.membershipEnd);
+  const active = isMember && membershipEnd !== null && membershipEnd.getTime() > Date.now();
+  const discount = user.discountPercentage;
+  return {
+    id: userId,
+    isMember,
+    active,
+    membershipType: user.membershipType ?? null,
+    membershipStart,
+    membershipEnd,
+    discountPercentage: active && Number.isFinite(discount) && discount >= 0 && discount <= 100 ? discount : 0,
+    uvm: user.uvm ?? null,
+    membershipSource: user.membershipSource ?? null,
+    membershipPaymentId: user.membershipPaymentId ?? null,
+    membershipRazorpayOrderId: user.membershipRazorpayOrderId ?? null,
+    membershipLastActivatedAt: membershipDate(user.membershipLastActivatedAt),
+    refundReview: refundReview ? {
+      refundId: refundReview.refundId,
+      paymentId: refundReview.paymentId,
+      matchesCurrentPayment: refundReview.paymentId === user.membershipPaymentId,
+    } : null,
+  };
+}
+
+exports.summarizeUserMembership = summarizeUserMembership;
+
 // Read membership state from the canonical user document.
 exports.getUserMemberships = async (req, res) => {
   try {
@@ -131,35 +165,8 @@ exports.getUserMemberships = async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
     
-    const user = userDoc.data();
-    const isMember = (user.isMember ?? user.isKpMember) === true;
-    const refundReview = req.user.isAdmin && user.membershipRefundReview?.status === 'needs_review'
-      ? user.membershipRefundReview : null;
-    if (!isMember && !user.membershipType && !refundReview) return res.status(200).json([]);
-
-    const membershipStart = membershipDate(user.membershipStart);
-    const membershipEnd = membershipDate(user.membershipEnd);
-    const active = isMember && membershipEnd !== null && membershipEnd.getTime() > Date.now();
-    const discount = user.discountPercentage;
-    return res.status(200).json([{
-      id: userId,
-      isMember,
-      active,
-      membershipType: user.membershipType ?? null,
-      membershipStart,
-      membershipEnd,
-      discountPercentage: active && Number.isFinite(discount) && discount >= 0 && discount <= 100 ? discount : 0,
-      uvm: user.uvm ?? null,
-      membershipSource: user.membershipSource ?? null,
-      membershipPaymentId: user.membershipPaymentId ?? null,
-      membershipRazorpayOrderId: user.membershipRazorpayOrderId ?? null,
-      membershipLastActivatedAt: membershipDate(user.membershipLastActivatedAt),
-      refundReview: refundReview ? {
-        refundId: refundReview.refundId,
-        paymentId: refundReview.paymentId,
-        matchesCurrentPayment: refundReview.paymentId === user.membershipPaymentId,
-      } : null,
-    }]);
+    const summary = summarizeUserMembership(userId, userDoc.data(), Boolean(req.user?.isAdmin));
+    return res.status(200).json(summary ? [summary] : []);
   } catch (error) {
     console.error("Error in getUserMemberships:", error);
     res.status(500).json({ error: error.message });

@@ -10,9 +10,11 @@ const {
   removeProductFromAllCategories,
 } = require('../services/categoryMembershipService');
 const { scheduleManifestRebuild } = require('../services/catalogManifestService');
+const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const {
   attachStockStatus,
   attachStockStatusToMany,
+  catalogWithStockAlerts,
   stripStockFieldsFromWrite,
 } = require('../services/productStockService');
 
@@ -37,13 +39,10 @@ async function resolveDeprecatedCategoryFields(categoryIds) {
     return { category: undefined, categories: [] };
   }
 
-  const names = [];
-  for (const catId of categoryIds) {
-    const doc = await db.collection(CATEGORIES).doc(catId).get();
-    if (doc.exists) {
-      names.push(doc.data().name);
-    }
-  }
+  const reader = createRequestDocumentReader(db.collection(CATEGORIES), ['name']);
+  await reader.prime(categoryIds);
+  const docs = await Promise.all(categoryIds.map(catId => reader.get(catId)));
+  const names = docs.filter(doc => doc.exists).map(doc => doc.data().name);
 
   return {
     category: names[0],
@@ -124,7 +123,10 @@ exports.createProduct = async (req, res) => {
 exports.getAllProducts = async (req, res) => {
   try {
     const snapshot = await db.collection(PRODUCTS).get();
-    const products = await attachStockStatusToMany(snapshot.docs.map(formatProduct));
+    const rawProducts = snapshot.docs.map(formatProduct);
+    const includeAlerts = req.query?.includeStockAlerts === 'true';
+    const catalog = includeAlerts ? await catalogWithStockAlerts(rawProducts) : null;
+    const products = catalog ? catalog.products : await attachStockStatusToMany(rawProducts);
     
     // Sort products by rank ascending (treating undefined/null as lowest priority, i.e., end of list)
     products.sort((a, b) => {
@@ -133,7 +135,7 @@ exports.getAllProducts = async (req, res) => {
       return rankA - rankB;
     });
 
-    res.status(200).json(products);
+    res.status(200).json(catalog ? { products, outOfStockVariants: catalog.outOfStockVariants } : products);
   } catch (error) {
     console.error('getAllProducts error:', error);
     res.status(500).json({ error: error.message });

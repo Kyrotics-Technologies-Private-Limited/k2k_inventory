@@ -22,8 +22,8 @@ interface CouponPage {
   nextCursor: string | null;
 }
 
-export async function getCoupons(cursor?: string) {
-  const { data } = await api.get<CouponPage>("/membership/coupons", { params: { cursor } });
+export async function getCoupons(cursor?: string, limit?: number) {
+  const { data } = await api.get<CouponPage>("/membership/coupons", { params: { cursor, limit } });
   return data;
 }
 

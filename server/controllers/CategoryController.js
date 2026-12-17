@@ -1,6 +1,7 @@
 const { db } = require('../firebase/firebase-config');
 const membershipService = require('../services/categoryMembershipService');
 const { scheduleManifestRebuild } = require('../services/catalogManifestService');
+const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 
 const CATEGORIES = 'categories';
 
@@ -38,26 +39,18 @@ function serializeCategory(id, data) {
 }
 
 async function urlLinkNameTaken(urlLinkName, excludeId = null) {
-  const byUrlName = await db.collection(CATEGORIES).where('urlLinkName', '==', urlLinkName).get();
-  for (const doc of byUrlName.docs) {
-    if (doc.id !== excludeId) return true;
+  const cap = excludeId ? 2 : 1;
+  const snapshots = await Promise.all([
+    db.collection(CATEGORIES).where('urlLinkName', '==', urlLinkName).limit(cap).get(),
+    db.collection(CATEGORIES).where('slug', '==', urlLinkName).limit(cap).get(),
+    db.collection(CATEGORIES).where('previousUrlLinkNames', 'array-contains', urlLinkName).limit(cap).get(),
+    db.collection(CATEGORIES).where('previousSlugs', 'array-contains', urlLinkName).limit(cap).get(),
+  ]);
+  for (const snap of snapshots) {
+    for (const doc of snap.docs) {
+      if (doc.id !== excludeId) return true;
+    }
   }
-
-  const bySlug = await db.collection(CATEGORIES).where('slug', '==', urlLinkName).get();
-  for (const doc of bySlug.docs) {
-    if (doc.id !== excludeId) return true;
-  }
-
-  const byPreviousUrl = await db.collection(CATEGORIES).where('previousUrlLinkNames', 'array-contains', urlLinkName).get();
-  for (const doc of byPreviousUrl.docs) {
-    if (doc.id !== excludeId) return true;
-  }
-
-  const byPreviousSlug = await db.collection(CATEGORIES).where('previousSlugs', 'array-contains', urlLinkName).get();
-  for (const doc of byPreviousSlug.docs) {
-    if (doc.id !== excludeId) return true;
-  }
-
   return false;
 }
 
@@ -152,31 +145,16 @@ function buildCategoryTree(categories) {
 }
 
 async function findCategoryBySlug(slug) {
-  const byUrlName = await db.collection(CATEGORIES).where('urlLinkName', '==', slug).limit(1).get();
-  if (!byUrlName.empty) {
-    const doc = byUrlName.docs[0];
-    return serializeCategory(doc.id, doc.data());
-  }
-
-  const bySlug = await db.collection(CATEGORIES).where('slug', '==', slug).limit(1).get();
-  if (!bySlug.empty) {
-    const doc = bySlug.docs[0];
-    return serializeCategory(doc.id, doc.data());
-  }
-
-  const byPreviousUrl = await db.collection(CATEGORIES).where('previousUrlLinkNames', 'array-contains', slug).limit(1).get();
-  if (!byPreviousUrl.empty) {
-    const doc = byPreviousUrl.docs[0];
-    return serializeCategory(doc.id, doc.data());
-  }
-
-  const byPreviousSlug = await db.collection(CATEGORIES).where('previousSlugs', 'array-contains', slug).limit(1).get();
-  if (!byPreviousSlug.empty) {
-    const doc = byPreviousSlug.docs[0];
-    return serializeCategory(doc.id, doc.data());
-  }
-
-  return null;
+  const [byUrlName, bySlug, byPreviousUrl, byPreviousSlug] = await Promise.all([
+    db.collection(CATEGORIES).where('urlLinkName', '==', slug).limit(1).get(),
+    db.collection(CATEGORIES).where('slug', '==', slug).limit(1).get(),
+    db.collection(CATEGORIES).where('previousUrlLinkNames', 'array-contains', slug).limit(1).get(),
+    db.collection(CATEGORIES).where('previousSlugs', 'array-contains', slug).limit(1).get(),
+  ]);
+  const hit = [byUrlName, bySlug, byPreviousUrl, byPreviousSlug].find(s => !s.empty);
+  if (!hit) return null;
+  const doc = hit.docs[0];
+  return serializeCategory(doc.id, doc.data());
 }
 
 // --- Controllers ---
@@ -423,21 +401,25 @@ exports.deleteCategory = async (req, res) => {
 
     // 2. Remove this categoryId from all products in the main products collection
     const productsMainSnap = await db.collection('products').where('categoryIds', 'array-contains', id).get();
-    for (const pDoc of productsMainSnap.docs) {
+    const catReader = createRequestDocumentReader(db.collection(CATEGORIES), ['name']);
+    const remainingIds = [];
+    const productUpdates = productsMainSnap.docs.map(pDoc => {
       const data = pDoc.data();
       const newCategoryIds = (data.categoryIds || []).filter(catId => catId !== id);
-      
-      const updates = {
+      remainingIds.push(...newCategoryIds);
+      return { ref: pDoc.ref, newCategoryIds };
+    });
+    await catReader.prime(remainingIds);
+    for (const { ref, newCategoryIds } of productUpdates) {
+      const names = (await Promise.all(newCategoryIds.map(catId => catReader.get(catId))))
+        .filter(d => d.exists)
+        .map(d => d.data().name);
+      batch.update(ref, {
         categoryIds: newCategoryIds,
-        updatedAt: new Date()
-      };
-
-      // Also update legacy display fields
-      const deprecated = await resolveDeprecatedCategoryFields(newCategoryIds);
-      updates.category = deprecated.category;
-      updates.categories = deprecated.categories;
-
-      batch.update(pDoc.ref, updates);
+        category: names[0],
+        categories: names,
+        updatedAt: new Date(),
+      });
     }
 
     // 3. Update child categories that have this category as parent

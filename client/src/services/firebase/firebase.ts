@@ -1,9 +1,6 @@
 // firebase.ts
 import { initializeApp } from "firebase/app";
-import { getAnalytics } from "firebase/analytics";
 import { getAuth } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
-import { getStorage } from "firebase/storage";
 
 // Optional: reCAPTCHA Enterprise (commented unless you're using it)
 // import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
@@ -21,10 +18,15 @@ const firebaseConfig = {
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
-const analytics = firebaseConfig.measurementId?.trim() ? getAnalytics(app) : undefined;
 const auth = getAuth(app);
-const db = getFirestore(app);
-const storage = getStorage(app);
+
+// Analytics must never block authentication or initialize Firestore/Storage.
+// Preserve the configured analytics integration, but only load it when enabled.
+if (firebaseConfig.measurementId?.trim() && typeof window !== "undefined") {
+  void import("firebase/analytics").then(async ({ getAnalytics, isSupported }) => {
+    if (await isSupported()) getAnalytics(app);
+  }).catch(() => { /* analytics is optional */ });
+}
 
 // Optional: reCAPTCHA Enterprise (Uncomment if using App Check)
 /*
@@ -43,6 +45,4 @@ try {
 }
 */
 
-export { app, analytics, auth, db, storage };
-
-export { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
+export { app, auth };

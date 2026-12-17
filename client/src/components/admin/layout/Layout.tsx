@@ -1,5 +1,7 @@
 import { Outlet } from "react-router-dom";
+import { Suspense } from "react";
 import Sidebar from "./Sidebar";
+import Loader from "../../common/Loader";
 
 const Layout = () => {
   return (
@@ -7,7 +9,9 @@ const Layout = () => {
       <Sidebar />
 
       <main className="flex-1 overflow-auto p-6">
-        <Outlet />
+        <Suspense fallback={<Loader text="Loading page..." />}>
+          <Outlet />
+        </Suspense>
       </main>
     </div>
   );

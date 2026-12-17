@@ -16,6 +16,17 @@ export default defineConfig(({ command, mode, isPreview }) => {
 
   return {
     plugins: [react(), tailwindcss()],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            "vendor-react": ["react", "react-dom", "react-router-dom"],
+            "vendor-firebase": ["firebase/app", "firebase/auth"],
+            "vendor-charts": ["recharts"],
+          },
+        },
+      },
+    },
     server: {
       proxy: {
         '/api': {

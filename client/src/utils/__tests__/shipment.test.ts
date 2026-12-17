@@ -1,0 +1,242 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
+import { DeliveryTracking, ShipmentSummary } from "../../components/admin/DeliveryTracking";
+import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
+import { orderApi, canDownloadInvoice } from "../../services/api/orderApi";
+import type { Order, TrackingInfo } from "../../types/order";
+import { applyTracking, scanTime, SHADOWFAX_TRACKING_PORTAL, shipmentView, trackingUrl } from "../shipment";
+import { verifiedCarrierDate } from "../orderProgress";
+
+const api = vi.hoisted(() => ({ post: vi.fn(), get: vi.fn(), patch: vi.fn(), put: vi.fn() }));
+vi.mock("../../services/api/api", () => ({ default: api }));
+beforeEach(() => vi.clearAllMocks());
+afterEach(() => vi.unstubAllEnvs());
+
+const base: Order = { id: "mock", userId: "owner", status: "placed", total_amount: 500 };
+const booked: Order = { ...base, status: "processing", shipmentBooking: { state: "booked" },
+  logistics: { awb_number: "MOCK42", status: "assigned_for_pickup" } };
+const scan = "2027-02-28T19:15:00Z";
+const normalized: TrackingInfo = {
+  order_id: "mock", order_status: "Shipped", tracking_number: "MOCK42", carrier: "Shadowfax",
+  status: "Not Contactable", status_code: "nc", pickup_confirmed: true, picked_at: scan,
+  history: [], estimated_delivery_date: "2027-03-03", customer_track_url: null, refresh: "ok",
+  logistics: null, last_tracking_event: { status: "Not Contactable", status_code: "nc",
+    timestamp: scan, location: "Hub", description: "No answer" },
+};
+
+describe("Admin delivery and tracking", () => {
+  it.each([
+    ["Cancelled", "cancelled_by_customer", "cancelledDate"],
+    ["Returned", "rto_d", "returnedDate"],
+    ["Delivered", "delivered", "deliveredDate"],
+  ] as const)("requires a matching carrier scan for the %s date", (stage, code, field) => {
+    const data = { ...normalized, order_status: stage };
+    const order = applyTracking(booked, data);
+    expect(order[field]).toBeUndefined();
+    expect(shipmentView(order).status).toBe(stage);
+    expect(shipmentView(order, data).exception).toBe(false);
+    const updated = applyTracking(booked, { ...data, last_tracking_event: {
+      timestamp: scan, status: stage, status_code: code,
+    } });
+    if (field === "deliveredDate") {
+      // Legacy exact delivery evidence is read-only; it must not masquerade as
+      // a persisted, provenance-tagged deliveredDate.
+      expect(updated.deliveredDate).toBeUndefined();
+      expect(verifiedCarrierDate(updated, field)?.toISOString()).toBe(scan.replace("Z", ".000Z"));
+    } else expect(updated[field]).toBe(scan);
+  });
+
+  it("ignores failed and mismatched updates", () => {
+    const sameScan = { ...booked, logistics: { ...booked.logistics, last_updated: scan } };
+    const failed = applyTracking(sameScan, { ...normalized, refresh: "failed" });
+    expect(failed.status).toBe(sameScan.status);
+    expect(verifiedCarrierDate(failed, "shippedDate")?.toISOString()).toBe(scan.replace("Z", ".000Z"));
+    expect(applyTracking(booked, { ...normalized, refresh: "failed" }).status).toBe("shipped");
+    expect(applyTracking(booked, { ...normalized, tracking_number: "OTHER" })).toBe(booked);
+    expect(applyTracking(booked, { ...normalized, order_id: "OTHER" })).toBe(booked);
+  });
+
+  it("keeps the verified forward estimate at a pickup-side hub", () => {
+    const data = { ...normalized, order_status: "Shipped", status: "Received at pickup-side hub", status_code: "recd_at_rev_hub" };
+    expect(shipmentView(booked, data).expected).toBe("3 Mar 2027");
+  });
+
+  it("fetches a PDF and cancels through the atomic status endpoint without discarded stock reads", async () => {
+    api.get.mockResolvedValueOnce({ data: { type: "text/html" } });
+    await expect(orderApi.downloadInvoiceFile("mock")).rejects.toThrow("Expected an invoice PDF");
+    expect(api.get).toHaveBeenCalledWith("/orders/mock/invoice?download=true", { responseType: "blob" });
+    api.patch.mockResolvedValueOnce({ data: {} });
+    await orderApi.updateOrderStatus("mock", { status: "cancelled" });
+    expect(api.patch).toHaveBeenCalledWith("/orders/mock/status", { status: "cancelled" });
+    expect(api.get).toHaveBeenCalledTimes(1);
+  });
+  it.each(["pending", "review", "rejected", "booked"] as const)("handles %s without an AWB", state => {
+    const order = { ...base, shipmentBooking: { state } };
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order, onUpdate: vi.fn() }));
+    expect(html).toContain(({ pending: "Booking pending", review: "Check Shadowfax 360",
+      rejected: "Booking rejected", booked: "Booked" })[state]);
+    expect(html).not.toContain("Refresh Tracking");
+    expect(html).not.toContain("Track Order");
+    expect(html.includes("Awaiting delivery estimate from Shadowfax.")).toBe(state === "booked");
+  });
+
+  it("does not infer pickup from a booking, assignment or shipped stage", () => {
+    expect(shipmentView(booked)).toMatchObject({ awb: "MOCK42", partner: "Shadowfax",
+      status: "Pickup assigned", pickup: "Not confirmed", expected: "Awaiting delivery estimate from Shadowfax." });
+    expect(shipmentView({ ...booked, status: "shipped" }).pickup).toBe("Not confirmed");
+  });
+
+  it("uses actual scans, revised estimates and exception remarks", () => {
+    const view = shipmentView(booked, normalized);
+    expect(view).toMatchObject({ status: "Not contactable", exception: true, location: "Hub", remarks: "No answer",
+      expected: "3 Mar 2027" });
+    expect(view.pickup).toContain("1 Mar 2027");
+    expect(view.last).toContain("IST");
+    expect(scanTime({ _seconds: Date.parse(scan) / 1000 })).toBe(view.last);
+    expect(scanTime("2027-01-05")).toBeNull();
+    expect(shipmentView(booked, { ...normalized, estimated_delivery_date: "2027-03-02" }).expected).toBe("2 Mar 2027");
+  });
+
+  it.each(["2027-02-29", "5 days", null])("rejects invalid or absent estimates (%s)", date => {
+    expect(shipmentView({ ...booked, estimated_delivery_date: date, estimated_delivery_source: "shadowfax_booking" }).expected)
+      .toBe("Awaiting delivery estimate from Shadowfax.");
+  });
+
+  it("suppresses artificial legacy dates and server receipt times", () => {
+    const legacy = { ...booked, updated_at: scan, estimated_delivery_date: "2027-03-01",
+      logistics: { ...booked.logistics, last_updated: scan, estimated_delivery_date: "2027-03-04" } };
+    expect(shipmentView({ ...legacy, estimated_delivery_source: "configured_fallback" }).expected).toMatch(/^Awaiting/);
+    expect(shipmentView({ ...legacy, estimated_delivery_source: "shadowfax_serviceability" }).expected).toMatch(/^Awaiting/);
+    expect(shipmentView(legacy).last).toBeNull();
+    expect(shipmentView(legacy).expected).toBe("4 Mar 2027");
+    expect(shipmentView({ ...legacy, estimated_delivery_source: "shadowfax_booking" }).expected).toBe("1 Mar 2027");
+    expect(renderToStaticMarkup(createElement(ShipmentSummary, { order: base }))).toBe("");
+  });
+
+  it.each(["delivered", "cancelled", "returned", "return requested"] as const)("stops forward estimates for %s", status => {
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: { ...booked, status }, onUpdate: vi.fn() }));
+    expect(html).not.toContain("Refresh Tracking");
+    expect(html).not.toContain("Awaiting delivery");
+  });
+
+  it("opens the stored carrier-provided link for the correct production AWB", () => {
+    const url = "https://tracker.shadowfax.in/#/track/MOCK42/Fwd/mocktoken";
+    const linked = { ...booked, customer_track_url: url };
+    expect(trackingUrl(linked, "production")).toBe(url);
+    expect(trackingUrl(linked, "testing")).toBe(SHADOWFAX_TRACKING_PORTAL);
+    vi.stubEnv("MODE", "production");
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: linked, onUpdate: vi.fn() }));
+    expect(html).toContain('aria-label="Refresh Tracking"');
+    expect(html).toContain("Track Order");
+    expect(html).toContain(`href="${url}"`);
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).not.toContain("Copy the AWB to track on Shadowfax.");
+    expect(html).not.toContain("Booking status");
+    expect(html).not.toContain("Shipping method");
+  });
+
+  it("falls back to the official portal for missing, guessed, unsafe or mismatched links", () => {
+    expect(trackingUrl(booked, "production")).toBe(SHADOWFAX_TRACKING_PORTAL);
+    for (const url of ["javascript:alert(1)", "https://tracker.shadowfax.in.evil.test/#/track/MOCK42",
+      "https://tracker.shadowfax.in/track/MOCK42", "https://tracker.shadowfax.in/#/track/OTHER",
+      "http://tracker.shadowfax.in/#/track/MOCK42", "https://user@tracker.shadowfax.in/#/track/MOCK42",
+      "https://tracker.shadowfax.in/?redirect=external/#/track/MOCK42"]) {
+      expect(trackingUrl({ ...booked, customer_track_url: url }, "production")).toBe(SHADOWFAX_TRACKING_PORTAL);
+    }
+    expect(trackingUrl({ ...booked, carrier: "another-carrier" }, "production")).toBeNull();
+    expect(trackingUrl(base, "production")).toBeNull();
+    expect(trackingUrl({ ...booked, logistics: { ...booked.logistics, status: "cancelled_by_customer" } }, "production")).toBeNull();
+    vi.stubEnv("MODE", "production");
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked, onUpdate: vi.fn() }));
+    expect(html).toContain(`href="${SHADOWFAX_TRACKING_PORTAL}"`);
+    expect(html).toContain("Copy the AWB to track on Shadowfax.");
+  });
+
+  it("renders order lists without requesting tracking and posts only to the admin refresh route", async () => {
+    for (const history of [true, false]) renderToStaticMarkup(createElement(ShipmentSummary, { order: booked, history }));
+    expect(api.post).not.toHaveBeenCalled();
+    expect(api.get).not.toHaveBeenCalled();
+    api.post.mockResolvedValueOnce({ data: normalized });
+    expect(await orderApi.refreshTracking(base.id)).toEqual(normalized);
+    expect(api.post).toHaveBeenCalledWith("/orders/mock/track/refresh", {}, { timeout: 20000 });
+    api.post.mockRejectedValueOnce(new Error("Offline"));
+    await expect(orderApi.refreshTracking(base.id)).rejects.toThrow("Offline");
+    api.post.mockResolvedValueOnce({ data: { ...normalized, order_id: "wrong" } });
+    await expect(orderApi.refreshTracking(base.id)).rejects.toThrow("Unexpected");
+    expect(api.patch).not.toHaveBeenCalled();
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it("retains status, invoice and cancellation routing", async () => {
+    api.patch.mockResolvedValueOnce({ data: {} });
+    await orderApi.updateOrderStatus("mock", { status: "processing", deliveryCity: "Kolkata" });
+    expect(api.patch).toHaveBeenCalledWith("/orders/mock/status", { status: "processing", deliveryCity: "Kolkata" });
+    await orderApi.cancelOrder("mock");
+    expect(api.put).toHaveBeenCalledWith("/orders/mock/cancel", {});
+    expect(canDownloadInvoice("processing")).toBe(true);
+    expect(canDownloadInvoice("out for delivery")).toBe(true);
+    expect(canDownloadInvoice("cancelled")).toBe(false);
+  });
+
+  it("shows Track Order link only on customer history when tracking URL is valid", () => {
+    const tableHtml = renderToStaticMarkup(createElement(ShipmentSummary, { order: booked }));
+    expect(tableHtml).toContain("AWB MOCK42");
+    expect(tableHtml).not.toContain("Track Order");
+
+    const historyHtml = renderToStaticMarkup(createElement(ShipmentSummary, { order: booked, history: true }));
+    expect(historyHtml).toContain("Track Order");
+    expect(historyHtml).toContain(SHADOWFAX_TRACKING_PORTAL);
+
+    const cancelledHistoryHtml = renderToStaticMarkup(
+      createElement(ShipmentSummary, { order: { ...booked, status: "cancelled" }, history: true }),
+    );
+    expect(cancelledHistoryHtml).not.toContain("Track Order");
+  });
+
+  it("keeps Refresh Tracking enabled for returning shipments while hiding forward estimates", () => {
+    const returningOrder: Order = {
+      ...booked,
+      status: "returning",
+      logistics: { awb_number: "MOCK42", status: "rto" },
+    };
+    const view = shipmentView(returningOrder);
+    expect(view.status).toBe("Returning to origin");
+    expect(view.terminal).toBe(false);
+    expect(view.expected).toBeNull();
+
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: returningOrder, onUpdate: vi.fn() }));
+    expect(html).toContain("Refresh Tracking");
+    expect(html).toContain("Shadowfax staging");
+    expect(html).toContain("Track Order");
+    expect(html).toContain(SHADOWFAX_TRACKING_PORTAL);
+    expect(html).not.toContain("Awaiting delivery");
+  });
+
+  it("renders cancellation restock notice only when restock is confirmed", () => {
+    const unconfirmed = renderToStaticMarkup(
+      createElement(OrderCancellationNotice, { order: { restocked: false } }),
+    );
+    expect(unconfirmed).toContain("Verify stock in Stock Management.");
+    expect(unconfirmed).not.toContain("Restocked");
+
+    const confirmed = renderToStaticMarkup(
+      createElement(OrderCancellationNotice, {
+        order: { restocked: true },
+        cancelledDateText: "15 December 2026 at 9:30 pm",
+      }),
+    );
+    expect(confirmed).toContain("Cancelled on 15 December 2026 at 9:30 pm.");
+    expect(confirmed).toContain("Reserved items have been restocked to inventory.");
+    expect(confirmed).toContain("Restocked");
+
+    const preCutover = renderToStaticMarkup(
+      createElement(OrderCancellationNotice, {
+        order: { restocked: true, warehouseRestockReviewRequired: true },
+      }),
+    );
+    expect(preCutover).toContain("Check the physical stock returned for this pre-cutover order");
+    expect(preCutover).not.toContain("Restocked");
+  });
+});

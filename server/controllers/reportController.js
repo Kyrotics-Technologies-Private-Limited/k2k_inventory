@@ -1,4 +1,5 @@
 const admin = require('firebase-admin');
+const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const db = admin.firestore();
 const ordersCollection = db.collection('orders');
 const usersCollection = db.collection('users');
@@ -133,22 +134,35 @@ exports.getInvoiceReports = async (req, res) => {
         .orderBy('createdAt', 'desc');
     }
 
+    const reportFields = [
+      'status', 'userId', 'address', 'address_id', 'items', 'tax',
+      'shipping_fee', 'discount', 'orderNumber', 'invoiceNumber',
+      'invoiceDate', 'deliveredDate', 'createdAt', 'kp_discount_percentage',
+      'total_amount', 'gstIncludingSubtotal', 'invoiceUrl',
+    ];
+    if (typeof query.select === 'function') {
+      query = query.select(...reportFields);
+    }
+
     const snapshot = await query.get();
+    const delivered = snapshot.docs.filter(doc => String(doc.data().status || '').toLowerCase() === 'delivered');
+    const users = createRequestDocumentReader(usersCollection, ['name', 'email']);
+    const addresses = createRequestDocumentReader(addressesCollection, ['state']);
+    await Promise.all([
+      users.prime(delivered.map(doc => doc.data().userId)),
+      addresses.prime(delivered.map(doc => { const data = doc.data(); return data.address?.state ? null : data.address_id; })),
+    ]);
 
     const allInvoiceRows = [];
 
-    for (const doc of snapshot.docs) {
+    for (const doc of delivered) {
       const data = doc.data();
-      const statusLower = (data.status || '').toString().toLowerCase();
-      if (statusLower !== 'delivered') {
-        continue;
-      }
 
       // ── Customer name ──────────────────────────────────────────────────
       let customerName = 'Unknown Customer';
       if (data.userId) {
         try {
-          const userDoc = await usersCollection.doc(data.userId).get();
+          const userDoc = await users.get(data.userId);
           if (userDoc.exists) {
             const u = userDoc.data();
             customerName = u.name || u.email || customerName;
@@ -163,7 +177,7 @@ exports.getInvoiceReports = async (req, res) => {
         place = data.address.state;
       } else if (data.address_id) {
         try {
-          const addr = await addressesCollection.doc(data.address_id).get();
+          const addr = await addresses.get(data.address_id);
           if (addr.exists) {
             place = addr.data().state || place;
           }
@@ -245,6 +259,7 @@ exports.getInvoiceReports = async (req, res) => {
 
         allInvoiceRows.push({
           orderId: doc.id,
+          orderNumber: data.orderNumber || doc.id,
           customerName,
           invoiceNumber: data.invoiceNumber || `K2K-${doc.id.slice(-6)}`,
           invoiceDate:

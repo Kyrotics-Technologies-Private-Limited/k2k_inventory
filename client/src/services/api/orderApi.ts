@@ -4,7 +4,7 @@ import api from '../api/api';
 import type {
   Order,
  
-  // TrackingInfo,
+  TrackingInfo,
   CreateOrderPayload,
   
   UpdateOrderStatusPayload
@@ -19,7 +19,24 @@ import type {
 //   return await user.getIdToken();
 // };
 
+export const canDownloadInvoice = (status?: string) =>
+  ["processing", "shipped", "out for delivery", "delivered"].includes(status?.toLowerCase() || "");
+
+async function fetchInvoicePdf(orderId: string): Promise<Blob> {
+  const response = await api.get(`/orders/${orderId}/invoice?download=true`, { responseType: "blob" });
+  if (response.data.type !== "application/pdf") throw new Error("Expected an invoice PDF");
+  return response.data;
+}
+
 export const orderApi = {
+  refreshTracking: async (orderId: string): Promise<TrackingInfo> => {
+    const { data } = await api.post<TrackingInfo>(
+      `/orders/${encodeURIComponent(orderId)}/track/refresh`, {}, { timeout: 20000 }
+    );
+    if (data?.order_id !== orderId) throw new Error("Unexpected tracking response");
+    return data;
+  },
+
   createOrder: async (payload: CreateOrderPayload): Promise<Order> => {
     //const token = await getAuthToken();
     const response = await api.post(`/orders/create`, payload, {
@@ -58,7 +75,7 @@ export const orderApi = {
 
   cancelOrder: async (orderId: string): Promise<void> => {
     //const token = await getAuthToken();
-    await api.put(`/orders/${orderId}/cancel`, null);
+    await api.put(`/orders/${orderId}/cancel`, {});
   },
 
   // getTracking: async (orderId: string): Promise<TrackingInfo> => {
@@ -69,64 +86,57 @@ export const orderApi = {
   //   return response.data;
   // },
 
-    getInvoice: async (orderId: string): Promise<{ invoiceUrl?: string; invoiceNumber?: string }> => {
-    const response = await api.get(`/orders/${orderId}/invoice`);
+  downloadInvoiceFile: async (orderId: string, orderNumber?: string): Promise<void> => {
+    const url = URL.createObjectURL(await fetchInvoicePdf(orderId));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `Invoice-${orderNumber || orderId}.pdf`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  printInvoice: async (orderId: string): Promise<void> => {
+    const url = URL.createObjectURL(await fetchInvoicePdf(orderId));
+    const frame = document.createElement("iframe");
+    frame.title = "Invoice print preview";
+    frame.style.cssText = "position:fixed;left:-9999px;width:1px;height:1px;border:0";
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        frame.remove();
+        URL.revokeObjectURL(url);
+      };
+      const fail = () => {
+        cleanup();
+        reject(new Error("Unable to open invoice for printing"));
+      };
+      let timer = window.setTimeout(fail, 30000);
+      frame.onerror = fail;
+      frame.onload = () => {
+        const viewer = frame.contentWindow;
+        if (!viewer) return fail();
+        window.clearTimeout(timer);
+        // Some browser PDF viewers do not dispatch afterprint.
+        timer = window.setTimeout(cleanup, 120000);
+        try {
+          viewer.addEventListener("afterprint", cleanup, { once: true });
+          viewer.focus();
+          viewer.print();
+          resolve();
+        } catch {
+          fail();
+        }
+      };
+      frame.src = url;
+      document.body.appendChild(frame);
+    });
+  },
+
+  updateOrderStatus: async (orderId: string, payload: UpdateOrderStatusPayload): Promise<{ awb?: string; existing?: boolean }> => {
+    const response = await api.patch(`/orders/${orderId}/status`, payload);
     return response.data;
   },
 
-  downloadInvoiceFile: async (orderId: string, invoiceUrl?: string): Promise<void> => {
-    if (invoiceUrl) {
-      window.open(invoiceUrl, '_blank');
-      return;
-    }
-    const res = await api.get(`/orders/${orderId}/invoice`);
-    if (res.data?.invoiceUrl) {
-      window.open(res.data.invoiceUrl, '_blank');
-    } else {
-      const blobRes = await api.get(`/orders/${orderId}/invoice?download=true`, {
-        responseType: 'blob',
-      });
-      const blob = new Blob([blobRes.data], { type: 'application/pdf' });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `Invoice-${orderId}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(link);
-    }
-  },
-
-updateOrderStatus: async (orderId: string, payload: UpdateOrderStatusPayload): Promise<void> => {
-    //const token = await getAuthToken();
-    await api.patch(`/orders/${orderId}/status`, payload);
-  },
-
-  // Function to refresh inventory data after order cancellation
-  refreshInventoryAfterCancellation: async (orderId: string): Promise<void> => {
-    try {
-      // Get the order details to know which variants were affected
-      const order = await orderApi.getOrderById(orderId);
-      
-      if (order.items && order.items.length > 0) {
-        // Import variantApi dynamically to avoid circular dependencies
-        const { default: variantApi } = await import('./variantApi');
-        
-        // Refresh inventory data for affected products
-        for (const item of order.items) {
-          if (item.product_id) {
-            try {
-              // Refresh variants for this product
-              await variantApi.getVariantsByProductId(item.product_id);
-            } catch (error) {
-              console.warn(`Failed to refresh inventory for product ${item.product_id}:`, error);
-            }
-          }
-        }
-      }
-    } catch (error) {
-      console.warn('Failed to refresh inventory data:', error);
-    }
-  }
 };

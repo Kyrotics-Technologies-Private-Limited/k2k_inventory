@@ -1,12 +1,12 @@
+import { orderPricing, rupees } from "../../orderPricing";
 import React, { useEffect, useState, useMemo } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import api from "../../services/api/api";
-import { orderApi } from "../../services/api/orderApi";
+import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import { productApi } from "../../services/api/productApi";
 import { membershipApi } from "../../services/api/membershipApi";
-import type { OrderStatus, OrderItem } from "../../types/order";
-import { auth } from "../../services/firebase/firebase";
-import { onAuthStateChanged } from "firebase/auth";
+import type { OrderStatus, OrderItem, Shipment } from "../../types/order";
+import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
 import { toast } from "react-toastify";
@@ -28,7 +28,8 @@ import {
   X
 } from "lucide-react";
 
-interface CustomerOrder {
+interface CustomerOrder extends Shipment {
+  orderNumber?: string;
   id: string;
   userId?: string;
   created_at?: string;
@@ -42,7 +43,6 @@ interface CustomerOrder {
   payment_status?: string;
   payment_id?: string;
   transaction_id?: string;
-  tracking_number?: string;
   invoiceUrl?: string;
   shipping_fee?: number;
   discount?: number;
@@ -116,7 +116,6 @@ const CustomerDetailsPage: React.FC = () => {
   const [membershipUnavailable, setMembershipUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isAuthChecked, setIsAuthChecked] = useState(false);
 
   // Search & Filters matching user screenshot
   const [searchInput, setSearchInput] = useState("");
@@ -140,22 +139,9 @@ const CustomerDetailsPage: React.FC = () => {
   };
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setIsAuthChecked(true);
-      if (!user) {
-        setLoading(false);
-        setError("Please log in to view customer details");
-        navigate("/admin/login");
-      }
-    });
-
-    return () => unsubscribe();
-  }, [navigate]);
-
-  useEffect(() => {
-    if (!isAuthChecked || !customerId) return;
+    if (!customerId) return;
     fetchCustomerAndOrders();
-  }, [customerId, isAuthChecked]);
+  }, [customerId]);
 
   const fetchCustomerAndOrders = async () => {
     setLoading(true);
@@ -169,13 +155,18 @@ const CustomerDetailsPage: React.FC = () => {
       setCustomer(fetchedCustomer);
       setOrders(fetchedOrders);
 
-      try {
-        const [record] = fetchedCustomer.profileStatus === "missing" ? [] : await membershipApi.getUserMemberships(customerId!);
-        setMembership(record ?? null);
+    if (res.data.membership !== undefined) {
+        setMembership(res.data.membership ?? null);
         setMembershipUnavailable(fetchedCustomer.profileStatus === "missing");
-      } catch {
-        setMembership(null);
-        setMembershipUnavailable(true);
+      } else {
+        try {
+          const [record] = fetchedCustomer.profileStatus === "missing" ? [] : await membershipApi.getUserMemberships(customerId!);
+          setMembership(record ?? null);
+          setMembershipUnavailable(fetchedCustomer.profileStatus === "missing");
+        } catch {
+          setMembership(null);
+          setMembershipUnavailable(true);
+        }
       }
 
       // 4. Resolve product images for all items
@@ -190,32 +181,37 @@ const CustomerDetailsPage: React.FC = () => {
 
   const resolveItemImages = async (orderList: CustomerOrder[]) => {
     const toFetch: Record<string, string> = {};
+    const missingIds = new Set<string>();
 
     for (const ord of orderList) {
-      if (Array.isArray(ord.items)) {
-        for (const item of ord.items) {
-          const pId = item.productId || item.product_id;
-          if (!pId) continue;
+      if (!Array.isArray(ord.items)) continue;
+      for (const item of ord.items) {
+        const pId = item.productId || item.product_id;
+        if (!pId) continue;
 
-          if (item.image || item.imageUrl) {
-            toFetch[pId] = item.image || item.imageUrl || "";
-            continue;
-          }
-
-          if (!productImages[pId]) {
-            try {
-              const p = await productApi.getProductById(pId);
-              const img =
-                p.images?.main ||
-                (Array.isArray(p.images?.gallery) ? p.images.gallery[0] : null) ||
-                p.images?.banner;
-              if (img) toFetch[pId] = img;
-            } catch (pErr) {
-              // ignore
-            }
-          }
+        if (item.image || item.imageUrl) {
+          toFetch[pId] = item.image || item.imageUrl || "";
+        } else if (!productImages[pId] && !toFetch[pId]) {
+          missingIds.add(pId);
         }
       }
+    }
+
+    if (missingIds.size > 0) {
+      await Promise.allSettled(
+        [...missingIds].map(async (pId) => {
+          try {
+            const p = await productApi.getProductById(pId);
+            const img =
+              p.images?.main ||
+              (Array.isArray(p.images?.gallery) ? p.images.gallery[0] : null) ||
+              p.images?.banner;
+            if (img) toFetch[pId] = img;
+          } catch {
+            // ignore missing product image
+          }
+        })
+      );
     }
 
     if (Object.keys(toFetch).length > 0) {
@@ -237,7 +233,7 @@ const CustomerDetailsPage: React.FC = () => {
           label: "Placed",
           dotColor: "bg-blue-600",
           textColor: "text-blue-600",
-          subtitle: "Your order is on the way",
+          subtitle: "Order received",
         };
       case "processing":
         return {
@@ -253,6 +249,27 @@ const CustomerDetailsPage: React.FC = () => {
           textColor: "text-indigo-600",
           subtitle: "Your order is on the way",
         };
+      case "out for delivery":
+        return {
+          label: "Out for Delivery",
+          dotColor: "bg-sky-600",
+          textColor: "text-sky-600",
+          subtitle: "Out for delivery to customer",
+        };
+      case "returning":
+        return {
+          label: "Returning",
+          dotColor: "bg-orange-500",
+          textColor: "text-orange-600",
+          subtitle: "Shipment returning to origin",
+        };
+      case "return requested":
+        return {
+          label: "Return Requested",
+          dotColor: "bg-amber-500",
+          textColor: "text-amber-600",
+          subtitle: "Return requested",
+        };
       case "delivered":
         return {
           label: "Delivered",
@@ -265,7 +282,7 @@ const CustomerDetailsPage: React.FC = () => {
           label: "Cancelled",
           dotColor: "bg-red-600",
           textColor: "text-red-600",
-          subtitle: "Order cancelled & restocked",
+          subtitle: "Order cancelled",
         };
       case "returned":
         return {
@@ -325,7 +342,7 @@ const CustomerDetailsPage: React.FC = () => {
       // 2. Search Query Filter
       if (activeSearchQuery) {
         const q = activeSearchQuery.toLowerCase();
-        const matchId = ord.id?.toLowerCase().includes(q);
+        const matchId = ord.orderNumber?.toLowerCase().includes(q) || ord.id?.toLowerCase().includes(q);
         const matchItem = ord.items?.some((it) =>
           (it.name || it.productName || "").toLowerCase().includes(q)
         );
@@ -651,27 +668,28 @@ const CustomerDetailsPage: React.FC = () => {
               const orderTotal = Number(ord.total ?? ord.total_amount ?? 0);
               const items = Array.isArray(ord.items) && ord.items.length > 0 ? ord.items : [];
               const statusDisplay = getStatusDisplay(ord.status);
+              const pricing = orderPricing(ord);
 
               return (
                 <div
                   key={ord.id}
                   className="bg-white rounded-xl border border-gray-200 shadow-xs hover:border-gray-300 transition overflow-hidden"
                 >
-                  {/* Top Row: Order ID & Placed Date (Matching Screenshot) */}
+                  {/* Top Row: Order Number & Placed Date (Matching Screenshot) */}
                   <div
                     onClick={() => navigate(`/admin/orders/${ord.id}`)}
                     className="px-6 py-3.5 border-b border-gray-100 flex flex-wrap items-center justify-between text-xs sm:text-sm cursor-pointer hover:bg-gray-50/60 transition"
                   >
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-gray-900">Order ID:</span>
-                      <span className="font-mono text-blue-600 font-bold hover:underline">{ord.id}</span>
+                      <span className="font-semibold text-gray-900">Order Number:</span>
+                      <span className="font-mono text-blue-600 font-bold hover:underline">{ord.orderNumber || ord.id}</span>
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          copyToClipboard(ord.id, `ord-${ord.id}`);
+                          copyToClipboard(ord.orderNumber || ord.id, `ord-${ord.id}`);
                         }}
                         className="text-gray-400 hover:text-gray-600 p-0.5 cursor-pointer"
-                        title="Copy Order ID"
+                        title="Copy Order Number"
                       >
                         {copiedKey === `ord-${ord.id}` ? (
                           <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -686,14 +704,13 @@ const CustomerDetailsPage: React.FC = () => {
                     </div>
                   </div>
 
+                  <ShipmentSummary order={ord} history />
                   {/* Items Rows */}
                   {items.length > 0 ? (
                     items.map((item, idx) => {
                       const pId = item.productId || item.product_id || "";
                       const resolvedImg = item.image || item.imageUrl || productImages[pId] || null;
-                      const unitPrice = Number(item.unit_price ?? item.price ?? 0);
-                      const qty = item.quantity || 1;
-                      const itemTotal = unitPrice * qty;
+                      const { qty, itemTotal } = pricing.lines[idx];
 
                       return (
                         <div
@@ -769,7 +786,7 @@ const CustomerDetailsPage: React.FC = () => {
                           {/* Center: Price (Matching Screenshot) */}
                           <div className="md:px-8">
                             <span className="text-base sm:text-lg font-bold text-gray-900">
-                              {"\u20B9"}{itemTotal.toLocaleString("en-IN")}
+                              {rupees(itemTotal)}
                             </span>
                           </div>
 
@@ -789,15 +806,15 @@ const CustomerDetailsPage: React.FC = () => {
                                 onClick={async (e) => {
                                   e.stopPropagation();
                                   try {
-                                    toast.info("Downloading official K2K invoice...");
-                                    await orderApi.downloadInvoiceFile(ord.id, ord.invoiceUrl);
+                                    await orderApi.downloadInvoiceFile(ord.id, ord.orderNumber);
                                     toast.success("Invoice downloaded successfully");
-                                  } catch (err) {
+                                  } catch {
                                     toast.error("Failed to download invoice");
                                   }
                                 }}
                                 className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1 hover:underline cursor-pointer"
-                                title="Download Official Tax Invoice PDF"
+                                disabled={!canDownloadInvoice(ord.status)}
+                                title={canDownloadInvoice(ord.status) ? "Download invoice" : "Invoice unavailable for this status"}
                               >
                                 <Download className="w-3.5 h-3.5" />
                                 <span>Invoice</span>
@@ -848,15 +865,15 @@ const CustomerDetailsPage: React.FC = () => {
                             onClick={async (e) => {
                               e.stopPropagation();
                               try {
-                                toast.info("Downloading official K2K invoice...");
-                                await orderApi.downloadInvoiceFile(ord.id, ord.invoiceUrl);
+                                await orderApi.downloadInvoiceFile(ord.id, ord.orderNumber);
                                 toast.success("Invoice downloaded successfully");
-                              } catch (err) {
+                              } catch {
                                 toast.error("Failed to download invoice");
                               }
                             }}
                             className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1 hover:underline cursor-pointer"
-                            title="Download Official Tax Invoice PDF"
+                            disabled={!canDownloadInvoice(ord.status)}
+                            title={canDownloadInvoice(ord.status) ? "Download invoice" : "Invoice unavailable for this status"}
                           >
                             <Download className="w-3.5 h-3.5" />
                             <span>Invoice</span>

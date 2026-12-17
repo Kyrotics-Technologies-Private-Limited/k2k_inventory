@@ -1,6 +1,4 @@
-import * as XLSX from "xlsx";
-import { saveAs } from "file-saver";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { productApi } from "../../services/api/productApi";
 import variantApi from "../../services/api/variantApi";
 import type { Product } from "../../types";
@@ -16,15 +14,16 @@ const OutOfStockPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const navigate = useNavigate();
   const location = useLocation();
+  const loaded = useRef(false);
 
   const fetchProductsAndVariants = async () => {
     setLoading(true);
     try {
-      const allProducts: Product[] = await productApi.getAllProducts();
+      const [allProducts, allVariants] = await Promise.all([productApi.getAllProducts(), variantApi.getVariants()]);
       setProducts(allProducts);
       
       // Fetch all variants in a single bulk request instead of N parallel requests
-      const allVariants = await variantApi.getVariants();
+
       
       const map: Record<string, Variant[]> = {};
       allProducts.forEach((product) => {
@@ -39,11 +38,6 @@ const OutOfStockPage: React.FC = () => {
       
       setVariantsMap(map);
       
-      // Debug: Log the first product's variants to see the structure
-      if (allProducts.length > 0 && allVariants.length > 0) {
-        console.log('Sample variant data:', allVariants[0]);
-        console.log('Sample product:', allProducts[0]);
-      }
     } catch (err) {
       console.error('Error fetching data:', err);
     } finally {
@@ -52,59 +46,58 @@ const OutOfStockPage: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchProductsAndVariants();
-  }, []);
-
-  // Refresh data when location changes (e.g., returning from variant edit page)
-  useEffect(() => {
+    if (!loaded.current || location.state?.refreshVariants) {
+      loaded.current = true;
+      void fetchProductsAndVariants();
+    }
     if (location.state?.refreshVariants) {
-      fetchProductsAndVariants();
-      // Clear the refresh flag to prevent unnecessary refreshes
       navigate(location.pathname, { replace: true, state: {} });
     }
-  }, [location, navigate]);
+  }, [location.state, location.pathname, navigate]);
 
   // Filter products with out of stock or low stock variants (excluding sample products)
-  const filtered = products
-    .filter((product) => !product.isSample)
-    .map((product) => {
-      const variants = variantsMap[product.id] || [];
-      const outOfStock = variants.filter((v) => v.units_in_stock <= 0);
-      const lowStock = variants.filter(
-        (v) => v.units_in_stock > 0 && v.units_in_stock < 5
-      );
-      return {
-        ...product,
-        outOfStock,
-        lowStock,
-      };
-    })
-    .filter((p) => (p.outOfStock?.length ?? 0) > 0 || (p.lowStock?.length ?? 0) > 0);
+  const allProblemVariants = useMemo(() => {
+    const filtered = products
+      .filter((product) => !product.isSample)
+      .map((product) => {
+        const variants = variantsMap[product.id] || [];
+        const outOfStock = variants.filter((v) => v.units_in_stock <= 0);
+        const lowStock = variants.filter(
+          (v) => v.units_in_stock > 0 && v.units_in_stock < 5
+        );
+        return {
+          ...product,
+          outOfStock,
+          lowStock,
+        };
+      })
+      .filter((p) => (p.outOfStock?.length ?? 0) > 0 || (p.lowStock?.length ?? 0) > 0);
 
-  // Create a flat list of all problematic variants for easier table rendering
-  const allProblemVariants = filtered.flatMap((product) => [
-    ...product.outOfStock.map(variant => ({
-      ...variant,
-      product,
-      issueType: 'outOfStock' as const
-    })),
-    ...product.lowStock.map(variant => ({
-      ...variant,
-      product,
-      issueType: 'lowStock' as const
-    }))
-  ]);
+    const list = filtered.flatMap((product) => [
+      ...product.outOfStock.map((variant) => ({
+        ...variant,
+        product,
+        issueType: 'outOfStock' as const,
+      })),
+      ...product.lowStock.map((variant) => ({
+        ...variant,
+        product,
+        issueType: 'lowStock' as const,
+      })),
+    ]);
 
+    list.sort((a, b) => {
+      if (a.issueType === 'outOfStock' && b.issueType === 'lowStock') return -1;
+      if (a.issueType === 'lowStock' && b.issueType === 'outOfStock') return 1;
+      return 0;
+    });
 
-  // Sort: out of stock first, then low stock
-  allProblemVariants.sort((a, b) => {
-    if (a.issueType === 'outOfStock' && b.issueType === 'lowStock') return -1;
-    if (a.issueType === 'lowStock' && b.issueType === 'outOfStock') return 1;
-    return 0;
-  });
+    return list;
+  }, [products, variantsMap]);
 
   // Export to Excel function (must be after allProblemVariants is defined)
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
+    try {
     if (allProblemVariants.length === 0) {
       alert('No data to export');
       return;
@@ -116,6 +109,7 @@ const OutOfStockPage: React.FC = () => {
       'Stock Status': variant.issueType === 'outOfStock' ? 'Out of Stock' : 'Low Stock',
       'Current Stock': variant.issueType === 'outOfStock' ? 0 : variant.units_in_stock
     }));
+    const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Out of Stock");
@@ -123,6 +117,10 @@ const OutOfStockPage: React.FC = () => {
     const data = new Blob([excelBuffer], { type: "application/octet-stream" });
     const fileName = `out_of_stock_${new Date().toISOString().slice(0, 10)}.xlsx`;
     saveAs(data, fileName);
+    } catch (error) {
+      console.error("Excel export failed:", error);
+      window.alert("Could not export Excel. Please try again.");
+    }
   };
 
   return (
@@ -144,7 +142,7 @@ const OutOfStockPage: React.FC = () => {
       />
       {loading ? (
         <Loader text="Loading products and variants..." />
-      ) : filtered.length === 0 ? (
+      ) : allProblemVariants.length === 0 ? (
         <div className="text-gray-500">All products are sufficiently stocked.</div>
       ) : (
         <div className="bg-white rounded-lg shadow overflow-hidden">
@@ -179,8 +177,6 @@ const OutOfStockPage: React.FC = () => {
               </thead>
               <tbody className="bg-white divide-y divide-gray-200">
                 {allProblemVariants.map((variant, variantIdx) => {
-                  // Debug: Log variant data for each row
-                  console.log('Rendering variant:', variant);
                   return (
                     <tr 
                       key={`${variant.id || variantIdx}-${variant.issueType}`} 

@@ -4,6 +4,7 @@ const admin = require("firebase-admin");
 const firebaseAuth = require("../middleware/firebaseAuth");
 const requireAdmin = require("../middleware/requireAdmin");
 const { physicalVariantUnits } = require("../services/warehouseVariantMapping");
+const { recordedRevenueLines } = require('../services/invoicePdf');
 
 const db = admin.firestore();
 
@@ -31,33 +32,42 @@ function isThisMonth(timestamp) {
 
 // Helper to format date as YYYY-MM-DD
 function formatDate(date) {
-  return date.toISOString().split("T")[0];
+  const parts = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  return ['year', 'month', 'day'].map(type => parts.find(p => p.type === type).value).join('-');
 }
 
-router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
+const inFlightStats = new Map();
 
-  try {
-    // Get date range parameters from query string
-    const { startDate, endDate } = req.query;
+function buildDashboardPayload({ startDate, endDate }) {
+  const key = `${startDate || ''}::${endDate || ''}`;
+  if (inFlightStats.has(key)) return inFlightStats.get(key);
+  const task = computeDashboardStats({ startDate, endDate }).finally(() => {
+    inFlightStats.delete(key);
+  });
+  inFlightStats.set(key, task);
+  return task;
+}
 
+async function computeDashboardStats({ startDate, endDate }) {
     // Set default to last one month if no dates provided
     const currentDate = new Date();
     const defaultStartDate = new Date(currentDate);
     defaultStartDate.setMonth(currentDate.getMonth() - 1);
 
     // Parse dates consistently - treat as local dates, not UTC
-    const startDateFilter = startDate ? new Date(startDate + 'T00:00:00') : defaultStartDate;
-    const endDateFilter = endDate ? new Date(endDate + 'T23:59:59') : currentDate;
+    const startDateFilter = startDate ? new Date(startDate + 'T00:00:00+05:30') : defaultStartDate;
+    const endDateFilter = endDate ? new Date(endDate + 'T23:59:59.999+05:30') : currentDate;
+    const startTime = startDateFilter.getTime();
+    const endTime = endDateFilter.getTime();
 
-    // Helper function to check if a timestamp is within the date range
-    function isWithinDateRange(timestamp) {
-      if (!timestamp || !timestamp.toDate) return false;
-      const date = timestamp.toDate();
-      return date >= startDateFilter && date <= endDateFilter;
-    }
-
-    const ordersSnapshot = await db.collection("orders").get();
-    const usersSnapshot = await db.collection("users").get();
+    // Independent reads run concurrently. Only the fields used by these metrics
+    // are transferred; counting customers does not download user documents.
+    const [ordersSnapshot, usersCount, productsSnapshot] = await Promise.all([
+      db.collection("orders").select('_devSeed', 'createdAt', 'created_at', 'timestamp', 'status', 'items', 'userId', 'user_id', 'total_amount', 'shipping_amount', 'shipping_fee', 'kp_discount_percentage').get(),
+      db.collection("users").count().get(),
+      db.collection("products").select('name', 'status', 'category', 'images').get(),
+    ]);
+    const totalCustomers = usersCount.data().count;
 
     let totalRevenue = 0;
     let monthlyRevenue = 0;
@@ -70,9 +80,13 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
       placed: 0,
       processing: 0,
       shipped: 0,
+      'out for delivery': 0,
       delivered: 0,
       cancelled: 0,
       returned: 0,
+      returning: 0,
+      'return requested': 0,
+      lost: 0,
     };
 
     const chartData = {}; // e.g., { "2025-07-01": 1000 }
@@ -87,7 +101,6 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
     const productSalesLastWeek = {}; // { [productId]: totalSold }
 
     // First, fetch all variants to calculate revenue accurately
-    const productsSnapshot = await db.collection("products").get();
     const allVariants = new Map(); // variantId -> variant data
 
     // Map genuine active catalog products (excluding disabled/draft)
@@ -103,39 +116,51 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
     const productSalesInPeriod = {}; // { [productId]: totalSold }
     const productRevenueInPeriod = {}; // { [productId]: totalRevenue }
 
-    // Fetch all variants from all products
-    const variantFetches = productsSnapshot.docs.map(async (productDoc) => {
-      const variantsSnapshot = await db.collection("products").doc(productDoc.id).collection("variants").get();
-      variantsSnapshot.forEach((variantDoc) => {
-        const variant = variantDoc.data();
-        allVariants.set(variantDoc.id, {
-          ...variant,
-          productId: productDoc.id
+    const variantsByProduct = new Map();
+    const productDocs = productsSnapshot.docs;
+    for (let offset = 0; offset < productDocs.length; offset += 10) {
+      const batch = productDocs.slice(offset, offset + 10);
+      await Promise.all(batch.map(async (productDoc) => {
+        const col = db.collection("products").doc(productDoc.id).collection("variants");
+        const variantsSnapshot = await (typeof col.select === 'function'
+          ? col.select('name', 'weight', 'price', 'units_in_stock', 'warehouseStock')
+          : col).get();
+        variantsSnapshot.forEach((variantDoc) => {
+          const variant = variantDoc.data();
+          const entry = { ...variant, productId: productDoc.id };
+          allVariants.set(variantDoc.id, entry);
+          if (!variantsByProduct.has(productDoc.id)) variantsByProduct.set(productDoc.id, new Map());
+          variantsByProduct.get(productDoc.id).set(variantDoc.id, entry);
         });
-      });
-    });
-    await Promise.all(variantFetches);
+      }));
+    }
 
     // Now calculate revenue using real customer orders (ignore dev seed orders)
     ordersSnapshot.forEach((doc) => {
       const data = doc.data();
       if (data._devSeed === true) return; // Skip simulated dev seeds (e.g. prod_ghee test order)
 
-      const orderDate = data.createdAt || data.timestamp || null;
+      const orderDate = data.createdAt || data.created_at || data.timestamp || null;
+      let orderJSDate = null;
+      if (orderDate && typeof orderDate.toDate === "function") {
+        orderJSDate = orderDate.toDate();
+      } else if (orderDate && typeof orderDate === "string") {
+        const parsed = new Date(orderDate);
+        if (!isNaN(parsed.getTime())) orderJSDate = parsed;
+      }
+      const orderTsMs = orderJSDate ? orderJSDate.getTime() : NaN;
+      const inSelectedRange = Number.isFinite(orderTsMs) && orderTsMs >= startTime && orderTsMs <= endTime;
       const status = (data.status || "placed").toLowerCase();
+      const isRevenueStatus = !['cancelled', 'returned', 'lost', 'returning', 'return requested'].includes(status);
       const items = Array.isArray(data.items) ? data.items : [];
 
       // Calculate revenue from line items
       let orderRevenue = 0;
-      items.forEach((item) => {
+      const recorded = recordedRevenueLines(data);
+      items.forEach((item, index) => {
         const variantId = item.variantId || item.variant_id;
         const variant = allVariants.get(variantId);
-        let productId = variant ? variant.productId : (item.productId || item.product_id);
-
-        // Only process products that belong to the active catalog
-        if (!productId || !activeProductDocMap.has(productId)) {
-          return;
-        }
+        const productId = item.productId || item.product_id || variant?.productId || item.comboId || item.combo_id;
 
         const quantity =
           typeof item.quantity === 'number'
@@ -144,37 +169,24 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
               ? item.qty
               : 1;
 
-        const price = variant && typeof variant.price === 'number'
-          ? variant.price
-          : typeof item.unit_price === 'number'
-            ? item.unit_price
-            : 0;
-
-        const itemRevenue = quantity * price;
+        const itemRevenue = recorded[index] ?? 0;
         orderRevenue += itemRevenue;
 
         // Track revenue and units sold by category & product for revenue-generating orders
-        if (orderDate && isWithinDateRange(orderDate) && status !== 'cancelled' && status !== 'returned') {
+        if (inSelectedRange && isRevenueStatus) {
           const product = activeProductDocMap.get(productId);
-          const category = product.category || 'General';
+          const category = item.category || product?.category || (item.comboId || item.combo_id ? 'Combo Packs' : 'Archived / Inactive');
           revenueByCategory[category] = (revenueByCategory[category] || 0) + itemRevenue;
           salesByCategory[category] = (salesByCategory[category] || 0) + quantity;
 
-          productSalesInPeriod[productId] = (productSalesInPeriod[productId] || 0) + quantity;
-          productRevenueInPeriod[productId] = (productRevenueInPeriod[productId] || 0) + itemRevenue;
+          if (productId && activeProductDocMap.has(productId)) {
+            productSalesInPeriod[productId] = (productSalesInPeriod[productId] || 0) + quantity;
+            productRevenueInPeriod[productId] = (productRevenueInPeriod[productId] || 0) + itemRevenue;
+          }
         }
 
         // Bestseller windows (excluding cancelled/returned)
-        const orderTs = orderDate;
-        let orderJSDate = null;
-        if (orderTs && typeof orderTs.toDate === "function") {
-          orderJSDate = orderTs.toDate();
-        } else if (orderTs && typeof orderTs === "string") {
-          const parsed = new Date(orderTs);
-          if (!isNaN(parsed.getTime())) orderJSDate = parsed;
-        }
-
-        if (orderJSDate && status !== 'cancelled' && status !== 'returned') {
+        if (orderJSDate && isRevenueStatus && productId && activeProductDocMap.has(productId)) {
           if (orderJSDate >= threeMonthsAgo) {
             productSalesLast3Months[productId] = (productSalesLast3Months[productId] || 0) + quantity;
           }
@@ -184,9 +196,21 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
         }
       });
 
+      // For incomplete legacy line snapshots use the saved payable amount less
+      // recorded shipping. Do not invent a category allocation or catalog price.
+      if (recorded.some(value => value === null) || !items.length) {
+        const total = data.total_amount;
+        const shipping = Number(data.shipping_amount ?? data.shipping_fee ?? 0);
+        if (typeof total === 'number' && Number.isFinite(total) && total >= 0 && Number.isFinite(shipping)) {
+          const remainder = Math.max(0, total - shipping - orderRevenue);
+          orderRevenue += remainder;
+          if (inSelectedRange && isRevenueStatus && remainder) revenueByCategory['Unallocated legacy sales'] = (revenueByCategory['Unallocated legacy sales'] || 0) + remainder;
+        }
+      }
+
       // Only count revenue for orders within the selected date range
       // Exclude cancelled and returned orders from revenue calculation
-      if (orderDate && isWithinDateRange(orderDate) && status !== 'cancelled' && status !== 'returned') {
+      if (inSelectedRange && isRevenueStatus) {
         totalRevenue += orderRevenue;
         monthlyRevenue += orderRevenue;
         monthlyOrders += 1;
@@ -197,14 +221,14 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
         }
 
         // Revenue by day (only for the selected date range)
-        if (orderDate?.toDate) {
-          const day = formatDate(orderDate.toDate());
+        if (orderJSDate) {
+          const day = formatDate(orderJSDate);
           chartData[day] = (chartData[day] || 0) + orderRevenue;
         }
       }
 
       // Order status counts
-      if (status in orderStatusCounts) {
+      if (Object.hasOwn(orderStatusCounts, status)) {
         orderStatusCounts[status] += 1;
       }
     });
@@ -238,7 +262,7 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
       }
 
       // Get variants for this product from our allVariants map
-      allVariants.forEach((variant, variantId) => {
+      (variantsByProduct.get(productDoc.id) || new Map()).forEach((variant, variantId) => {
         if (variant.productId === productDoc.id) {
           // accumulate total stock per product
           if (typeof variant.units_in_stock === 'number') {
@@ -277,14 +301,10 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
     });
 
 
-    // Filter chart data to the selected date range
+    // Orders were already filtered using their actual IST date boundaries.
     const chartArray = Object.entries(chartData)
       .map(([date, revenue]) => ({ date, revenue }))
-      .filter(({ date }) => {
-        const d = new Date(date);
-        return d >= startDateFilter && d <= endDateFilter;
-      })
-      .sort((a, b) => new Date(a.date) - new Date(b.date));
+      .sort((a, b) => a.date.localeCompare(b.date));
 
     // Build bestseller/quick seller arrays
     const toEntries = (salesMap) =>
@@ -356,24 +376,12 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
     const demandingTopK = Math.max(5, Math.ceil(demandingPool.length * 0.1));
     const demandingProducts = demandingPool.slice(0, demandingTopK);
 
-    // Log revenue calculation for debugging
-    console.log('Dashboard Revenue Calculation:');
-    console.log('- Date Range:', startDateFilter.toISOString(), 'to', endDateFilter.toISOString());
-    console.log('- Total Revenue (filtered, excluding cancelled/returned):', totalRevenue);
-    console.log('- Monthly Revenue:', monthlyRevenue);
-    console.log('- Total Orders (filtered):', monthlyOrders);
-    console.log('- Revenue Customers (filtered):', revenueCustomers.size);
-    console.log('- Total Orders (all):', ordersSnapshot.size);
-    console.log('- Total Customers (all):', usersSnapshot.size);
-    console.log('- Chart Data Points:', chartArray.length);
-    console.log('- Revenue calculation method: Line items × Variant prices (excluding cancelled/returned orders)');
-
     // Build activeProducts summary for the 2-product catalog overview
     const activeProducts = [];
     activeProductDocMap.forEach((product, productId) => {
       const variants = [];
       let totalStock = 0;
-      allVariants.forEach((variant, vId) => {
+      (variantsByProduct.get(productId) || new Map()).forEach((variant, vId) => {
         if (variant.productId === productId) {
           const stock = typeof variant.units_in_stock === 'number' ? physicalVariantUnits(variant) : 0;
           totalStock += stock;
@@ -400,12 +408,12 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
       });
     });
 
-    const response = {
+    return {
       totalRevenue,
       monthlyRevenue,
       monthlyOrders,
       totalOrders: ordersSnapshot.size,
-      totalCustomers: usersSnapshot.size,
+      totalCustomers,
       revenueCustomers: revenueCustomers.size, // Count of unique customers who placed revenue-generating orders
       orderStatusCounts,
       revenueByCategory, // Revenue breakdown by category
@@ -422,7 +430,12 @@ router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
       overstockVariants,
       demandingProducts,
     };
+}
 
+router.get("/stats", [firebaseAuth, requireAdmin], async (req, res) => {
+  try {
+    const { startDate, endDate } = req.query;
+    const response = await buildDashboardPayload({ startDate, endDate });
     return res.status(200).json(response);
   } catch (error) {
     console.error("Dashboard stats error:", error);

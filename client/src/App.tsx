@@ -1,30 +1,35 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import Layout from "./components/admin/layout/Layout";
-import AdminDashboard from "./pages/admin/AdminDashboard";
-import AdminProducts from "./pages/admin/AdminProducts";
-import ProductDetailsPage from "./pages/admin/ProductDetailsPage";
-import AdminOrders from "./pages/admin/AdminOrders";
-import AdminCustomers from "./pages/admin/AdminCustomers";
-import MembershipPage from "./pages/admin/MembershipPage";
+import Loader from "./components/common/Loader";
+const AdminDashboard = lazy(() => import("./pages/admin/AdminDashboard"));
+const AdminProducts = lazy(() => import("./pages/admin/AdminProducts"));
+const ProductDetailsPage = lazy(() => import("./pages/admin/ProductDetailsPage"));
+const AdminOrders = lazy(() => import("./pages/admin/AdminOrders"));
+const AdminCustomers = lazy(() => import("./pages/admin/AdminCustomers"));
+const MembershipPage = lazy(() => import("./pages/admin/MembershipPage"));
 import { ToastContainer, Bounce } from "react-toastify";
-import VariantDetailsPage from "./pages/admin/VariantDetailsPage";
-import VariantEditPage from "./pages/admin/VariantEditPage";
-import AdminOrderDetailsPage from "./pages/admin/AdminOrderDetails";
-import AdminSignupLogin from "./pages/admin/AdminSignupLogin";
-import AdminLogin from "./pages/admin/AdminLogin";
+const VariantDetailsPage = lazy(() => import("./pages/admin/VariantDetailsPage"));
+const VariantEditPage = lazy(() => import("./pages/admin/VariantEditPage"));
+const AdminOrderDetailsPage = lazy(() => import("./pages/admin/AdminOrderDetails"));
+const AdminSignupLogin = lazy(() => import("./pages/admin/AdminSignupLogin"));
+const AdminLogin = lazy(() => import("./pages/admin/AdminLogin"));
 import ProtectedRoute from "./utils/ProtectedRoute";
-import CustomerDetailsPage from "./pages/admin/CustomerDetailsPage";
-import ForgotPassword from "./pages/admin/ForgotPassword";
-import OutOfStockPage from "./pages/admin/OutOfStockPage";
-import FinanceAnalysis from "./pages/admin/FinanceAnalysis";
-import ProductAnalysis from "./pages/admin/ProductAnalysis";
-import Reports from "./pages/admin/Reports";
-import CategoryManagement from "./pages/admin/CategoryManagement";
-import AdminCombos from "./pages/admin/AdminCombos";
-import StockManagement from "./pages/admin/StockManagement";
-import {
-  VendorDirectory, VendorProfile, VendorEditor, VendorReceiptEditor, ProcurementDirectory, ProcurementEditor,
-} from "./pages/admin/AdminVendors";
+const CustomerDetailsPage = lazy(() => import("./pages/admin/CustomerDetailsPage"));
+const ForgotPassword = lazy(() => import("./pages/admin/ForgotPassword"));
+const OutOfStockPage = lazy(() => import("./pages/admin/OutOfStockPage"));
+const FinanceAnalysis = lazy(() => import("./pages/admin/FinanceAnalysis"));
+const ProductAnalysis = lazy(() => import("./pages/admin/ProductAnalysis"));
+const Reports = lazy(() => import("./pages/admin/Reports"));
+const CategoryManagement = lazy(() => import("./pages/admin/CategoryManagement"));
+const AdminCombos = lazy(() => import("./pages/admin/AdminCombos"));
+const StockManagement = lazy(() => import("./pages/admin/StockManagement"));
+const VendorDirectory = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.VendorDirectory })));
+const VendorProfile = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.VendorProfile })));
+const VendorEditor = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.VendorEditor })));
+const VendorReceiptEditor = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.VendorReceiptEditor })));
+const ProcurementDirectory = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.ProcurementDirectory })));
+const ProcurementEditor = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.ProcurementEditor })));
 
 function App() {
   return (
@@ -45,6 +50,7 @@ function App() {
         transition={Bounce}
       />
 
+      <Suspense fallback={<Loader fullscreen text="Loading page..." />}>
       <Routes>
         {/* Public Routes */}
         <Route path="/admin/login" element={<AdminLogin />} />
@@ -64,17 +70,13 @@ function App() {
           <Route
             index
             element={
-              <ProtectedRoute>
-                <AdminDashboard />
-              </ProtectedRoute>
+              <AdminDashboard />
             }
           />
           <Route
             path="dashboard"
             element={
-              <ProtectedRoute>
-                <AdminDashboard />
-              </ProtectedRoute>
+              <AdminDashboard />
             }
           />
 
@@ -82,65 +84,49 @@ function App() {
           <Route
             path="products"
             element={
-              <ProtectedRoute>
-                <AdminProducts />
-              </ProtectedRoute>
+              <AdminProducts />
             }
           />
           <Route
             path="products/:id"
             element={
-              <ProtectedRoute>
-                <ProductDetailsPage />
-              </ProtectedRoute>
+              <ProductDetailsPage />
             }
           />
           <Route
             path="categories"
             element={
-              <ProtectedRoute>
-                <CategoryManagement />
-              </ProtectedRoute>
+              <CategoryManagement />
             }
           />
           <Route
             path="combos"
             element={
-              <ProtectedRoute>
-                <AdminCombos />
-              </ProtectedRoute>
+              <AdminCombos />
             }
           />
           <Route
             path="variants/:id"
             element={
-              <ProtectedRoute>
-                <VariantDetailsPage />
-              </ProtectedRoute>
+              <VariantDetailsPage />
             }
           />
           <Route
             path="variants/:id/edit"
             element={
-              <ProtectedRoute>
-                <VariantEditPage />
-              </ProtectedRoute>
+              <VariantEditPage />
             }
           />
           <Route
             path="products/:productId/variants"
             element={
-              <ProtectedRoute>
-                <VariantDetailsPage />
-              </ProtectedRoute>
+              <VariantDetailsPage />
             }
           />
           <Route
             path="products/:productId/variants/:variantId/edit"
             element={
-              <ProtectedRoute>
-                <VariantEditPage />
-              </ProtectedRoute>
+              <VariantEditPage />
             }
           />
 
@@ -161,17 +147,13 @@ function App() {
           <Route
             path="orders"
             element={
-              <ProtectedRoute>
-                <AdminOrders />
-              </ProtectedRoute>
+              <AdminOrders />
             }
           />
           <Route
             path="orders/:orderId"
             element={
-              <ProtectedRoute>
-                <AdminOrderDetailsPage />
-              </ProtectedRoute>
+              <AdminOrderDetailsPage />
             }
           />
 
@@ -179,57 +161,43 @@ function App() {
           <Route
             path="customers"
             element={
-              <ProtectedRoute>
-                <AdminCustomers />
-              </ProtectedRoute>
+              <AdminCustomers />
             }
           />
           <Route
             path="membership"
             element={
-              <ProtectedRoute>
-                <MembershipPage />
-              </ProtectedRoute>
+              <MembershipPage />
             }
           />
           <Route
             path="customers/:customerId"
             element={
-              <ProtectedRoute>
-                <CustomerDetailsPage />
-              </ProtectedRoute>
+              <CustomerDetailsPage />
             }
           />
           <Route
             path="out-of-stock"
             element={
-              <ProtectedRoute>
-                <OutOfStockPage />
-              </ProtectedRoute>
+              <OutOfStockPage />
             }
           />
           <Route
             path="finance"
             element={
-              <ProtectedRoute>
-                <FinanceAnalysis />
-              </ProtectedRoute>
+              <FinanceAnalysis />
             }
           />
           <Route
             path="product-analysis"
             element={
-              <ProtectedRoute>
-                <ProductAnalysis />
-              </ProtectedRoute>
+              <ProductAnalysis />
             }
           />
           <Route
             path="reports"
             element={
-              <ProtectedRoute>
-                <Reports />
-              </ProtectedRoute>
+              <Reports />
             }
           />
         </Route>
@@ -246,6 +214,7 @@ function App() {
         {/* Catch all other routes */}
         <Route path="*" element={<Navigate to="/admin" replace />} />
       </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

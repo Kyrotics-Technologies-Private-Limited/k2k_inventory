@@ -10,6 +10,7 @@ import React, {
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import { auth } from "../services/firebase/firebase";
 import { adminLogin } from "../services/api/authApi";
+import { invalidateRequestCache } from "../services/api/requestCache";
 
 type AdminStatus =
   | "loading"
@@ -57,6 +58,7 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({
   const generation = useRef(0);
 
   const clearAdmin = useCallback(() => {
+    invalidateRequestCache();
     generation.current += 1;
     inFlight.current = null;
     setAdmin(null);
@@ -77,8 +79,40 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({
 
     const requestGeneration = ++generation.current;
 
+    // Never display a previous principal's admin screen while verifying a new
+    // auth session. The server still performs authorization for every request.
     setStatus("loading");
     setError(null);
+
+    let optimisticallyUnlocked = false;
+    try {
+      const tokenResult = await currentUser.getIdTokenResult();
+      if (
+        generation.current !== requestGeneration ||
+        auth.currentUser !== currentUser
+      ) {
+        return null;
+      }
+      if (tokenResult.claims?.isAdmin === true || tokenResult.claims?.role === "admin") {
+        optimisticallyUnlocked = true;
+        setAdmin({
+          uid: currentUser.uid,
+          name: currentUser.displayName || "Admin",
+          email: currentUser.email || "",
+        });
+        setUser(currentUser);
+        setStatus("authenticated");
+        setError(null);
+      }
+    } catch {
+      // Fall through to full backend verification spinner
+    }
+    if (generation.current !== requestGeneration || auth.currentUser !== currentUser) return null;
+
+    if (!optimisticallyUnlocked) {
+      setStatus("loading");
+      setError(null);
+    }
 
     const task = (async () => {
       try {
