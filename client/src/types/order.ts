@@ -10,6 +10,8 @@ export interface OrderItem {
   quantity: number;
   unit_price: number;
   price?: number;
+  effective_unit_price?: number;
+  catalog_price?: number;
   original_price?: number;
   originalPrice?: number;
   discount?: number;
@@ -42,6 +44,7 @@ export interface OrderAddress {
   country?: string;
   phone?: string;
   email?: string;
+  gstin?: string;
 }
 
 export interface OrderPayment {
@@ -118,6 +121,20 @@ export interface Order extends Shipment {
   cancelled_at?: string;
   returned_at?: string;
   shipping_method?: string;
+  orderChannel?: "online" | "offline";
+  pricingMode?: string;
+  distributorId?: string;
+  distributorSnapshot?: {
+    id?: string;
+    name?: string;
+    category?: string;
+    phone?: string;
+    email?: string;
+    gstin?: string;
+    state?: string;
+    address?: string;
+  };
+  notes?: string;
   invoiceUrl?: string;
   invoiceNumber?: string;
   invoiceDate?: any;
@@ -188,6 +205,29 @@ export interface CreateOrderPayload {
 export interface UpdateOrderStatusPayload {
   status: OrderStatus;
   deliveryCity?: string;
+}
+
+export interface CreateOfflineOrderPayload {
+  requestId: string;
+  distributorId: string;
+  items: Array<{
+    productId: string;
+    variantId: string;
+    quantity: number;
+    unit_price: number;
+  }>;
+  shipping_fee?: number;
+  payment_method: string;
+  payment_status: string;
+  transaction_id?: string;
+  notes?: string;
+  initialStatus?: "Placed" | "Delivered";
+}
+
+export interface CreateOfflineOrderResponse {
+  message: string;
+  orderId: string;
+  orderNumber: string;
 }
 
 export interface OrderListResponse {

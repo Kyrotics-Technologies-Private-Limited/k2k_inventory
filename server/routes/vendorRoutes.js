@@ -4,13 +4,12 @@ const {
   documentId,
   RequestError,
   route,
-  field,
-  option,
-  date,
   attachment,
   getRecord,
   createRecord,
   sendAttachment,
+  partyFields,
+  setPartyStatus,
 } = require('./vendorHelpers');
 const {
   createForVendor,
@@ -22,72 +21,9 @@ const router = express.Router();
 const vendors = () => db.collection('vendors');
 const procurements = () => db.collection('procurements');
 const roles = ['Farmer', 'Aggregator', 'Local Supplier'];
-const businessTypes = [
-  'Other',
-  'Trust / Society',
-  'Self Help Group (SHG)',
-  'Farmer Producer Organisation (FPO)',
-  'Cooperative Society',
-  'Sole Proprietorship',
-  'Partnership Firm',
-  'LLP',
-  'Public Limited Company',
-  'Private Limited Company',
-];
 
 function vendorFields(body) {
-  const normalizedCategory = body.category === 'Individual' ? 'Individual/Unregistered' : body.category;
-  const category = option(normalizedCategory, 'vendor category', ['Individual/Unregistered', 'Business']);
-  const business = category === 'Business';
-  const gstRegistered = business
-    ? option(body.gstRegistered, 'GST registration status', ['Yes', 'No', 'Not provided'])
-    : '';
-  const fssaiNumber = business ? field(body.fssaiNumber, 'FSSAI number', { pattern: /^\d{14}$/ }) : '';
-  if (business && !fssaiNumber && (body.fssaiExpiry || body.certificate)) {
-    throw new RequestError('Enter the FSSAI number for the licence or registration details.');
-  }
-  const addressLine = field(body.addressLine, 'street or landmark', { max: 240 });
-  const village = field(body.village, 'Village or town', { required: true });
-  const postOffice = field(body.postOffice, 'post office');
-  const policeStation = field(body.policeStation, 'police station');
-  const district = field(body.district, 'District', { required: true });
-  const state = field(body.state, 'State', { required: true });
-  const pincode = field(body.pincode, 'PIN code', { required: true, max: 6, pattern: /^\d{6}$/ });
-  const address = [
-    addressLine,
-    village,
-    postOffice && `P.O. ${postOffice}`,
-    policeStation && `P.S. ${policeStation}`,
-    district,
-    [state, pincode].filter(Boolean).join(' - '),
-  ].filter(Boolean).join(', ');
-  return {
-    category,
-    name: field(body.name, business ? 'Legal business name' : 'Full name', { required: true }),
-    proprietorName: business ? field(body.proprietorName, 'Proprietor name', { required: true }) : '',
-    businessType: business ? option(body.businessType, 'business type', businessTypes) : '',
-    registrationNumber: business ? field(body.registrationNumber, 'Registration No./ CIN', { max: 160 }) : '',
-    contactName: business ? field(body.contactName, 'Contact person', { required: true }) : '',
-    phone: field(body.phone, 'Phone number', { required: true, max: 24, pattern: /^(?=(?:\D*\d){7})[+\d() -]+$/ }),
-    email: field(body.email, 'email address', { pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ }),
-    address,
-    addressLine,
-    village,
-    postOffice,
-    policeStation,
-    district,
-    state,
-    pincode,
-    pan: field(typeof body.pan === 'string' ? body.pan.toUpperCase() : body.pan, 'PAN', { required: true, max: 10, pattern: /^[A-Z]{5}\d{4}[A-Z]$/ }),
-    aadharNumber: field(body.aadharNumber, 'Aadhaar number', { required: true, max: 12, pattern: /^\d{12}$/ }),
-    gstRegistered,
-    gstin: business && gstRegistered === 'Yes'
-      ? field(typeof body.gstin === 'string' ? body.gstin.toUpperCase() : body.gstin, 'GSTIN', { required: true, pattern: /^\d{2}[A-Z0-9]{13}$/ })
-      : '',
-    role: business ? '' : option(body.role, 'supplier role', roles),
-    fssaiNumber,
-    fssaiExpiry: business ? date(body.fssaiExpiry, 'FSSAI validity date') : '',
-  };
+  return partyFields(body, { entityLabel: 'vendor', roleLabel: 'supplier role', roles });
 }
 
 function vendorRef(id) {
@@ -96,23 +32,7 @@ function vendorRef(id) {
 }
 
 async function setVendorStatus(id, body, actorId) {
-  const ref = vendorRef(id);
-  if (typeof body?.disabled !== 'boolean') {
-    throw new RequestError('Specify whether the vendor is disabled.', 400);
-  }
-  const disabled = body.disabled;
-  await db.runTransaction(async transaction => {
-    const snapshot = await transaction.get(ref);
-    if (!snapshot.exists) throw new RequestError('Vendor not found.', 404);
-    transaction.update(ref, {
-      disabled,
-      disabledAt: disabled ? FieldValue.serverTimestamp() : null,
-      disabledBy: disabled ? actorId : null,
-      updatedAt: FieldValue.serverTimestamp(),
-      updatedBy: actorId,
-    });
-  });
-  return { id, disabled };
+  return setPartyStatus(vendorRef, id, body, actorId, 'Vendor');
 }
 
 router.get('/', route(async (_req, res) => {

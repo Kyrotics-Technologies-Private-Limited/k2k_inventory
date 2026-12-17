@@ -81,6 +81,11 @@ const Sidebar = () => {
       name: "Vendors",
     },
     {
+      path: "/admin/distributors",
+      icon: <FiUsers size={20} />,
+      name: "Distributors",
+    },
+    {
       path: "/admin/procurements",
       icon: <FiClipboard size={20} />,
       name: "Procurements",

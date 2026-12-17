@@ -10,6 +10,7 @@ const requireAdmin = require('../middleware/requireAdmin');
 router.use([firebaseAuth, requireAdmin]);
 
 router.use('/vendors', require('./vendorRoutes'));
+router.use('/distributors', require('./distributorRoutes'));
 router.use('/procurements', require('./procurementRoutes'));
 router.use('/stock', require('./stockRoutes'));
 

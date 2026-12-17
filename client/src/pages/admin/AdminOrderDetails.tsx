@@ -364,7 +364,9 @@ const AdminOrderDetailsPage: React.FC = () => {
       {/* Top Header */}
       <PageHeader
         title={`Order #${order.orderNumber || order.id}`}
-        description={`Placed on ${formatFullDate(order.created_at || (order as any).createdAt)}`}
+        description={`Placed on ${formatFullDate(order.created_at || (order as any).createdAt)}${
+          order.orderChannel === "offline" || order.distributorId ? " · Offline Bulk Order" : ""
+        }`}
         onBack={() => navigate("/admin/orders")}
         backText="Back to Orders"
         actions={
@@ -801,36 +803,67 @@ const AdminOrderDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Quick Customer Card */}
+          {/* Quick Customer / Distributor Card */}
           <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-sm space-y-3">
-            <h4 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-              <User className="w-4 h-4 text-gray-500" />
-              <span>Customer Account</span>
+            <h4 className="text-sm font-bold text-gray-900 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <User className="w-4 h-4 text-gray-500" />
+                <span>{order.orderChannel === "offline" || order.distributorId ? "Distributor Account" : "Customer Account"}</span>
+              </span>
+              {(order.orderChannel === "offline" || order.distributorId) && (
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                  Offline Bulk
+                </span>
+              )}
             </h4>
 
             <div className="text-xs text-gray-600 space-y-1.5">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-gray-400">Name:</span>
-                <span className="font-medium text-gray-900">{order.username || "Profile unavailable"}</span>
+                <span className="font-medium text-gray-900 text-right">{order.username || "Profile unavailable"}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-gray-400">Verified phone:</span>
+              <div className="flex justify-between gap-2">
+                <span className="text-gray-400">{order.distributorId ? "Phone:" : "Verified phone:"}</span>
                 <span>{order.customerPhone || "Unavailable"}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-gray-400">User ID:</span>
-                <span className="font-mono text-gray-700">{order.userId ? `${order.userId.slice(0, 12)}...` : "N/A"}</span>
-              </div>
+              {order.distributorSnapshot?.gstin && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-gray-400">GSTIN:</span>
+                  <span className="font-mono text-gray-700">{order.distributorSnapshot.gstin}</span>
+                </div>
+              )}
+              {order.notes && (
+                <div className="pt-1 border-t border-gray-100">
+                  <span className="text-gray-400 block">Notes:</span>
+                  <p className="text-gray-700 mt-0.5">{order.notes}</p>
+                </div>
+              )}
+              {!order.distributorId && (
+                <div className="flex justify-between">
+                  <span className="text-gray-400">User ID:</span>
+                  <span className="font-mono text-gray-700">{order.userId ? `${order.userId.slice(0, 12)}...` : "N/A"}</span>
+                </div>
+              )}
             </div>
 
-            {order.userId && (
+            {order.distributorId ? (
               <Link
-                to={`/admin/customers/${order.userId}`}
+                to={`/admin/distributors/${order.distributorId}`}
                 className="w-full mt-2 py-2 px-3 bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition"
               >
-                <span>View Customer Profile</span>
+                <span>View Distributor Profile</span>
                 <ExternalLink className="w-3 h-3 text-gray-400" />
               </Link>
+            ) : (
+              order.userId && (
+                <Link
+                  to={`/admin/customers/${order.userId}`}
+                  className="w-full mt-2 py-2 px-3 bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                >
+                  <span>View Customer Profile</span>
+                  <ExternalLink className="w-3 h-3 text-gray-400" />
+                </Link>
+              )
             )}
           </div>
         </div>
@@ -942,7 +975,7 @@ const AdminOrderDetailsPage: React.FC = () => {
                 {isShadowfaxManaged(order) && <p className="mt-2 text-xs text-gray-600">{SHADOWFAX_MANAGED_MESSAGE}</p>}
               </div>
 
-              {newStatus === "processing" && !order.tracking_number && !order.logistics?.awb_number && (
+              {order.orderChannel !== "offline" && !order.distributorId && newStatus === "processing" && !order.tracking_number && !order.logistics?.awb_number && (
                 <div className="rounded-xl bg-blue-50 p-3 text-sm text-blue-900">
                   Saving Processing books a Shadowfax pickup. The order stays Processing until pickup.
                   {order.address?.city?.trim() ? (

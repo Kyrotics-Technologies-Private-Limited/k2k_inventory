@@ -7,6 +7,7 @@ const {
   updateOrder,
   trackOrder,
   getAllOrdersForAdmin,
+  adminCreateOfflineOrder,
   adminUpdateOrderStatus,
   adminGetOrderById,
   getOrGenerateInvoice,
@@ -21,6 +22,7 @@ router.use(firebaseAuth);
 
 // Admin routes - strictly restricted to administrators
 router.get('/', requireAdmin, getAllOrdersForAdmin);
+router.post('/admin/offline', requireAdmin, adminCreateOfflineOrder);
 // Register the specific customer route before the parameterized admin route.
 router.get('/my-orders', getAllOrders);
 router.get('/:orderId/invoice', requireAdmin, getOrGenerateInvoice);

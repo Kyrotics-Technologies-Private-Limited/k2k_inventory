@@ -63,7 +63,7 @@ async function computeDashboardStats({ startDate, endDate }) {
     // Independent reads run concurrently. Only the fields used by these metrics
     // are transferred; counting customers does not download user documents.
     const [ordersSnapshot, usersCount, productsSnapshot] = await Promise.all([
-      db.collection("orders").select('_devSeed', 'createdAt', 'created_at', 'timestamp', 'status', 'items', 'userId', 'user_id', 'total_amount', 'shipping_amount', 'shipping_fee', 'kp_discount_percentage').get(),
+      db.collection("orders").select('_devSeed', 'createdAt', 'created_at', 'timestamp', 'status', 'items', 'userId', 'user_id', 'distributorId', 'orderChannel', 'total_amount', 'shipping_amount', 'shipping_fee', 'kp_discount_percentage').get(),
       db.collection("users").count().get(),
       db.collection("products").select('name', 'status', 'category', 'images').get(),
     ]);
@@ -215,9 +215,11 @@ async function computeDashboardStats({ startDate, endDate }) {
         monthlyRevenue += orderRevenue;
         monthlyOrders += 1;
 
-        // Track unique customers who placed revenue-generating orders
+        // Track unique customers/distributors who placed revenue-generating orders
         if (data.userId) {
           revenueCustomers.add(data.userId);
+        } else if (data.distributorId) {
+          revenueCustomers.add(`dist:${data.distributorId}`);
         }
 
         // Revenue by day (only for the selected date range)

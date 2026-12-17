@@ -10,8 +10,52 @@ const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
 const ordersCollection = db.collection('orders');
 const usersCollection = db.collection('users');
+const distributorsCollection = db.collection('distributors');
 const { deductOrderStock, restoreOrderStock } = require('../services/checkoutStockService');
 const { StockError } = require('../services/warehouseStockService');
+const { documentId, requestId } = require('../routes/vendorHelpers');
+
+const OFFLINE_PAYMENT_METHODS = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit', 'Card', 'Other'];
+const OFFLINE_PAYMENT_STATUSES = ['Paid', 'Pending', 'Partial'];
+
+function round2(n) {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function resolveOfflineBuyer(data) {
+  const snap = data.distributorSnapshot || {};
+  const addr = data.address || {};
+  const name = snap.name || data.customerName || addr.name || 'Distributor';
+  return {
+    name,
+    email: snap.email || addr.email || null,
+    phone: snap.phone || addr.phone || null,
+    profileStatus: 'distributor',
+  };
+}
+
+async function saveOrderInvoice(orderRef, updatedOrder) {
+  const invoiceNumber = updatedOrder.invoiceNumber || formatInvoiceNumber(updatedOrder.id, updatedOrder.created_at || updatedOrder.createdAt);
+  const pdfBuffer = await generateInvoicePdf(updatedOrder);
+  const fileName = `invoices/${updatedOrder.id}-${Date.now()}.pdf`;
+  const file = bucket.file(fileName);
+  const uuid = uuidv4();
+  await file.save(pdfBuffer, {
+    contentType: 'application/pdf',
+    metadata: {
+      metadata: {
+        firebaseStorageDownloadTokens: uuid,
+      },
+    },
+  });
+  const invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(fileName)}?alt=media&token=${uuid}`;
+  await orderRef.update({
+    invoiceUrl,
+    invoiceNumber,
+    invoiceDate: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  return { invoiceUrl, invoiceNumber };
+}
 
 // Helper
 const getTimestamp = () => admin.firestore.FieldValue.serverTimestamp();
@@ -183,6 +227,167 @@ exports.trackOrder = async (req, res) => {
 
 // ... (other code in the file)
 
+// Admin - Create an offline bulk sales order
+exports.adminCreateOfflineOrder = async (req, res) => {
+  try {
+    const adminUid = req.user.uid;
+    const body = req.body || {};
+    const {
+      requestId: rawRequestId,
+      distributorId,
+      items,
+      shipping_fee = 0,
+      payment_method = 'Cash',
+      payment_status = 'Paid',
+      transaction_id = '',
+      notes = '',
+      initialStatus = 'Placed',
+    } = body;
+
+    if (rawRequestId !== undefined && rawRequestId !== null && rawRequestId !== '') {
+      if (typeof rawRequestId !== 'string' || !requestId.test(rawRequestId)) {
+        return res.status(400).json({ message: 'Invalid submission ID.' });
+      }
+    }
+    if (typeof distributorId !== 'string' || !documentId.test(distributorId)) {
+      return res.status(400).json({ message: 'Select a valid distributor.' });
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ message: 'Add at least one item to the offline order.' });
+    }
+    const shippingFeeNum = Number(shipping_fee ?? 0);
+    if (!Number.isFinite(shippingFeeNum) || shippingFeeNum < 0 || shippingFeeNum > 1e9) {
+      return res.status(400).json({ message: 'Enter a valid shipping fee.' });
+    }
+    const shippingFee = round2(shippingFeeNum);
+
+    if (!OFFLINE_PAYMENT_METHODS.includes(payment_method)) {
+      return res.status(400).json({ message: 'Select a valid payment method.' });
+    }
+    if (!OFFLINE_PAYMENT_STATUSES.includes(payment_status)) {
+      return res.status(400).json({ message: 'Select a valid payment status.' });
+    }
+    const normalizedInitialStatus = String(initialStatus || 'Placed').toLowerCase() === 'delivered' ? 'Delivered' : 'Placed';
+    const txId = typeof transaction_id === 'string' ? transaction_id.trim().slice(0, 160) : '';
+    const orderNotes = typeof notes === 'string' ? notes.trim().slice(0, 1000) : '';
+
+    const docRef = rawRequestId ? ordersCollection.doc(rawRequestId) : ordersCollection.doc();
+    const distributorRef = distributorsCollection.doc(distributorId);
+
+    const outcome = await db.runTransaction(async transaction => {
+      if (rawRequestId) {
+        const existing = await transaction.get(docRef);
+        if (existing.exists) {
+          const existingData = existing.data();
+          if (existingData.createdByAdminId !== adminUid) {
+            throw new StockError('Submission already exists.', 409);
+          }
+          return { orderId: docRef.id, orderNumber: existingData.orderNumber || docRef.id, deduplicated: true };
+        }
+      }
+
+      const distributorSnap = await transaction.get(distributorRef);
+      if (!distributorSnap.exists) {
+        throw new StockError('Distributor not found.', 404);
+      }
+      const distributor = distributorSnap.data();
+      if (distributor.disabled) {
+        throw new StockError('Cannot create an offline order for a disabled distributor.', 409);
+      }
+
+      const number = await availableOrderNumber(db, transaction);
+      const inventory = await deductOrderStock(transaction, docRef, items, adminUid, { allowCustomPrice: true });
+
+      const subtotal = round2(
+        inventory.items.reduce((sum, line) => sum + Number(line.unit_price ?? line.price ?? 0) * Number(line.quantity || 1), 0),
+      );
+      const totalAmount = round2(subtotal + shippingFee);
+
+      const street = [
+        distributor.addressLine,
+        distributor.village,
+        distributor.postOffice && `P.O. ${distributor.postOffice}`,
+        distributor.policeStation && `P.S. ${distributor.policeStation}`,
+      ].filter(Boolean).join(', ');
+
+      const distributorSnapshot = {
+        id: distributorId,
+        name: distributor.name || '',
+        category: distributor.category || '',
+        phone: distributor.phone || '',
+        email: distributor.email || '',
+        gstin: distributor.gstin || '',
+        state: distributor.state || '',
+        address: distributor.address || '',
+      };
+
+      const orderAddress = {
+        name: distributor.name || '',
+        street: street || distributor.address || '',
+        address: distributor.address || '',
+        city: distributor.district || distributor.village || '',
+        state: distributor.state || '',
+        pincode: distributor.pincode || '',
+        postal_code: distributor.pincode || '',
+        country: 'India',
+        phone: distributor.phone || '',
+        email: distributor.email || '',
+        gstin: distributor.gstin || '',
+      };
+
+      const nowTs = getTimestamp();
+      transaction.set(number, { orderId: docRef.id });
+      transaction.create(docRef, {
+        orderNumber: number.id,
+        orderChannel: 'offline',
+        pricingMode: 'custom_admin',
+        userId: null,
+        createdByAdminId: adminUid,
+        distributorId,
+        distributorSnapshot,
+        customerName: distributor.name || 'Distributor',
+        username: distributor.name || 'Distributor',
+        address_id: null,
+        address: orderAddress,
+        subtotal,
+        shipping_fee: shippingFee,
+        total_amount: totalAmount,
+        ...inventory,
+        shipping_method: 'offline_bulk',
+        payment_method,
+        payment_status,
+        transaction_id: txId || null,
+        notes: orderNotes || '',
+        status: normalizedInitialStatus,
+        placedDate: nowTs,
+        ...(normalizedInitialStatus === 'Delivered' ? { deliveredDate: nowTs } : {}),
+        createdAt: nowTs,
+        updatedAt: nowTs,
+      });
+
+      return { orderId: docRef.id, orderNumber: number.id, deduplicated: false };
+    });
+
+    if (!outcome.deduplicated && normalizedInitialStatus === 'Delivered') {
+      try {
+        const updatedDoc = await docRef.get();
+        await saveOrderInvoice(docRef, { id: updatedDoc.id, ...updatedDoc.data() });
+      } catch (invoiceError) {
+        console.error('Error generating offline order invoice:', invoiceError);
+      }
+    }
+
+    res.status(201).json({
+      message: 'Offline bulk order created successfully.',
+      orderId: outcome.orderId,
+      orderNumber: outcome.orderNumber,
+    });
+  } catch (error) {
+    if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
+    res.status(500).json({ message: 'Failed to create offline bulk order.', error: error.message });
+  }
+};
+
 // Admin - Get all orders
 exports.getAllOrdersForAdmin = async (req, res) => {
   try {
@@ -192,7 +397,8 @@ exports.getAllOrdersForAdmin = async (req, res) => {
     const profiles = await profilesForOrders(db, rows);
     const orders = rows.map(data => {
       const userId = ownerId(data);
-      const customerName = account(profiles.get(userId)).name;
+      const isOffline = data.orderChannel === 'offline' || Boolean(data.distributorId);
+      const customerName = isOffline ? resolveOfflineBuyer(data).name : account(profiles.get(userId)).name;
       return {
         ...data,
         userId,
@@ -227,10 +433,13 @@ exports.adminUpdateOrderStatus = async (req, res) => {
     if (nextStatus === 'processing') {
       const snapshot = await orderRef.get();
       if (!snapshot.exists) throw new StockError('Order not found', 404);
-      if (!['placed', 'processing'].includes(String(snapshot.data().status || '').toLowerCase())) {
-        throw new StockError('Only Placed or Processing orders can be booked.', 409);
+      const snapshotData = snapshot.data();
+      if (snapshotData.orderChannel !== 'offline') {
+        if (!['placed', 'processing'].includes(String(snapshotData.status || '').toLowerCase())) {
+          throw new StockError('Only Placed or Processing orders can be booked.', 409);
+        }
+        return processOrder(req, res);
       }
-      return processOrder(req, res);
     }
     const timestampField = nextStatus === 'out for delivery' ? 'outForDeliveryDate' : `${nextStatus}Date`;
     await db.runTransaction(async transaction => {
@@ -238,12 +447,13 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       if (!orderDoc.exists) throw new StockError('Order not found', 404);
       const order = orderDoc.data();
       const previous = order.status?.toLowerCase();
-      const managed = isShadowfaxManaged(order);
+      const isOffline = order.orderChannel === 'offline';
+      const managed = !isOffline && isShadowfaxManaged(order);
       if (managed && isCarrierStage(nextStatus)) {
         throw new StockError(SHADOWFAX_MANAGED_MESSAGE, 409);
       }
       if (previous === nextStatus) return;
-      if (bookingPending(order)) {
+      if (!isOffline && bookingPending(order)) {
         throw new StockError('Check the pending booking in Shadowfax 360 before changing status.', 409);
       }
       if (managed && nextStatus === 'placed') throw new StockError('A managed shipment cannot be moved back to Placed.', 409);
@@ -273,39 +483,9 @@ exports.adminUpdateOrderStatus = async (req, res) => {
 if (status.toLowerCase() === 'delivered') {
   try {
     console.log('Starting invoice generation...');
-    
-    // Re-fetch the order with latest updates
     const updatedDoc = await orderRef.get();
-    const updatedOrder = { id: updatedDoc.id, ...updatedDoc.data() };
-    
-    const invoiceNumber = updatedOrder.invoiceNumber || formatInvoiceNumber(updatedOrder.id, updatedOrder.created_at || updatedOrder.createdAt);
-    const pdfBuffer = await generateInvoicePdf(updatedOrder);
-    // Upload to Firebase Storage
-    const fileName = `invoices/${updatedOrder.id}-${Date.now()}.pdf`;
-    const file = bucket.file(fileName);
-    const uuid = uuidv4();
-    
-    await file.save(pdfBuffer, {
-      contentType: 'application/pdf',
-      metadata: { 
-        metadata: { 
-          firebaseStorageDownloadTokens: uuid 
-        } 
-      }
-    });
-
-    console.log('PDF uploaded to Firebase Storage');
-
-    // Public download URL
-    const invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(fileName)}?alt=media&token=${uuid}`;
-    await orderRef.update({
-      invoiceUrl,
-      invoiceNumber,
-      invoiceDate: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
+    await saveOrderInvoice(orderRef, { id: updatedDoc.id, ...updatedDoc.data() });
     console.log('Order updated with invoice information');
-    
   } catch (invoiceError) {
     console.error('Error generating invoice:', invoiceError);
     // Don't throw the error, just log it so the status update still succeeds
@@ -335,12 +515,15 @@ exports.adminGetOrderById = async (req, res) => {
     const orderData = doc.data();
 
     const userId = ownerId(orderData);
-    const [userSnap, phones] = await Promise.all([
-      userId ? usersCollection.doc(userId).get() : Promise.resolve(null),
-      userId ? verifiedPhones(auth, [userId]) : Promise.resolve(new Map()),
-    ]);
+    const isOffline = orderData.orderChannel === 'offline' || Boolean(orderData.distributorId);
+    const [userSnap, phones] = isOffline
+      ? [null, new Map()]
+      : await Promise.all([
+          userId ? usersCollection.doc(userId).get() : Promise.resolve(null),
+          userId ? verifiedPhones(auth, [userId]) : Promise.resolve(new Map()),
+        ]);
     const profile = userSnap?.data();
-    const customer = account(profile, phones.get(userId));
+    const customer = isOffline ? resolveOfflineBuyer(orderData) : account(profile, phones.get(userId));
 
     // Enrich items with original product images and details if missing
     let items = Array.isArray(orderData.items) ? orderData.items : [];
@@ -394,7 +577,7 @@ exports.adminGetOrderById = async (req, res) => {
       userId,
       username: customer.name,
       customerName: customer.name,
-      customerEmail: profile?.email || null,
+      customerEmail: isOffline ? customer.email : (profile?.email || null),
       customerPhone: customer.phone,
       profileStatus: customer.profileStatus,
       items,

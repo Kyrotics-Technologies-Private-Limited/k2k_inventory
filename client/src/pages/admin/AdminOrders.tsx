@@ -8,7 +8,7 @@ import { trackingUrl } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { FiTruck } from "react-icons/fi";
 import { toast } from "react-toastify";
-import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader } from "react-icons/fi";
+import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader, FiPlus } from "react-icons/fi";
 import { auth } from "../../services/firebase/firebase";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -109,6 +109,7 @@ const AdminOrdersPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [activeTab, setActiveTab] = useState<"online" | "offline">("online");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [startDate, setStartDate] = useState<Date | null>(null);
   const [endDate, setEndDate] = useState<Date | null>(null);
@@ -128,9 +129,14 @@ const AdminOrdersPage: React.FC = () => {
   // Handle URL parameters for status filtering, revenue filtering, and date range
   useEffect(() => {
     const statusFromUrl = searchParams.get('status');
+    const tabFromUrl = searchParams.get('tab');
     const revenueFromUrl = searchParams.get('revenue');
     const startDateFromUrl = searchParams.get('startDate');
     const endDateFromUrl = searchParams.get('endDate');
+
+    if (tabFromUrl === 'offline' || tabFromUrl === 'online') {
+      setActiveTab(tabFromUrl);
+    }
 
     if (statusFromUrl && ORDER_STATUSES.includes(statusFromUrl as any)) {
       setStatusFilter(statusFromUrl);
@@ -224,6 +230,19 @@ const AdminOrdersPage: React.FC = () => {
     }
   };
 
+  const { onlineCount, offlineCount } = useMemo(() => {
+    let online = 0;
+    let offline = 0;
+    for (const order of orders) {
+      if (order.orderChannel === "offline" || Boolean(order.distributorId)) {
+        offline += 1;
+      } else {
+        online += 1;
+      }
+    }
+    return { onlineCount: online, offlineCount: offline };
+  }, [orders]);
+
   const filteredOrders = useMemo(() => {
     const queryLower = searchQuery.trim().toLowerCase();
     const startMs = startDate ? new Date(startDate).setHours(0, 0, 0, 0) : null;
@@ -232,11 +251,14 @@ const AdminOrdersPage: React.FC = () => {
     return orders.filter((order) => {
       const revenueMatch = !revenueFilter || (order.status !== 'cancelled' && order.status !== 'returned');
       const statusMatch = statusFilter === "all" || order.status === statusFilter;
+      const orderChannel = order.orderChannel === "offline" || Boolean(order.distributorId) ? "offline" : "online";
+      const channelMatch = orderChannel === activeTab;
       const searchMatch =
         queryLower === "" ||
         order.orderNumber?.toLowerCase().includes(queryLower) ||
         order.id.toLowerCase().includes(queryLower) ||
         (order.username && order.username.toLowerCase().includes(queryLower)) ||
+        (order.distributorSnapshot?.name && order.distributorSnapshot.name.toLowerCase().includes(queryLower)) ||
         (order.userId && order.userId.toLowerCase().includes(queryLower));
 
       let dateMatch = true;
@@ -251,13 +273,13 @@ const AdminOrdersPage: React.FC = () => {
         }
       }
 
-      return revenueMatch && statusMatch && searchMatch && dateMatch;
+      return revenueMatch && statusMatch && channelMatch && searchMatch && dateMatch;
     });
-  }, [orders, revenueFilter, statusFilter, searchQuery, startDate, endDate]);
+  }, [orders, revenueFilter, statusFilter, activeTab, searchQuery, startDate, endDate]);
 
   useEffect(() => {
     setPage(0);
-  }, [revenueFilter, statusFilter, searchQuery, startDate, endDate]);
+  }, [revenueFilter, statusFilter, activeTab, searchQuery, startDate, endDate]);
 
   const totalPages = Math.max(1, Math.ceil(filteredOrders.length / ordersPerPage));
   const currentPage = Math.min(page, totalPages - 1);
@@ -284,8 +306,10 @@ const AdminOrdersPage: React.FC = () => {
 
       const row: Record<string, any> = {
         "Order Number": order.orderNumber || order.id,
-        "User ID": order.userId,
-        Username: order.username || "",
+        Channel: order.orderChannel === "offline" || order.distributorId ? "Offline Bulk" : "Online",
+        "User ID": order.userId || "",
+        "Buyer / Distributor": order.username || "",
+        "Distributor GSTIN": order.distributorSnapshot?.gstin || "",
         Address: fullAddress,
         "Total Amount": order.total_amount,
         "Payment Method": order.payment_method,
@@ -390,7 +414,63 @@ const AdminOrdersPage: React.FC = () => {
               }`
             : undefined
         }
+        actions={
+          activeTab === "offline" ? (
+            <button
+              type="button"
+              onClick={() => navigate("/admin/orders/new-offline")}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 cursor-pointer"
+            >
+              <FiPlus className="h-4 w-4" />
+              Create Offline Order
+            </button>
+          ) : undefined
+        }
       />
+
+      {/* Channel Tabs */}
+      <div role="tablist" aria-label="Order channels" className="border-b border-gray-200 flex items-center gap-6">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "online"}
+          onClick={() => setActiveTab("online")}
+          className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+            activeTab === "online"
+              ? "border-blue-600 text-blue-600"
+              : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300"
+          }`}
+        >
+          <span>Online Order</span>
+          <span
+            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+              activeTab === "online" ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-600"
+            }`}
+          >
+            {onlineCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "offline"}
+          onClick={() => setActiveTab("offline")}
+          className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+            activeTab === "offline"
+              ? "border-blue-600 text-blue-600"
+              : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300"
+          }`}
+        >
+          <span>Offline Order</span>
+          <span
+            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+              activeTab === "offline" ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-600"
+            }`}
+          >
+            {offlineCount}
+          </span>
+        </button>
+      </div>
 
       {/* Filters Section */}
       <div className="mb-6 space-y-4">
@@ -430,7 +510,11 @@ const AdminOrdersPage: React.FC = () => {
             </div>
             <input
               type="text"
-              placeholder="Search by order number, username or user ID..."
+              placeholder={
+                activeTab === "offline"
+                  ? "Search by order number, distributor or ID..."
+                  : "Search by order number, username or user ID..."
+              }
               className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -533,7 +617,7 @@ const AdminOrdersPage: React.FC = () => {
         <div className="overflow-x-auto ring-1 ring-gray-200 rounded-lg bg-white shadow-sm">
           <div className="p-2 bg-gray-50 flex flex-wrap items-center justify-between gap-2 text-sm text-gray-500">
             <span>
-              Showing {visibleOrders.length} of {filteredOrders.length} filtered orders ({orders.length} total)
+              Showing {visibleOrders.length} of {filteredOrders.length} {activeTab === "offline" ? "offline" : "online"} orders ({activeTab === "offline" ? offlineCount : onlineCount} in tab · {orders.length} total)
             </span>
             {filteredOrders.length > ordersPerPage && (
               <div className="flex items-center gap-2">
@@ -575,7 +659,7 @@ const AdminOrdersPage: React.FC = () => {
                   Order Number
                 </th>
                 <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  User
+                  {activeTab === "offline" ? "Distributor" : "User"}
                 </th>
                 <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Date
@@ -600,12 +684,19 @@ const AdminOrdersPage: React.FC = () => {
                   className="hover:bg-gray-50 transition-colors duration-150"
                 >
                   <td className="px-6 py-4 whitespace-nowrap">
-                    <button
-                      onClick={() => viewDetails(order.id)}
-                      className="text-sm font-medium text-blue-600 hover:text-blue-800 hover cursor-pointer transition-colors duration-150"
-                    >
-                      {order.orderNumber || order.id}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => viewDetails(order.id)}
+                        className="text-sm font-medium text-blue-600 hover:text-blue-800 hover cursor-pointer transition-colors duration-150"
+                      >
+                        {order.orderNumber || order.id}
+                      </button>
+                      {(order.orderChannel === "offline" || order.distributorId) && (
+                        <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                          Offline Bulk
+                        </span>
+                      )}
+                    </div>
                     <ShipmentSummary order={order} />
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
@@ -651,7 +742,8 @@ const AdminOrdersPage: React.FC = () => {
       const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
 
       const currentValue = selectedStatus ?? order.status;
-      const needsCity = order.status === "placed" && !order.address?.city?.trim()
+      const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
+      const needsCity = !isOfflineOrder && order.status === "placed" && !order.address?.city?.trim()
         && !order.tracking_number && !order.logistics?.awb_number;
 
       return (
@@ -678,7 +770,7 @@ const AdminOrdersPage: React.FC = () => {
         >
           {options.map((s) => (
             <option key={s} value={s} disabled={!canManuallySetStatus(order, s) || (s === "processing" && needsCity && !deliveryCity.trim())}>
-              {s === "processing" && order.status === "placed" ? "Processing · Book Shadowfax" : s.charAt(0).toUpperCase() + s.slice(1)}
+              {s === "processing" && order.status === "placed" && !isOfflineOrder ? "Processing · Book Shadowfax" : s.charAt(0).toUpperCase() + s.slice(1)}
             </option>
           ))}
         </select>

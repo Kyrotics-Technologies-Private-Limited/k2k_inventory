@@ -506,11 +506,13 @@ async function generateInvoicePdf(order) {
       // Row 3: Bill To / Ship To Addresses
       const addr = order.address || {};
       const customerName = addr.name || [addr.first_name, addr.last_name].filter(Boolean).join(' ') || order.customerName || order.user_name || order.userName || 'Customer';
+      const buyerGstin = order.distributorSnapshot?.gstin || addr.gstin || '';
       const addressLines = [
         addr.appartment || addr.apartment || '',
         addr.address || addr.street || '',
         [addr.city, addr.state, addr.country, (addr.pincode || addr.postal_code) ? `- ${addr.pincode || addr.postal_code}` : ''].filter(Boolean).join(' '),
         addr.phone ? `Phone: ${addr.phone}` : '',
+        buyerGstin ? `GSTIN: ${buyerGstin}` : '',
       ].filter(Boolean);
 
       const addressBlockText = [customerName, ...addressLines].join('\n');

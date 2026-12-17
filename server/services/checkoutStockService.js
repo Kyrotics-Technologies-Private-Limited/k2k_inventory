@@ -76,7 +76,7 @@ function writeInventory(transaction, orderRef, actorId, type, warehouse, variant
   }
 }
 
-async function deductOrderStock(transaction, orderRef, items, actorId) {
+async function deductOrderStock(transaction, orderRef, items, actorId, options = {}) {
   const orderLines = [];
   const components = [];
   for (const item of items) {
@@ -93,9 +93,19 @@ async function deductOrderStock(transaction, orderRef, items, actorId) {
       const included = comboComponents(combo, quantity);
       components.push(...included);
       const name = combo.name ?? combo.title ?? '';
-      const price = combo.pricing?.comboPrice ?? combo.comboPrice ?? 0;
+      const catalogPrice = combo.pricing?.comboPrice ?? combo.comboPrice ?? 0;
+      let price = catalogPrice;
+      if (options.allowCustomPrice) {
+        const raw = item.unit_price ?? item.price;
+        const num = Number(raw);
+        if (raw === '' || raw === null || raw === undefined || !Number.isFinite(num) || num < 0 || num > 1e9) {
+          throw new StockError('Offline order items must have a valid non-negative unit price.');
+        }
+        price = Math.round(num * 100) / 100;
+      }
       orderLines.push({
         ...item, comboId, quantity, name, productName: name, price, unit_price: price,
+        ...(options.allowCustomPrice ? { effective_unit_price: price, catalog_price: catalogPrice, original_price: catalogPrice } : {}),
         image: combo.images?.main ?? '', gstPercentage: combo.pricing?.gstPercentage ?? 0,
         stockComponents: included,
       });
@@ -115,9 +125,14 @@ async function deductOrderStock(transaction, orderRef, items, actorId) {
   const warehouse = await prepareChanges(transaction, Object.fromEntries(
     Object.entries(demand.warehouse).map(([item, quantity]) => [item, -quantity]),
   ));
-  const enrichedItems = await Promise.all(orderLines.map(item => item.comboId ? item : enrichOrderLineItem(
-    item, docs.get(variantKey(item.productId, item.variantId)).data(),
-  )));
+  let enrichedItems;
+  try {
+    enrichedItems = await Promise.all(orderLines.map(item => item.comboId ? item : enrichOrderLineItem(
+      item, docs.get(variantKey(item.productId, item.variantId)).data(), options,
+    )));
+  } catch (error) {
+    throw new StockError(error.message || 'Invalid order line item.');
+  }
   writeInventory(transaction, orderRef, actorId, 'sale', warehouse, legacy);
   return { items: enrichedItems, stockDeduction: demand };
 }

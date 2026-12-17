@@ -6,7 +6,8 @@ import type {
  
   TrackingInfo,
   CreateOrderPayload,
-  
+  CreateOfflineOrderPayload,
+  CreateOfflineOrderResponse,
   UpdateOrderStatusPayload
 } from '../../types/order';
 
@@ -42,6 +43,11 @@ export const orderApi = {
     const response = await api.post(`/orders/create`, payload, {
       //headers: { Authorization: `Bearer ${token}` }
     });
+    return response.data;
+  },
+
+  createOfflineOrder: async (payload: CreateOfflineOrderPayload): Promise<CreateOfflineOrderResponse> => {
+    const response = await api.post(`/orders/admin/offline`, payload);
     return response.data;
   },
 
