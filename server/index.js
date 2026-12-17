@@ -14,6 +14,8 @@ const DEFAULT_ALLOWED_ORIGINS = [
   'http://localhost:8080',
   'http://localhost:5567',
   'http://localhost:5568',
+  'https://inventory.univillage.in',
+  'http://inventory.univillage.in'
 ];
 
 const envOrigins = (process.env.ALLOWED_ORIGINS || process.env.FRONTEND_URL || '')
