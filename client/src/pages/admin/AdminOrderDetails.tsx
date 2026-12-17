@@ -8,6 +8,12 @@ import { OrderProgress } from "../../components/admin/OrderProgress";
 import { applyTracking, mergeRefreshedOrder } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
+import {
+  computeOfflineOrderPaymentSummary,
+  offlinePaymentBadgeClasses,
+  RecordOfflinePaymentModal,
+} from "../../components/admin/RecordOfflinePaymentModal";
+import type { OfflineOrderPaymentTarget } from "../../components/admin/RecordOfflinePaymentModal";
 import { productApi } from "../../services/api/productApi";
 import type { Order, OrderStatus, OrderItem } from "../../types/order";
 import { toast } from "react-toastify";
@@ -114,6 +120,7 @@ const AdminOrderDetailsPage: React.FC = () => {
   // Copy tooltip state
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const orderFetchSeqRef = useRef(0);
+  const [paymentModalOrder, setPaymentModalOrder] = useState<OfflineOrderPaymentTarget | null>(null);
 
   const copyToClipboard = (text: string, key: string) => {
     if (!text || text === "N/A") return;
@@ -292,6 +299,8 @@ const AdminOrderDetailsPage: React.FC = () => {
 
   // Calculation helpers
   const financialSummary = useMemo(() => orderPricing(order), [order]);
+  const isOfflineOrder = Boolean(order && (order.orderChannel === "offline" || order.distributorId));
+  const offlinePayment = useMemo(() => computeOfflineOrderPaymentSummary(order), [order]);
 
   const getStatusBadge = (status: OrderStatus) => {
     switch (status) {
@@ -403,7 +412,7 @@ const AdminOrderDetailsPage: React.FC = () => {
       <PageHeader
         title={`Order #${order.orderNumber || order.id}`}
         description={`Placed on ${formatFullDate(order.created_at || (order as any).createdAt)}${
-          order.orderChannel === "offline" || order.distributorId ? " · Offline Bulk Order" : ""
+          order.orderChannel === "offline" || order.distributorId ? " · Distributor Order" : ""
         }`}
         onBack={() => navigate("/admin/orders")}
         backText="Back to Orders"
@@ -787,25 +796,76 @@ const AdminOrderDetailsPage: React.FC = () => {
 
             {/* Payment Information Section */}
             <div className="pt-4 border-t border-gray-100 space-y-3 text-sm">
-              <h4 className="font-bold text-gray-900 text-sm flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-gray-500" />
-                <span>Payment Information</span>
-              </h4>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-bold text-gray-900 text-sm flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-gray-500" />
+                  <span>Payment Information</span>
+                </h4>
+                {isOfflineOrder &&
+                  offlinePayment.balanceDue > 0 &&
+                  !["cancelled", "returned"].includes(order.status) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPaymentModalOrder({
+                          id: order.id,
+                          orderNumber: order.orderNumber,
+                          distributorName: order.distributorSnapshot?.name || order.username,
+                          total_amount: order.total_amount,
+                          payment_status: order.payment_status,
+                          paidAmount: order.paidAmount,
+                          balanceDue: order.balanceDue,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 cursor-pointer"
+                    >
+                      <CreditCard className="w-3.5 h-3.5" />
+                      Record Payment
+                    </button>
+                  )}
+              </div>
 
               <div className="bg-gray-50 rounded-xl p-3.5 space-y-2 border border-gray-100">
                 <div className="flex items-center justify-between">
                   <span className="text-gray-500 text-xs">Method</span>
                   <span className="font-semibold text-gray-900 text-xs uppercase tracking-wider">
-                    {order.payment_method || "Online"}
+                    {order.payment_method || (isOfflineOrder ? "—" : "Online")}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between">
                   <span className="text-gray-500 text-xs">Status</span>
-                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-100 text-emerald-800">
-                    {order.payment_status || (order.payment_id ? "Paid" : "Pending")}
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ring-1 ${
+                      isOfflineOrder
+                        ? offlinePaymentBadgeClasses(offlinePayment.status)
+                        : "bg-emerald-100 text-emerald-800 ring-emerald-200"
+                    }`}
+                  >
+                    {isOfflineOrder ? offlinePayment.status : order.payment_status || (order.payment_id ? "Paid" : "Pending")}
                   </span>
                 </div>
+
+                {isOfflineOrder && (
+                  <>
+                    <div className="flex items-center justify-between pt-1 border-t border-gray-200/60">
+                      <span className="text-gray-500 text-xs">Amount Received</span>
+                      <span className="font-semibold text-emerald-700 text-xs tabular-nums">
+                        {rupees(offlinePayment.paidAmount)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-500 text-xs">Balance Due</span>
+                      <span
+                        className={`font-semibold text-xs tabular-nums ${
+                          offlinePayment.balanceDue > 0 ? "text-amber-700" : "text-gray-900"
+                        }`}
+                      >
+                        {rupees(offlinePayment.balanceDue)}
+                      </span>
+                    </div>
+                  </>
+                )}
 
                 {(order.payment_id || order.transaction_id) && (
                   <div className="flex items-center justify-between pt-1 border-t border-gray-200/60">
@@ -825,6 +885,53 @@ const AdminOrderDetailsPage: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {isOfflineOrder && (
+                <div className="space-y-2">
+                  <h5 className="text-xs font-semibold text-gray-700">
+                    Payment History{order.payments?.length ? ` (${order.payments.length})` : ""}
+                  </h5>
+                  {order.payments && order.payments.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {order.payments.map((payment, idx) => (
+                        <div
+                          key={payment.id}
+                          className="rounded-lg border border-gray-200/80 bg-white px-3 py-2 text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-gray-900">
+                                {payment.isInitial ? "Initial" : `#${idx + 1}`}
+                              </span>
+                              {payment.paidDate && <span className="text-gray-500">{payment.paidDate}</span>}
+                              {payment.paymentMode && (
+                                <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                                  {payment.paymentMode}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-bold tabular-nums text-emerald-700">
+                              {rupees(payment.amount)}
+                            </span>
+                          </div>
+                          {payment.transactionId && (
+                            <p className="font-mono text-[11px] text-gray-600 break-all">
+                              Ref/UTR: {payment.transactionId}
+                            </p>
+                          )}
+                          {payment.notes && <p className="text-[11px] text-gray-500">{payment.notes}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-gray-500">
+                      {offlinePayment.balanceDue > 0
+                        ? "No payments recorded yet. Click Record Payment when the distributor pays."
+                        : "No payment history available."}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Main Action: Download Invoice Button */}
@@ -850,7 +957,7 @@ const AdminOrderDetailsPage: React.FC = () => {
               </span>
               {(order.orderChannel === "offline" || order.distributorId) && (
                 <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                  Offline Bulk
+                  Distributor Order
                 </span>
               )}
             </h4>
@@ -1059,7 +1166,13 @@ const AdminOrderDetailsPage: React.FC = () => {
         </div>
       )}
 
-
+      <RecordOfflinePaymentModal
+        order={paymentModalOrder}
+        onClose={() => setPaymentModalOrder(null)}
+        onSaved={() => {
+          if (currentOrderId) void fetchOrderDetails(currentOrderId);
+        }}
+      />
     </div>
   );
 };

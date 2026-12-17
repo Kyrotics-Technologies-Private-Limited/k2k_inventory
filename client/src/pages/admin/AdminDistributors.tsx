@@ -5,12 +5,11 @@ import { toast } from "react-toastify";
 import {
   AlertCircle,
   ArrowLeft,
-  Award,
   Ban,
   Building2,
   Calendar,
-  Check,
   ClipboardList,
+  CreditCard,
   Download,
   Eye,
   FileSpreadsheet,
@@ -24,21 +23,17 @@ import {
   ShieldCheck,
   ShoppingBag,
   Store,
-  Upload,
   User,
   Users,
 } from "lucide-react";
 import api from "../../services/api/api";
 import {
-  businessTypes,
   distributorApiPath,
   distributorError,
   distributorExcelColumns,
   distributorPath,
-  distributorRoles,
   downloadDistributorAttachment,
   exportExcelRows,
-  readDistributorAttachment,
 } from "../../services/api/distributorApi";
 import type {
   Distributor,
@@ -46,6 +41,12 @@ import type {
   DistributorOrderSummary,
   DistributorSummary,
 } from "../../services/api/distributorApi";
+import {
+  computeOfflineOrderPaymentSummary,
+  offlinePaymentBadgeClasses,
+  RecordOfflinePaymentModal,
+} from "../../components/admin/RecordOfflinePaymentModal";
+import type { OfflineOrderPaymentTarget } from "../../components/admin/RecordOfflinePaymentModal";
 
 const primary =
   "inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50";
@@ -53,7 +54,6 @@ const secondary =
   "inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-2xs transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-400 disabled:cursor-not-allowed disabled:opacity-50";
 const input =
   "w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-2xs transition placeholder:text-slate-400 hover:border-slate-400 focus:border-blue-600 focus:outline-none focus:ring-4 focus:ring-blue-600/10 read-only:bg-slate-50 read-only:text-slate-600";
-const acceptedFiles = ".pdf,.png,.jpg,.jpeg";
 
 const sectionAccents = {
   blue: "bg-blue-50 text-blue-600 ring-1 ring-blue-600/15",
@@ -403,7 +403,7 @@ export function DistributorDirectory() {
         })
         .map(row => ({
           ...distributorExcelColumns(row),
-          "Total Offline Orders": row.orderCount,
+          "Total Distributor Orders": row.orderCount,
           "Total Order Value (₹)": row.totalOrderValue,
         }));
       if (rows.length === 0) {
@@ -413,7 +413,7 @@ export function DistributorDirectory() {
       await exportExcelRows(rows, "Distributors", "distributors", {
         primaryHeaderRgb: "1E3A8A",
         secondaryHeaderRgb: "0F766E",
-        secondaryHeaderKeys: ["Total Offline Orders", "Total Order Value (₹)"],
+        secondaryHeaderKeys: ["Total Distributor Orders", "Total Order Value (₹)"],
       });
       toast.success("Distributors exported to Excel.");
     } catch (err) {
@@ -520,7 +520,7 @@ export function DistributorDirectory() {
               <p className="mt-1 text-xs text-slate-500">
                 {search.trim() || filter !== "All"
                   ? "Try clearing your search or switching category."
-                  : "Add your first distributor to start creating offline bulk orders."}
+                  : "Add your first distributor to start creating distributor orders."}
               </p>
             </div>
           )}
@@ -528,7 +528,7 @@ export function DistributorDirectory() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  {["Distributor", "Category", "Role / GSTIN", "Phone", "Actions"].map(label => (
+                  {["Distributor", "Category", "GSTIN", "Phone", "Actions"].map(label => (
                     <th key={label} scope="col" className="px-3 py-3">
                       {label}
                     </th>
@@ -575,16 +575,8 @@ export function DistributorDirectory() {
                       <CategoryBadge category={distributor.category} />
                     </td>
                     <td className="px-3 py-3.5">
-                      {distributor.category === "Business" ? (
-                        distributor.gstin ? (
-                          <span className="font-mono text-xs text-slate-700">{distributor.gstin}</span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )
-                      ) : distributor.role ? (
-                        <span className="inline-flex rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
-                          {distributor.role}
-                        </span>
+                      {distributor.gstin ? (
+                        <span className="font-mono text-xs text-slate-700">{distributor.gstin}</span>
                       ) : (
                         <span className="text-slate-400">—</span>
                       )}
@@ -612,7 +604,7 @@ export function DistributorDirectory() {
                             to={`/admin/orders/new-offline?distributorId=${encodeURIComponent(distributor.id)}`}
                           >
                             <ShoppingBag className="h-3.5 w-3.5 text-blue-600" />
-                            Bulk Order
+                            Distributor Order
                           </Link>
                         )}
                       </div>
@@ -633,14 +625,22 @@ export function DistributorProfile() {
   const path = distributorPath(distributorId);
   const [refreshKey, setRefreshKey] = useState(0);
   const [statusBusy, setStatusBusy] = useState(false);
+  const [paymentTarget, setPaymentTarget] = useState<OfflineOrderPaymentTarget | null>(null);
   const result = useDistributorData<Distributor>(path, refreshKey);
   const ordersRes = useDistributorData<DistributorOrderSummary[]>(`${path}/orders`, refreshKey);
   const distributor = result?.data;
   const business = distributor?.category === "Business";
   const orderList = ordersRes?.data ?? [];
-  const totalSales = orderList.reduce(
-    (sum, item) => (["cancelled", "returned", "lost"].includes(item.status) ? sum : sum + (item.total_amount ?? 0)),
-    0,
+  const { totalSales, totalReceived, totalDue } = orderList.reduce(
+    (acc, item) => {
+      if (["cancelled", "returned", "lost"].includes(item.status)) return acc;
+      const summary = computeOfflineOrderPaymentSummary(item);
+      acc.totalSales = Math.round((acc.totalSales + summary.totalAmount) * 100) / 100;
+      acc.totalReceived = Math.round((acc.totalReceived + summary.paidAmount) * 100) / 100;
+      acc.totalDue = Math.round((acc.totalDue + summary.balanceDue) * 100) / 100;
+      return acc;
+    },
+    { totalSales: 0, totalReceived: 0, totalDue: 0 },
   );
 
   async function toggleDistributorStatus() {
@@ -675,11 +675,7 @@ export function DistributorProfile() {
       subtitle={
         distributor
           ? `${categoryLabel(distributor.category)}${
-              business && distributor.businessType
-                ? ` · ${distributor.businessType}`
-                : !business && distributor.role
-                  ? ` · ${distributor.role}`
-                  : ""
+              business && distributor.businessType ? ` · ${distributor.businessType}` : ""
             }`
           : undefined
       }
@@ -708,7 +704,7 @@ export function DistributorProfile() {
                 to={`/admin/orders/new-offline?distributorId=${encodeURIComponent(distributor.id)}`}
               >
                 <ShoppingBag className="h-3.5 w-3.5" />
-                Create Bulk Order
+                Create Distributor Order
               </Link>
             )}
           </>
@@ -724,7 +720,6 @@ export function DistributorProfile() {
                 columns="grid-cols-2"
                 items={[
                   { label: "Category", value: categoryLabel(distributor.category) },
-                  { label: "Distributor role", value: !business ? distributor.role || "" : "" },
                   { label: "Business type", value: business ? distributor.businessType || "" : "" },
                   { label: "Reg. No. / CIN", value: business ? distributor.registrationNumber || "" : "" },
                   { label: "Proprietor", value: business ? distributor.proprietorName || "" : "" },
@@ -760,8 +755,8 @@ export function DistributorProfile() {
                 items={[
                   { label: "PAN", value: distributor.pan, mono: true },
                   { label: "Aadhaar", value: distributor.aadharNumber, mono: true },
-                  { label: "GST registered", value: business ? distributor.gstRegistered || "" : "" },
-                  { label: "GSTIN", value: business ? distributor.gstin : "", mono: true },
+                  { label: "GST registered", value: distributor.gstRegistered || "" },
+                  { label: "GSTIN", value: distributor.gstin, mono: true },
                   { label: "FSSAI number", value: business ? distributor.fssaiNumber : "", mono: true },
                   { label: "FSSAI validity", value: business && distributor.fssaiExpiry ? displayDate(distributor.fssaiExpiry) : "" },
                 ]}
@@ -780,7 +775,7 @@ export function DistributorProfile() {
               <div className="flex items-center gap-2">
                 <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
                   <ClipboardList className="h-4 w-4 text-blue-600" />
-                  Offline bulk order history
+                  Distributor order history
                 </h2>
                 {ordersRes?.data && (
                   <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
@@ -789,59 +784,123 @@ export function DistributorProfile() {
                 )}
               </div>
               {orderList.length > 0 && (
-                <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600">
-                  Total Sales <strong className="tabular-nums text-slate-900">{formatInr(totalSales)}</strong>
-                </span>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-slate-600">
+                    Total Sales <strong className="tabular-nums text-slate-900">{formatInr(totalSales)}</strong>
+                  </span>
+                  <span className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-emerald-700">
+                    Received <strong className="tabular-nums">{formatInr(totalReceived)}</strong>
+                  </span>
+                  <span
+                    className={`rounded-lg border px-2.5 py-1 ${
+                      totalDue > 0
+                        ? "border-amber-200 bg-amber-50/80 text-amber-800"
+                        : "border-slate-200 bg-white text-slate-600"
+                    }`}
+                  >
+                    Due <strong className="tabular-nums">{formatInr(totalDue)}</strong>
+                  </span>
+                </div>
               )}
             </div>
 
-            {!ordersRes?.data && <Message error={ordersRes?.error} loading="Loading offline bulk orders…" />}
+            {!ordersRes?.data && <Message error={ordersRes?.error} loading="Loading distributor orders…" />}
             {ordersRes?.data?.length === 0 && (
               <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center">
                 <Package className="mx-auto h-6 w-6 text-slate-300" />
-                <p className="mt-1.5 text-sm font-medium text-slate-700">No offline bulk orders recorded yet.</p>
-                <p className="mt-0.5 text-xs text-slate-500">Use Create Bulk Order to place the first offline order for this distributor.</p>
+                <p className="mt-1.5 text-sm font-medium text-slate-700">No distributor orders recorded yet.</p>
+                <p className="mt-0.5 text-xs text-slate-500">Use Create Distributor Order to place the first distributor order.</p>
               </div>
             )}
-            {ordersRes?.data?.map(order => (
-              <article key={order.id} className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3.5 py-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Link to={`/admin/orders/${order.id}`} className="font-mono text-xs font-semibold text-blue-600 hover:underline">
-                      #{order.orderNumber || order.id}
-                    </Link>
-                    <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-                      <Calendar className="h-3.5 w-3.5" />
-                      {formatIsoDate(order.created_at)}
-                    </span>
-                    <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold capitalize text-slate-700">
-                      {order.status}
-                    </span>
-                    {order.payment_status && (
-                      <span className="inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-600/20">
-                        {order.payment_status} ({order.payment_method || "Offline"})
+            {ordersRes?.data?.map(order => {
+              const summary = computeOfflineOrderPaymentSummary(order);
+              const isClosed = ["cancelled", "returned", "lost"].includes(order.status);
+              return (
+                <article key={order.id} className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3.5 py-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Link to={`/admin/orders/${order.id}`} className="font-mono text-xs font-semibold text-blue-600 hover:underline">
+                        #{order.orderNumber || order.id}
+                      </Link>
+                      <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                        <Calendar className="h-3.5 w-3.5" />
+                        {formatIsoDate(order.created_at)}
                       </span>
+                      <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold capitalize text-slate-700">
+                        {order.status}
+                      </span>
+                      <span
+                        className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${offlinePaymentBadgeClasses(summary.status)}`}
+                      >
+                        {summary.status}
+                      </span>
+                      {order.payment_method && (
+                        <span className="inline-flex rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
+                          {order.payment_method}
+                        </span>
+                      )}
+                      {order.transaction_id && (
+                        <span className="font-mono text-[11px] text-slate-500">Ref: {order.transaction_id}</span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!isClosed && summary.balanceDue > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPaymentTarget({
+                              id: order.id,
+                              orderNumber: order.orderNumber,
+                              distributorName: distributor.name,
+                              total_amount: order.total_amount,
+                              payment_status: order.payment_status,
+                              paidAmount: order.paidAmount,
+                              balanceDue: order.balanceDue,
+                            })
+                          }
+                          className={`${primary} !px-2.5 !py-1 !text-xs`}
+                        >
+                          <CreditCard className="h-3 w-3" />
+                          Record Payment
+                        </button>
+                      )}
+                      <span className="text-sm font-bold tabular-nums text-slate-900">{formatInr(order.total_amount)}</span>
+                      <Link to={`/admin/orders/${order.id}`} className={`${secondary} !px-2.5 !py-1 !text-xs`}>
+                        <Eye className="h-3 w-3 text-blue-600" />
+                        Details
+                      </Link>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 px-3.5 py-2 text-xs text-slate-600">
+                    <div>
+                      {order.items
+                        .map(
+                          item =>
+                            `${item.name || item.productName || "Item"}${item.variant_name ? ` (${item.variant_name})` : ""} × ${item.quantity ?? 1} @ ${formatInr(Number(item.unit_price ?? item.price ?? 0))}`,
+                        )
+                        .join(" · ")}
+                    </div>
+                    {(summary.status === "Partial" || summary.status === "Pending") && (
+                      <div className="flex flex-wrap items-center gap-4 rounded-lg bg-slate-50 px-2.5 py-1 text-[11px]">
+                        <span>
+                          Received <strong className="font-semibold text-emerald-700">{formatInr(summary.paidAmount)}</strong>
+                        </span>
+                        <span>
+                          Due <strong className="font-semibold text-amber-700">{formatInr(summary.balanceDue)}</strong>
+                        </span>
+                      </div>
                     )}
                   </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-sm font-bold tabular-nums text-slate-900">{formatInr(order.total_amount)}</span>
-                    <Link to={`/admin/orders/${order.id}`} className={`${secondary} !px-2.5 !py-1 !text-xs`}>
-                      <Eye className="h-3 w-3 text-blue-600" />
-                      Details
-                    </Link>
-                  </div>
-                </div>
-                <div className="px-3.5 py-2 text-xs text-slate-600">
-                  {order.items
-                    .map(
-                      item =>
-                        `${item.name || item.productName || "Item"}${item.variant_name ? ` (${item.variant_name})` : ""} × ${item.quantity ?? 1} @ ${formatInr(Number(item.unit_price ?? item.price ?? 0))}`,
-                    )
-                    .join(" · ")}
-                </div>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </section>
+
+          <RecordOfflinePaymentModal
+            order={paymentTarget}
+            onClose={() => setPaymentTarget(null)}
+            onSaved={() => setRefreshKey(key => key + 1)}
+          />
         </>
       )}
     </Page>
@@ -875,18 +934,12 @@ export function DistributorEditor() {
 
 function DistributorForm({ distributor }: { distributor?: Distributor }) {
   const navigate = useNavigate();
-  const [category, setCategory] = useState<"Individual/Unregistered" | "Business">(
-    distributor?.category === "Individual/Unregistered" || distributor?.category === "Individual"
-      ? "Individual/Unregistered"
-      : "Business",
-  );
   const [gstRegistered, setGstRegistered] = useState<Distributor["gstRegistered"]>(
     distributor?.gstRegistered || "Not provided",
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const requestId = useRef("");
-  const business = category === "Business";
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -896,14 +949,7 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
     setBusy(true);
     setError("");
     try {
-      const certificate = await readDistributorAttachment(form.get("certificate"));
-      form.delete("certificate");
-      const removeCertificate = form.get("removeCertificate") === "on";
-      form.delete("removeCertificate");
-      const values = {
-        ...Object.fromEntries(form),
-        certificate: certificate ?? (removeCertificate ? null : undefined),
-      };
+      const values = Object.fromEntries(form);
       if (distributor) {
         await api.put(distributorPath(distributor.id), values);
         toast.success("Distributor updated.");
@@ -924,129 +970,24 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
     }
   }
 
-  const categoryCards = [
-    {
-      value: "Business" as const,
-      title: "Business",
-      description: "Wholesalers, super stockists, companies, LLPs, partnerships, or proprietorships",
-      icon: <Building2 className="h-5 w-5" />,
-    },
-    {
-      value: "Individual/Unregistered" as const,
-      title: "Individual/Unregistered",
-      description: "Individual stockists or local distribution partners without company/GST registration",
-      icon: <User className="h-5 w-5" />,
-    },
-  ];
-
   return (
     <form onSubmit={submit} className="space-y-6">
-      <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs">
-        <div className="mb-3">
-          <h2 className="text-sm font-semibold text-slate-900">Distributor category</h2>
-          <p className="text-xs text-slate-500">Choose whether you are onboarding a business entity or an individual distributor</p>
-        </div>
-        <input type="hidden" name="category" value={category} />
-        <div className="grid gap-3 sm:grid-cols-2">
-          {categoryCards.map(option => {
-            const active = category === option.value;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setCategory(option.value)}
-                className={`group flex items-start gap-3.5 rounded-xl border p-4 text-left transition ${
-                  active
-                    ? "border-blue-600 bg-blue-50/70 ring-2 ring-blue-600/20 shadow-2xs"
-                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60"
-                }`}
-              >
-                <div
-                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition ${
-                    active ? "bg-blue-600 text-white shadow-xs" : "bg-slate-100 text-slate-500 group-hover:bg-slate-200/70 group-hover:text-slate-700"
-                  }`}
-                >
-                  {option.icon}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={`text-sm font-semibold ${active ? "text-blue-950" : "text-slate-900"}`}>{option.title}</span>
-                    <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition ${
-                        active ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-transparent"
-                      }`}
-                    >
-                      <Check className="h-3 w-3" />
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-500">{option.description}</p>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
       <Section
         title="Distributor details"
-        subtitle={business ? "Primary business identity and point of contact" : "Distributor identity, contact details, and role"}
-        icon={business ? <Building2 className="h-4 w-4" /> : <User className="h-4 w-4" />}
+        subtitle="Distributor identity and contact details"
+        icon={<User className="h-4 w-4" />}
         accent="blue"
       >
-        <Field label={business ? "Legal business name *" : "Full name *"}>
+        <Field label="Full name *" span>
           <input
             className={input}
             name="name"
             defaultValue={distributor?.name}
             maxLength={160}
-            placeholder={business ? "e.g., Bengal Agro Distributors Pvt. Ltd." : "e.g., Suresh Mondal"}
+            placeholder="e.g., Suresh Mondal"
             required
           />
         </Field>
-        {business && (
-          <>
-            <Field label="Proprietor name *">
-              <input
-                className={input}
-                name="proprietorName"
-                defaultValue={distributor?.proprietorName}
-                maxLength={160}
-                placeholder="Owner or authorized proprietor name"
-                required
-              />
-            </Field>
-            <Field label="Business type *">
-              <select className={input} name="businessType" required defaultValue={distributor?.businessType ?? ""}>
-                <option value="" disabled>
-                  Select business type
-                </option>
-                {businessTypes.map(type => (
-                  <option key={type}>{type}</option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Registration No./ CIN" hint="Optional">
-              <input
-                className={`${input} font-mono`}
-                name="registrationNumber"
-                defaultValue={distributor?.registrationNumber}
-                maxLength={160}
-                placeholder="CIN or registration number"
-              />
-            </Field>
-            <Field label="Contact person *">
-              <input
-                className={input}
-                name="contactName"
-                defaultValue={distributor?.contactName}
-                maxLength={160}
-                placeholder="Primary contact full name"
-                required
-              />
-            </Field>
-          </>
-        )}
         <Field label="Phone number *">
           <div className="relative">
             <Phone className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -1074,27 +1015,10 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
             />
           </div>
         </Field>
-        {!business && (
-          <Field label="Distributor role *">
-            <select
-              className={input}
-              name="role"
-              required
-              defaultValue={distributorRoles.includes((distributor?.role ?? "") as (typeof distributorRoles)[number]) ? distributor?.role : ""}
-            >
-              <option value="" disabled>
-                Select a role
-              </option>
-              {distributorRoles.map(role => (
-                <option key={role}>{role}</option>
-              ))}
-            </select>
-          </Field>
-        )}
       </Section>
 
       <Section
-        title={business ? "Billing address" : "Address"}
+        title="Address"
         subtitle="Location details including village, post office, police station, and PIN"
         icon={<MapPin className="h-4 w-4" />}
         accent="emerald"
@@ -1153,11 +1077,11 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
 
       <Section
         title="Tax and identity"
-        subtitle={business ? "Mandatory PAN, Aadhaar, and optional GST registration" : "Mandatory PAN and Aadhaar identity details"}
+        subtitle="Optional PAN, Aadhaar, and GST registration details"
         icon={<ShieldCheck className="h-4 w-4" />}
         accent="violet"
       >
-        <Field label="PAN *" hint="10 characters">
+        <Field label="PAN" hint="Optional · 10 characters">
           <input
             className={`${input} font-mono uppercase tracking-wider`}
             name="pan"
@@ -1167,10 +1091,9 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
             title="Enter a valid 10-character PAN (e.g., ABCDE1234F)"
             placeholder="ABCDE1234F"
             autoComplete="off"
-            required
           />
         </Field>
-        <Field label="Aadhaar number *" hint="12 digits">
+        <Field label="Aadhaar number" hint="Optional · 12 digits">
           <input
             className={`${input} font-mono tracking-wider`}
             name="aadharNumber"
@@ -1181,79 +1104,33 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
             title="Enter a 12-digit Aadhaar number"
             placeholder="123456789012"
             autoComplete="off"
-            required
           />
         </Field>
-        {business && (
-          <>
-            <Field label="GST registered">
-              <select
-                className={input}
-                name="gstRegistered"
-                value={gstRegistered}
-                onChange={event => setGstRegistered(event.target.value as Distributor["gstRegistered"])}
-              >
-                <option>Not provided</option>
-                <option>Yes</option>
-                <option>No</option>
-              </select>
-            </Field>
-            {gstRegistered === "Yes" && (
-              <Field label="GSTIN *" hint="15 characters">
-                <input
-                  className={`${input} font-mono uppercase tracking-wider`}
-                  name="gstin"
-                  defaultValue={distributor?.gstin}
-                  maxLength={15}
-                  placeholder="22ABCDE1234F1Z5"
-                  required
-                />
-              </Field>
-            )}
-          </>
-        )}
-      </Section>
-
-      {business && (
-        <Section title="Food safety" subtitle="FSSAI licensing details and certificate upload" icon={<Award className="h-4 w-4" />} accent="amber">
-          <Field label="FSSAI licence or registration number" hint="14 digits">
+        <Field label="GST registered">
+          <select
+            className={input}
+            name="gstRegistered"
+            value={gstRegistered}
+            onChange={event => setGstRegistered(event.target.value as Distributor["gstRegistered"])}
+          >
+            <option>Not provided</option>
+            <option>Yes</option>
+            <option>No</option>
+          </select>
+        </Field>
+        {gstRegistered === "Yes" && (
+          <Field label="GSTIN *" hint="15 characters">
             <input
-              className={`${input} font-mono tracking-wider`}
-              name="fssaiNumber"
-              defaultValue={distributor?.fssaiNumber}
-              inputMode="numeric"
-              pattern="[0-9]{14}"
-              maxLength={14}
-              placeholder="12345678901234"
+              className={`${input} font-mono uppercase tracking-wider`}
+              name="gstin"
+              defaultValue={distributor?.gstin}
+              maxLength={15}
+              placeholder="22ABCDE1234F1Z5"
+              required
             />
           </Field>
-          <Field label="Validity date">
-            <input className={input} name="fssaiExpiry" type="date" defaultValue={distributor?.fssaiExpiry} />
-          </Field>
-          <div className="space-y-2.5 sm:col-span-2">
-            <Field label="FSSAI certificate" hint="PDF, PNG, or JPEG up to 512 KB">
-              <div className="flex items-center gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-3 transition hover:border-blue-400 hover:bg-blue-50/30">
-                <Upload className="h-4 w-4 shrink-0 text-slate-400" />
-                <input
-                  className="w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-600 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-blue-700"
-                  name="certificate"
-                  type="file"
-                  accept={acceptedFiles}
-                />
-              </div>
-            </Field>
-            {distributor?.certificateName && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
-                <Attachment path={`${distributorPath(distributor.id)}/certificate`} name={distributor.certificateName} />
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
-                  <input type="checkbox" name="removeCertificate" className="rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
-                  Remove current certificate
-                </label>
-              </div>
-            )}
-          </div>
-        </Section>
-      )}
+        )}
+      </Section>
 
       {error && <Message error={error} loading="" />}
 

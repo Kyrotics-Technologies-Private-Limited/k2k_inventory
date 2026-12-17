@@ -71,6 +71,18 @@ export type OrderStatus =
 export type CarrierMilestone = "shippedDate" | "outForDeliveryDate" | "deliveredDate";
 export type MilestoneTimestamp = string | Date | { seconds: number; nanoseconds?: number } | { _seconds: number; _nanoseconds?: number } | null;
 
+export interface OfflineOrderPayment {
+  id: string;
+  paidDate: string;
+  amount: number;
+  paymentMode: "Online" | "Offline" | "";
+  transactionId?: string;
+  notes?: string;
+  recordedBy?: string;
+  recordedAt?: string;
+  isInitial?: boolean;
+}
+
 export interface Order extends Shipment {
   orderNumber?: string;
   id: string;
@@ -96,7 +108,11 @@ export interface Order extends Shipment {
   payment_id?: string;
   payment_url?: string;
   payment_method?: string;
+  paymentMode?: string;
   payment_status?: string;
+  paidAmount?: number;
+  balanceDue?: number;
+  payments?: OfflineOrderPayment[];
   transaction_id?: string;
   items?: OrderItem[];
   created_at?: string;
@@ -218,10 +234,32 @@ export interface CreateOfflineOrderPayload {
   }>;
   shipping_fee?: number;
   payment_method: string;
-  payment_status: string;
+  payment_status: "Pending" | "Partial" | "Paid";
+  paid_amount?: number;
+  payment_date?: string;
   transaction_id?: string;
   notes?: string;
   initialStatus?: "Placed" | "Delivered";
+}
+
+export interface RecordOfflinePaymentPayload {
+  requestId: string;
+  paidDate: string;
+  amount: number;
+  paymentMode: "Online" | "Offline";
+  transactionId?: string;
+  notes?: string;
+}
+
+export interface RecordOfflinePaymentResponse {
+  id: string;
+  replayed: boolean;
+  payment_status: "Pending" | "Partial" | "Paid";
+  paidAmount: number;
+  balanceDue: number;
+  payment_method: string;
+  transaction_id?: string;
+  payments: OfflineOrderPayment[];
 }
 
 export interface CreateOfflineOrderResponse {

@@ -87,6 +87,7 @@ db.runTransaction = callback => {
 const { distributorFields, setDistributorStatus } = require('../routes/distributorRoutes');
 const {
   adminCreateOfflineOrder,
+  adminRecordOfflineOrderPayment,
   adminUpdateOrderStatus,
   getAllOrdersForAdmin,
   adminGetOrderById,
@@ -150,13 +151,9 @@ beforeEach(() => {
   });
 });
 
-test('distributorFields validates business and individual fields and setDistributorStatus toggles status', async () => {
-  const business = distributorFields({
-    category: 'Business',
+test('distributorFields validates unified distributor fields with optional PAN/Aadhaar and GST fields, and setDistributorStatus toggles status', async () => {
+  const withGst = distributorFields({
     name: 'Eastern Agro Trade',
-    proprietorName: 'S. Sen',
-    businessType: 'Private Limited Company',
-    contactName: 'S. Sen',
     phone: '+91 9876543210',
     village: 'Howrah',
     district: 'Howrah',
@@ -167,36 +164,49 @@ test('distributorFields validates business and individual fields and setDistribu
     gstRegistered: 'Yes',
     gstin: '19abcde1234f1z5',
   });
-  assert.equal(business.pan, 'ABCDE1234F');
-  assert.equal(business.gstin, '19ABCDE1234F1Z5');
+  assert.equal(withGst.pan, 'ABCDE1234F');
+  assert.equal(withGst.gstRegistered, 'Yes');
+  assert.equal(withGst.gstin, '19ABCDE1234F1Z5');
+  assert.equal(withGst.role, '');
 
-  const individual = distributorFields({
-    category: 'Individual/Unregistered',
+  const withoutPanAadhaar = distributorFields({
     name: 'Ramesh Das',
-    role: 'Wholesaler',
     phone: '+91 9876543210',
     village: 'Hooghly',
     district: 'Hooghly',
     state: 'West Bengal',
     pincode: '712101',
-    pan: 'ABCDE1234F',
-    aadharNumber: '123456789012',
   });
-  assert.equal(individual.role, 'Wholesaler');
+  assert.equal(withoutPanAadhaar.role, '');
+  assert.equal(withoutPanAadhaar.pan, '');
+  assert.equal(withoutPanAadhaar.aadharNumber, '');
+  assert.equal(withoutPanAadhaar.gstRegistered, 'Not provided');
+  assert.equal(withoutPanAadhaar.gstin, '');
 
   assert.throws(
     () =>
       distributorFields({
-        category: 'Individual/Unregistered',
-        name: 'Bad Role',
-        role: 'InvalidRole',
+        name: 'Missing GSTIN',
         phone: '+91 9876543210',
         village: 'Hooghly',
         district: 'Hooghly',
         state: 'West Bengal',
         pincode: '712101',
-        pan: 'ABCDE1234F',
-        aadharNumber: '123456789012',
+        gstRegistered: 'Yes',
+      }),
+    { status: 400 },
+  );
+
+  assert.throws(
+    () =>
+      distributorFields({
+        name: 'Bad PAN',
+        phone: '+91 9876543210',
+        village: 'Hooghly',
+        district: 'Hooghly',
+        state: 'West Bengal',
+        pincode: '712101',
+        pan: 'INVALID',
       }),
     { status: 400 },
   );
@@ -251,7 +261,7 @@ test('offline bulk orders use custom per-order admin prices, share stock, and su
       requestId: '22222222-2222-2222-2222-222222222222',
       distributorId,
       items: [{ productId: 'prod-honey', variantId: 'var-500g', quantity: 15, unit_price: 165 }],
-      payment_method: 'Cash',
+      payment_method: '',
       payment_status: 'Pending',
     },
   };
@@ -259,6 +269,11 @@ test('offline bulk orders use custom per-order admin prices, share stock, and su
   await adminCreateOfflineOrder(req2, res2);
   assert.equal(res2.statusCode, 201);
   const order2 = records.get(`orders/${res2.payload.orderId}`);
+  assert.equal(order2.payment_method, '');
+  assert.equal(order2.payment_status, 'Pending');
+  assert.equal(order2.paidAmount, 0);
+  assert.equal(order2.balanceDue, 2475);
+  assert.deepEqual(order2.payments, []);
   assert.equal(order2.total_amount, 2475);
   assert.equal(order2.items[0].unit_price, 165);
   assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, 15);
@@ -340,4 +355,119 @@ test('adminCreateOfflineOrder blocks disabled distributors', async () => {
     res,
   );
   assert.equal(res.statusCode, 409);
+});
+
+test('offline bulk orders track manual Pending -> Partial -> Paid payments with transaction IDs for Offline and Online', async () => {
+  const createRes = makeRes();
+  await adminCreateOfflineOrder(
+    {
+      user: { uid: 'admin-1' },
+      body: {
+        requestId: '55555555-5555-5555-5555-555555555555',
+        distributorId,
+        items: [{ productId: 'prod-honey', variantId: 'var-500g', quantity: 10, unit_price: 200 }],
+        payment_status: 'Partial',
+        payment_method: 'Offline',
+        paid_amount: 500,
+        payment_date: '2026-12-17',
+        transaction_id: 'CHQ-9001',
+      },
+    },
+    createRes,
+  );
+  assert.equal(createRes.statusCode, 201);
+  const orderId = createRes.payload.orderId;
+  const created = records.get(`orders/${orderId}`);
+  assert.equal(created.total_amount, 2000);
+  assert.equal(created.payment_status, 'Partial');
+  assert.equal(created.paidAmount, 500);
+  assert.equal(created.balanceDue, 1500);
+  assert.equal(created.payments.length, 1);
+  assert.equal(created.payments[0].paymentMode, 'Offline');
+  assert.equal(created.payments[0].transactionId, 'CHQ-9001');
+
+  // Overpayment is rejected
+  const overRes = makeRes();
+  await adminRecordOfflineOrderPayment(
+    {
+      params: { orderId },
+      user: { uid: 'admin-1' },
+      body: {
+        requestId: '66666666-6666-6666-6666-666666666666',
+        paidDate: '2026-12-18',
+        amount: 1600,
+        paymentMode: 'Offline',
+      },
+    },
+    overRes,
+  );
+  assert.equal(overRes.statusCode, 400);
+
+  // Record second partial payment (Offline with transactionId)
+  const part2Req = {
+    params: { orderId },
+    user: { uid: 'admin-1' },
+    body: {
+      requestId: '66666666-6666-6666-6666-666666666666',
+      paidDate: '2026-12-18',
+      amount: 700,
+      paymentMode: 'Offline',
+      transactionId: 'OFF-REF-2',
+      notes: 'Second installment',
+    },
+  };
+  const part2Res = makeRes();
+  await adminRecordOfflineOrderPayment(part2Req, part2Res);
+  assert.equal(part2Res.statusCode, 200);
+  assert.equal(part2Res.payload.replayed, false);
+  assert.equal(part2Res.payload.payment_status, 'Partial');
+  assert.equal(part2Res.payload.paidAmount, 1200);
+  assert.equal(part2Res.payload.balanceDue, 800);
+  assert.equal(part2Res.payload.payments[1].transactionId, 'OFF-REF-2');
+
+  // Idempotent retry
+  const retryRes = makeRes();
+  await adminRecordOfflineOrderPayment(part2Req, retryRes);
+  assert.equal(retryRes.statusCode, 200);
+  assert.equal(retryRes.payload.replayed, true);
+  assert.equal(records.get(`orders/${orderId}`).payments.length, 2);
+
+  // Final Online settlement
+  const finalRes = makeRes();
+  await adminRecordOfflineOrderPayment(
+    {
+      params: { orderId },
+      user: { uid: 'admin-2' },
+      body: {
+        requestId: '77777777-7777-7777-7777-777777777777',
+        paidDate: '2026-12-19',
+        amount: 800,
+        paymentMode: 'Online',
+        transactionId: 'UTR-FINAL',
+      },
+    },
+    finalRes,
+  );
+  assert.equal(finalRes.statusCode, 200);
+  assert.equal(finalRes.payload.payment_status, 'Paid');
+  assert.equal(finalRes.payload.paidAmount, 2000);
+  assert.equal(finalRes.payload.balanceDue, 0);
+  assert.equal(finalRes.payload.payments.length, 3);
+
+  // Further payment after Paid is rejected
+  const extraRes = makeRes();
+  await adminRecordOfflineOrderPayment(
+    {
+      params: { orderId },
+      user: { uid: 'admin-2' },
+      body: {
+        requestId: '88888888-8888-8888-8888-888888888888',
+        paidDate: '2026-12-20',
+        amount: 10,
+        paymentMode: 'Offline',
+      },
+    },
+    extraRes,
+  );
+  assert.equal(extraRes.statusCode, 400);
 });

@@ -5,6 +5,7 @@ import {
   readVendorAttachment,
   vendorError,
 } from "./vendorApi";
+import type { OfflineOrderPayment } from "../../types/order";
 import type { Vendor, VendorSummary } from "./vendorApi";
 
 export {
@@ -15,22 +16,12 @@ export {
   vendorError as distributorError,
 };
 
-export const distributorRoles = [
-  "Wholesaler",
-  "Super Stockist",
-  "Regional Distributor",
-  "Retail Partner",
-] as const;
-
 export interface DistributorSummary extends Omit<VendorSummary, "role"> {
-  role?: string;
   gstin?: string;
   state?: string;
 }
 
-export interface Distributor extends Omit<Vendor, "role"> {
-  role?: string;
-}
+export interface Distributor extends Omit<Vendor, "role"> {}
 
 export interface DistributorExportRow extends Distributor {
   orderCount: number;
@@ -44,6 +35,9 @@ export interface DistributorOrderSummary {
   total_amount: number;
   payment_method: string;
   payment_status: string;
+  paidAmount?: number;
+  balanceDue?: number;
+  payments?: OfflineOrderPayment[];
   transaction_id?: string;
   created_at: string | null;
   items: Array<{
@@ -76,7 +70,6 @@ export function distributorExcelColumns(distributor?: Partial<Distributor> | nul
     "Registration No./ CIN": business ? (distributor?.registrationNumber ?? "") : "",
     "Proprietor Name": business ? (distributor?.proprietorName ?? "") : "",
     "Contact Person": business ? (distributor?.contactName ?? "") : "",
-    "Distributor Role": !business ? (distributor?.role ?? "") : "",
     "Phone Number": distributor?.phone ?? "",
     "Email": distributor?.email ?? "",
     "Full Address": distributor?.address ?? "",
@@ -89,8 +82,8 @@ export function distributorExcelColumns(distributor?: Partial<Distributor> | nul
     "PIN Code": distributor?.pincode ?? "",
     "PAN": distributor?.pan ?? "",
     "Aadhaar Number": distributor?.aadharNumber ?? "",
-    "GST Registered": business ? (distributor?.gstRegistered ?? "") : "",
-    "GSTIN": business ? (distributor?.gstin ?? "") : "",
+    "GST Registered": distributor?.gstRegistered ?? "",
+    "GSTIN": distributor?.gstin ?? "",
     "FSSAI Number": business ? (distributor?.fssaiNumber ?? "") : "",
     "FSSAI Validity Date": business ? (distributor?.fssaiExpiry ?? "") : "",
     "FSSAI Certificate": business ? (distributor?.certificateName ?? "") : "",

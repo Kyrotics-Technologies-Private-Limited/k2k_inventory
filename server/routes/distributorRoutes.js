@@ -4,21 +4,67 @@ const {
   documentId,
   RequestError,
   route,
+  field,
+  option,
   attachment,
   getRecord,
   createRecord,
   sendAttachment,
-  partyFields,
   setPartyStatus,
 } = require('./vendorHelpers');
 
 const router = express.Router();
 const distributors = () => db.collection('distributors');
 const orders = () => db.collection('orders');
-const roles = ['Wholesaler', 'Super Stockist', 'Regional Distributor', 'Retail Partner'];
 
 function distributorFields(body) {
-  return partyFields(body, { entityLabel: 'distributor', roleLabel: 'distributor role', roles });
+  const normalizedCategory = body.category === 'Individual'
+    ? 'Individual/Unregistered'
+    : (body.category || 'Individual/Unregistered');
+  const category = option(normalizedCategory, 'distributor category', ['Individual/Unregistered', 'Business']);
+  const gstRegistered = option(body.gstRegistered || 'Not provided', 'GST registration status', ['Yes', 'No', 'Not provided']);
+  const addressLine = field(body.addressLine, 'street or landmark', { max: 240 });
+  const village = field(body.village, 'Village or town', { required: true });
+  const postOffice = field(body.postOffice, 'post office');
+  const policeStation = field(body.policeStation, 'police station');
+  const district = field(body.district, 'District', { required: true });
+  const state = field(body.state, 'State', { required: true });
+  const pincode = field(body.pincode, 'PIN code', { required: true, max: 6, pattern: /^\d{6}$/ });
+  const address = [
+    addressLine,
+    village,
+    postOffice && `P.O. ${postOffice}`,
+    policeStation && `P.S. ${policeStation}`,
+    district,
+    [state, pincode].filter(Boolean).join(' - '),
+  ].filter(Boolean).join(', ');
+  return {
+    category,
+    name: field(body.name, 'Full name', { required: true }),
+    proprietorName: '',
+    businessType: '',
+    registrationNumber: '',
+    contactName: '',
+    phone: field(body.phone, 'Phone number', { required: true, max: 24, pattern: /^(?=(?:\D*\d){7})[+\d() -]+$/ }),
+    email: field(body.email, 'email address', { pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ }),
+    address,
+    addressLine,
+    village,
+    postOffice,
+    policeStation,
+    district,
+    state,
+    pincode,
+    pan: field(typeof body.pan === 'string' ? body.pan.toUpperCase() : body.pan, 'PAN', { max: 10, pattern: /^[A-Z]{5}\d{4}[A-Z]$/ }),
+    aadharNumber: field(body.aadharNumber, 'Aadhaar number', { max: 12, pattern: /^\d{12}$/ }),
+    gstRegistered,
+    gstin: gstRegistered === 'Yes'
+      ? field(typeof body.gstin === 'string' ? body.gstin.toUpperCase() : body.gstin, 'GSTIN', { required: true, pattern: /^\d{2}[A-Z0-9]{13}$/ })
+      : '',
+    role: '',
+    fssaiNumber: '',
+    fssaiExpiry: '',
+  };
 }
 
 function distributorRef(id) {
@@ -112,8 +158,7 @@ router.get('/export', route(async (_req, res) => {
 router.post('/', route(async (req, res) => {
   const body = req.body || {};
   const fields = distributorFields(body);
-  const certificate = fields.category === 'Business' ? attachment(body.certificate) : null;
-  const id = await createRecord(distributors(), req, { ...fields, certificate });
+  const id = await createRecord(distributors(), req, { ...fields, certificate: null });
   res.status(201).json({ id });
 }));
 
@@ -163,13 +208,23 @@ router.get('/:id/orders', route(async (req, res) => {
   const snapshot = await orders().where('distributorId', '==', req.params.id).get();
   const list = snapshot.docs.map(doc => {
     const data = doc.data();
+    const totalAmount = Number(data.total_amount ?? 0);
+    const paidAmount = data.paidAmount != null
+      ? Number(data.paidAmount)
+      : (data.payment_status === 'Paid' ? totalAmount : 0);
+    const balanceDue = data.balanceDue != null
+      ? Number(data.balanceDue)
+      : Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
     return {
       id: doc.id,
       orderNumber: data.orderNumber || doc.id,
       status: data.status ? String(data.status).toLowerCase() : 'placed',
-      total_amount: Number(data.total_amount ?? 0),
+      total_amount: totalAmount,
       payment_method: data.payment_method || '',
       payment_status: data.payment_status || '',
+      paidAmount,
+      balanceDue,
+      payments: Array.isArray(data.payments) ? data.payments : [],
       transaction_id: data.transaction_id || '',
       created_at: toISO(data.createdAt ?? data.created_at),
       items: Array.isArray(data.items) ? data.items : [],

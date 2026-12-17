@@ -10,6 +10,8 @@ import type {
   CreateOrderPayload,
   CreateOfflineOrderPayload,
   CreateOfflineOrderResponse,
+  RecordOfflinePaymentPayload,
+  RecordOfflinePaymentResponse,
   UpdateOrderStatusPayload
 } from '../../types/order';
 
@@ -57,6 +59,14 @@ export const orderApi = {
 
   createOfflineOrder: async (payload: CreateOfflineOrderPayload): Promise<CreateOfflineOrderResponse> => {
     const response = await api.post(`/orders/admin/offline`, payload);
+    return response.data;
+  },
+
+  recordOfflinePayment: async (
+    orderId: string,
+    payload: RecordOfflinePaymentPayload,
+  ): Promise<RecordOfflinePaymentResponse> => {
+    const response = await api.post(`/orders/admin/offline/${encodeURIComponent(orderId)}/payments`, payload);
     return response.data;
   },
 

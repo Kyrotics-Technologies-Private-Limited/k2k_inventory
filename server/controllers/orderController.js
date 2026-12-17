@@ -15,8 +15,54 @@ const { deductOrderStock, restoreOrderStock } = require('../services/checkoutSto
 const { StockError } = require('../services/warehouseStockService');
 const { documentId, requestId } = require('../routes/vendorHelpers');
 
-const OFFLINE_PAYMENT_METHODS = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit', 'Card', 'Other'];
-const OFFLINE_PAYMENT_STATUSES = ['Paid', 'Pending', 'Partial'];
+const OFFLINE_PAYMENT_METHODS = ['', 'Online', 'Offline', 'Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit', 'Card', 'Other'];
+const OFFLINE_PAYMENT_STATUSES = ['Pending', 'Partial', 'Paid'];
+
+function parseIsoDate(value, label, required = false) {
+  if (value != null && typeof value !== 'string') {
+    throw new StockError(`Enter a valid ${label}.`, 400);
+  }
+  const result = (value || '').trim();
+  if (required && !result) throw new StockError(`${label} is required.`, 400);
+  if (!result) return '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(result)) throw new StockError(`Enter a valid ${label}.`, 400);
+  const parsed = new Date(result);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== result) {
+    throw new StockError(`Enter a valid ${label}.`, 400);
+  }
+  return result;
+}
+
+function resolveOfflinePaymentsBaseline(data) {
+  const totalAmount = round2(Number(data.total_amount ?? 0));
+  if (!Number.isFinite(totalAmount) || totalAmount < 0) {
+    throw new StockError('Payments can only be recorded for orders with a valid total amount.', 400);
+  }
+  if (Array.isArray(data.payments)) {
+    const currentPaid = round2(data.payments.reduce((sum, entry) => sum + Number(entry.amount || 0), 0));
+    const currentBalanceDue = round2(Math.max(0, totalAmount - currentPaid));
+    return { totalAmount, payments: [...data.payments], currentPaid, currentBalanceDue };
+  }
+  const legacyPaid = data.paidAmount != null
+    ? round2(Number(data.paidAmount))
+    : (data.payment_status === 'Paid' ? totalAmount : 0);
+  const fallbackDate = serializeDate(data.createdAt ?? data.created_at);
+  const seeded = legacyPaid > 0 ? [{
+    id: 'initial',
+    paidDate: typeof fallbackDate === 'string' ? fallbackDate.slice(0, 10) : '',
+    amount: legacyPaid,
+    paymentMode: data.paymentMode || data.payment_method || '',
+    transactionId: data.transaction_id || '',
+    notes: data.notes || '',
+    isInitial: true,
+  }] : [];
+  return {
+    totalAmount,
+    payments: seeded,
+    currentPaid: legacyPaid,
+    currentBalanceDue: round2(Math.max(0, totalAmount - legacyPaid)),
+  };
+}
 
 function round2(n) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
@@ -237,8 +283,10 @@ exports.adminCreateOfflineOrder = async (req, res) => {
       distributorId,
       items,
       shipping_fee = 0,
-      payment_method = 'Cash',
-      payment_status = 'Paid',
+      payment_method = '',
+      payment_status = 'Pending',
+      paid_amount,
+      payment_date,
       transaction_id = '',
       notes = '',
       initialStatus = 'Placed',
@@ -261,12 +309,19 @@ exports.adminCreateOfflineOrder = async (req, res) => {
     }
     const shippingFee = round2(shippingFeeNum);
 
-    if (!OFFLINE_PAYMENT_METHODS.includes(payment_method)) {
-      return res.status(400).json({ message: 'Select a valid payment method.' });
-    }
     if (!OFFLINE_PAYMENT_STATUSES.includes(payment_status)) {
       return res.status(400).json({ message: 'Select a valid payment status.' });
     }
+    const normalizedPaymentMethod = typeof payment_method === 'string' ? payment_method.trim() : '';
+    if (!OFFLINE_PAYMENT_METHODS.includes(normalizedPaymentMethod)) {
+      return res.status(400).json({ message: 'Select a valid payment mode.' });
+    }
+    if (payment_status !== 'Pending' && !normalizedPaymentMethod) {
+      return res.status(400).json({ message: 'Select a payment mode.' });
+    }
+    const paymentDate = payment_date
+      ? parseIsoDate(payment_date, 'Payment date', true)
+      : new Date().toISOString().slice(0, 10);
     const normalizedInitialStatus = String(initialStatus || 'Placed').toLowerCase() === 'delivered' ? 'Delivered' : 'Placed';
     const txId = typeof transaction_id === 'string' ? transaction_id.trim().slice(0, 160) : '';
     const orderNotes = typeof notes === 'string' ? notes.trim().slice(0, 1000) : '';
@@ -302,6 +357,32 @@ exports.adminCreateOfflineOrder = async (req, res) => {
         inventory.items.reduce((sum, line) => sum + Number(line.unit_price ?? line.price ?? 0) * Number(line.quantity || 1), 0),
       );
       const totalAmount = round2(subtotal + shippingFee);
+
+      let paidAmount = 0;
+      if (payment_status === 'Paid') {
+        paidAmount = totalAmount;
+      } else if (payment_status === 'Partial') {
+        const enteredPaid = Number(paid_amount);
+        if (paid_amount === '' || paid_amount === null || paid_amount === undefined || !Number.isFinite(enteredPaid)) {
+          throw new StockError('Enter a valid paid amount.', 400);
+        }
+        paidAmount = round2(enteredPaid);
+        if (totalAmount === 0 ? paidAmount !== 0 : (paidAmount <= 0 || paidAmount >= totalAmount)) {
+          throw new StockError('Enter a paid amount greater than 0 and less than the total order amount.', 400);
+        }
+      }
+      const balanceDue = round2(Math.max(0, totalAmount - paidAmount));
+      const initialPayments = paidAmount > 0 ? [{
+        id: 'initial',
+        paidDate: paymentDate,
+        amount: paidAmount,
+        paymentMode: normalizedPaymentMethod,
+        transactionId: txId,
+        notes: orderNotes,
+        recordedBy: adminUid,
+        recordedAt: new Date().toISOString(),
+        isInitial: true,
+      }] : [];
 
       const street = [
         distributor.addressLine,
@@ -354,8 +435,12 @@ exports.adminCreateOfflineOrder = async (req, res) => {
         total_amount: totalAmount,
         ...inventory,
         shipping_method: 'offline_bulk',
-        payment_method,
+        payment_method: normalizedPaymentMethod,
+        paymentMode: normalizedPaymentMethod,
         payment_status,
+        paidAmount,
+        balanceDue,
+        payments: initialPayments,
         transaction_id: txId || null,
         notes: orderNotes || '',
         status: normalizedInitialStatus,
@@ -385,6 +470,122 @@ exports.adminCreateOfflineOrder = async (req, res) => {
   } catch (error) {
     if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
     res.status(500).json({ message: 'Failed to create offline bulk order.', error: error.message });
+  }
+};
+
+// Admin - Record a payment received from distributor for an offline bulk order
+exports.adminRecordOfflineOrderPayment = async (req, res) => {
+  try {
+    const adminUid = req.user.uid;
+    const { orderId } = req.params;
+    if (typeof orderId !== 'string' || !orderId.trim()) {
+      return res.status(400).json({ message: 'Order ID is required.' });
+    }
+    const body = req.body || {};
+    const paymentId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+    if (!requestId.test(paymentId)) {
+      return res.status(400).json({ message: 'Invalid submission ID.' });
+    }
+    const paidDate = parseIsoDate(body.paidDate, 'Payment date', true);
+    const rawAmount = Number(body.amount);
+    if (body.amount === '' || body.amount === null || body.amount === undefined || !Number.isFinite(rawAmount) || rawAmount < 0.01 || rawAmount > 1e9) {
+      return res.status(400).json({ message: 'Enter a valid payment amount.' });
+    }
+    const amount = round2(rawAmount);
+    const paymentMode = typeof body.paymentMode === 'string' ? body.paymentMode.trim() : '';
+    if (!['Online', 'Offline'].includes(paymentMode)) {
+      return res.status(400).json({ message: 'Select a valid payment mode.' });
+    }
+    if (body.transactionId != null && typeof body.transactionId !== 'string') {
+      return res.status(400).json({ message: 'Enter a valid transaction ID.' });
+    }
+    const transactionId = typeof body.transactionId === 'string' ? body.transactionId.trim().slice(0, 160) : '';
+    if (body.notes != null && typeof body.notes !== 'string') {
+      return res.status(400).json({ message: 'Enter valid notes.' });
+    }
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : '';
+
+    const docRef = ordersCollection.doc(orderId.trim());
+    const result = await db.runTransaction(async transaction => {
+      const snapshot = await transaction.get(docRef);
+      if (!snapshot.exists) throw new StockError('Order not found.', 404);
+      const data = snapshot.data();
+
+      if (data.orderChannel !== 'offline' && !data.distributorId) {
+        throw new StockError('Manual payments can only be recorded for offline bulk orders.', 400);
+      }
+      const orderStatus = String(data.status || '').toLowerCase();
+      if (['cancelled', 'returned'].includes(orderStatus)) {
+        throw new StockError('Cannot record payments on a cancelled or returned order.', 409);
+      }
+
+      if (Array.isArray(data.payments)) {
+        const existing = data.payments.find(entry => entry.id === paymentId);
+        if (existing) {
+          return {
+            id: paymentId,
+            replayed: true,
+            payment_status: data.payment_status,
+            paidAmount: data.paidAmount,
+            balanceDue: data.balanceDue,
+            payment_method: data.payment_method,
+            transaction_id: data.transaction_id || '',
+            payments: data.payments,
+          };
+        }
+      }
+
+      const { totalAmount, payments: baselinePayments, currentPaid, currentBalanceDue } = resolveOfflinePaymentsBaseline(data);
+      if (currentBalanceDue <= 0 || data.payment_status === 'Paid') {
+        throw new StockError('This order is already fully paid.', 400);
+      }
+      if (amount > currentBalanceDue) {
+        throw new StockError(`Payment amount cannot exceed the remaining balance due (₹${currentBalanceDue}).`, 400);
+      }
+
+      const newPaidAmount = round2(currentPaid + amount);
+      const newBalanceDue = round2(Math.max(0, totalAmount - newPaidAmount));
+      const newPaymentStatus = newBalanceDue === 0 ? 'Paid' : 'Partial';
+      const entry = {
+        id: paymentId,
+        paidDate,
+        amount,
+        paymentMode,
+        transactionId,
+        notes,
+        recordedBy: adminUid,
+        recordedAt: new Date().toISOString(),
+      };
+      const nextPayments = [...baselinePayments, entry];
+
+      transaction.update(docRef, {
+        payments: nextPayments,
+        paidAmount: newPaidAmount,
+        balanceDue: newBalanceDue,
+        payment_status: newPaymentStatus,
+        paymentMode,
+        payment_method: paymentMode,
+        transaction_id: transactionId || data.transaction_id || null,
+        updatedBy: adminUid,
+        updatedAt: getTimestamp(),
+      });
+
+      return {
+        id: paymentId,
+        replayed: false,
+        payment_status: newPaymentStatus,
+        paidAmount: newPaidAmount,
+        balanceDue: newBalanceDue,
+        payment_method: paymentMode,
+        transaction_id: transactionId,
+        payments: nextPayments,
+      };
+    });
+
+    res.status(200).json(result);
+  } catch (error) {
+    if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
+    res.status(500).json({ message: 'Failed to record payment.', error: error.message });
   }
 };
 

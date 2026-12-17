@@ -6,6 +6,7 @@ import { deliveryCityFor } from "../../utils/deliveryCity";
 import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
 import { trackingUrl } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
+import { computeOfflineOrderPaymentSummary, offlinePaymentBadgeClasses } from "../../components/admin/RecordOfflinePaymentModal";
 import { FiTruck } from "react-icons/fi";
 import { toast } from "react-toastify";
 import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader, FiPlus } from "react-icons/fi";
@@ -304,15 +305,20 @@ const AdminOrdersPage: React.FC = () => {
         address.phone && "Phone: " + address.phone,
       ].filter(Boolean).join(", ") : "";
 
+      const isOffline = order.orderChannel === "offline" || Boolean(order.distributorId);
+      const paymentSummary = isOffline ? computeOfflineOrderPaymentSummary(order) : null;
       const row: Record<string, any> = {
         "Order Number": order.orderNumber || order.id,
-        Channel: order.orderChannel === "offline" || order.distributorId ? "Offline Bulk" : "Online",
+        Channel: isOffline ? "Distributor Order" : "Online",
         "User ID": order.userId || "",
         "Buyer / Distributor": order.username || "",
         "Distributor GSTIN": order.distributorSnapshot?.gstin || "",
         Address: fullAddress,
         "Total Amount": order.total_amount,
         "Payment Method": order.payment_method,
+        "Payment Status": paymentSummary ? paymentSummary.status : (order.payment_status || ""),
+        "Amount Received": paymentSummary ? paymentSummary.paidAmount : "",
+        "Balance Due": paymentSummary ? paymentSummary.balanceDue : "",
         "Shipping Method": order.shipping_method,
         Status: order.status,
         "Order Date": formatDate(order.created_at),
@@ -422,7 +428,7 @@ const AdminOrdersPage: React.FC = () => {
               className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 cursor-pointer"
             >
               <FiPlus className="h-4 w-4" />
-              Create Offline Order
+              Create Distributor Order
             </button>
           ) : undefined
         }
@@ -461,7 +467,7 @@ const AdminOrdersPage: React.FC = () => {
               : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300"
           }`}
         >
-          <span>Offline Order</span>
+          <span>Distributor Order</span>
           <span
             className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
               activeTab === "offline" ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-600"
@@ -473,123 +479,119 @@ const AdminOrdersPage: React.FC = () => {
       </div>
 
       {/* Filters Section */}
-      <div className="mb-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-          {/* Status Filter */}
-          <div className="flex items-center gap-2">
-            <label
-              htmlFor="statusFilter"
-              className="text-sm font-medium text-gray-700"
+      <div className="mb-6 flex flex-wrap items-center gap-3">
+        {/* Status Filter */}
+        <div className="flex items-center gap-2 shrink-0">
+          <label
+            htmlFor="statusFilter"
+            className="text-sm font-medium text-gray-700 whitespace-nowrap"
+          >
+            Filter by Status:
+          </label>
+          <div className="relative">
+            <select
+              id="statusFilter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[110px]"
             >
-              Filter by Status:
-            </label>
-            <div className="relative">
-              <select
-                id="statusFilter"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[120px]"
-              >
-                <option value="all">All</option>
-                {ORDER_STATUSES.map((status) => (
-                  <option key={status} value={status}>
-                    {status.charAt(0).toUpperCase() + status.slice(1)}
-                  </option>
-                ))}
-              </select>
-              <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-gray-400">
-                ▼
-              </span>
-            </div>
+              <option value="all">All</option>
+              {ORDER_STATUSES.map((status) => (
+                <option key={status} value={status}>
+                  {status.charAt(0).toUpperCase() + status.slice(1)}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-gray-400">
+              ▼
+            </span>
           </div>
+        </div>
 
-          {/* Search Bar */}
-          <div className="relative flex-grow max-w-md">
-            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <FiSearch className="text-gray-400" />
-            </div>
-            <input
-              type="text"
-              placeholder={
-                activeTab === "offline"
-                  ? "Search by order number, distributor or ID..."
-                  : "Search by order number, username or user ID..."
-              }
-              className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+        {/* Search Bar */}
+        <div className="relative flex-1 min-w-[200px]">
+          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+            <FiSearch className="text-gray-400" />
+          </div>
+          <input
+            type="text"
+            placeholder={
+              activeTab === "offline"
+                ? "Search by order number, distributor or ID..."
+                : "Search by order number, username or user ID..."
+            }
+            className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        </div>
+
+        {/* Date Range Filter */}
+        <div className="flex items-center gap-2 shrink-0">
+          <label className="text-sm font-medium text-gray-700 whitespace-nowrap flex items-center gap-1">
+            <FiCalendar className="shrink-0" />
+            <span>Date Range:</span>
+          </label>
+          <div className="flex items-center gap-1.5">
+            <DatePicker
+              selected={startDate}
+              onChange={(date) => setStartDate(date)}
+              selectsStart
+              startDate={startDate}
+              endDate={endDate}
+              placeholderText="Start date"
+              className="w-28 border border-gray-300 rounded px-2.5 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+              maxDate={endDate || new Date()}
+            />
+            <span className="text-sm text-gray-500">to</span>
+            <DatePicker
+              selected={endDate}
+              onChange={(date) => setEndDate(date)}
+              selectsEnd
+              startDate={startDate}
+              endDate={endDate}
+              minDate={startDate ?? undefined}
+              placeholderText="End date"
+              className="w-28 border border-gray-300 rounded px-2.5 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+              maxDate={new Date()}
             />
           </div>
-
-          {/* Clear Filters */}
-          {(statusFilter !== "all" || searchQuery || startDate || endDate || revenueFilter) && (
+          {(startDate || endDate) && (
             <button
-              onClick={() => {
-                setStatusFilter("all");
-                setSearchQuery("");
-                setRevenueFilter(false);
-                clearDateFilters();
-                // Update URL to remove all parameters
-                navigate("/admin/orders", { replace: true });
-              }}
-              className="button inline-flex items-center px-2 py-1 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition"
+              onClick={clearDateFilters}
+              className="button inline-flex items-center px-2 py-1 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition whitespace-nowrap"
             >
-              Clear All Filters
-              <span className="ml-1">✕</span>
+              Clear Dates
             </button>
           )}
         </div>
 
-        {/* Date Range Filter */}
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-          <div className="flex items-center gap-2">
-            <label className="text-sm font-medium text-gray-700">
-              <FiCalendar className="inline-block mr-1" />
-              Date Range:
-            </label>
-            <div className="flex items-center gap-2">
-              <DatePicker
-                selected={startDate}
-                onChange={(date) => setStartDate(date)}
-                selectsStart
-                startDate={startDate}
-                endDate={endDate}
-                placeholderText="Start date"
-                className="border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                maxDate={endDate || new Date()}
-              />
-              <span>to</span>
-              <DatePicker
-                selected={endDate}
-                onChange={(date) => setEndDate(date)}
-                selectsEnd
-                startDate={startDate}
-                endDate={endDate}
-                minDate={startDate ?? undefined}
-                placeholderText="End date"
-                className="border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                maxDate={new Date()}
-              />
-            </div>
-            {(startDate || endDate) && (
-              <button
-                onClick={clearDateFilters}
-                className="button inline-flex items-center px-2 py-1 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition"
-              >
-                Clear Dates
-              </button>
-            )}
-          </div>
-
-          {/* Export Button */}
+        {/* Clear Filters */}
+        {(statusFilter !== "all" || searchQuery || startDate || endDate || revenueFilter) && (
           <button
-            onClick={handleExportExcel}
-            className="button px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 transition"
-            disabled={filteredOrders.length === 0}
+            onClick={() => {
+              setStatusFilter("all");
+              setSearchQuery("");
+              setRevenueFilter(false);
+              clearDateFilters();
+              // Update URL to remove all parameters
+              navigate("/admin/orders", { replace: true });
+            }}
+            className="button inline-flex items-center px-2.5 py-2 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition whitespace-nowrap shrink-0"
           >
-            Export to Excel
+            Clear All Filters
+            <span className="ml-1">✕</span>
           </button>
-        </div>
+        )}
+
+        {/* Export Button */}
+        <button
+          onClick={handleExportExcel}
+          className="button px-4 py-2 bg-green-600 text-white text-sm font-medium rounded hover:bg-green-700 transition whitespace-nowrap shrink-0"
+          disabled={filteredOrders.length === 0}
+        >
+          Export to Excel
+        </button>
       </div>
 
       {/* Orders Table */}
@@ -617,7 +619,7 @@ const AdminOrdersPage: React.FC = () => {
         <div className="overflow-x-auto ring-1 ring-gray-200 rounded-lg bg-white shadow-sm">
           <div className="p-2 bg-gray-50 flex flex-wrap items-center justify-between gap-2 text-sm text-gray-500">
             <span>
-              Showing {visibleOrders.length} of {filteredOrders.length} {activeTab === "offline" ? "offline" : "online"} orders ({activeTab === "offline" ? offlineCount : onlineCount} in tab · {orders.length} total)
+              Showing {visibleOrders.length} of {filteredOrders.length} {activeTab === "offline" ? "distributor" : "online"} orders ({activeTab === "offline" ? offlineCount : onlineCount} in tab · {orders.length} total)
             </span>
             {filteredOrders.length > ordersPerPage && (
               <div className="flex items-center gap-2">
@@ -693,7 +695,7 @@ const AdminOrdersPage: React.FC = () => {
                       </button>
                       {(order.orderChannel === "offline" || order.distributorId) && (
                         <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                          Offline Bulk
+                          Distributor Order
                         </span>
                       )}
                     </div>
@@ -807,7 +809,22 @@ const AdminOrdersPage: React.FC = () => {
 
 
                   <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                    ₹{order.total_amount.toFixed(2)}
+                    <div>₹{order.total_amount.toFixed(2)}</div>
+                    {(order.orderChannel === "offline" || Boolean(order.distributorId)) && (() => {
+                      const summary = computeOfflineOrderPaymentSummary(order);
+                      return (
+                        <div className="mt-1 flex items-center gap-1.5 text-[11px]">
+                          <span className={`inline-flex rounded-full px-1.5 py-0.5 font-semibold ring-1 ${offlinePaymentBadgeClasses(summary.status)}`}>
+                            {summary.status}
+                          </span>
+                          {summary.balanceDue > 0 && (
+                            <span className="font-medium text-amber-700">
+                              Due ₹{summary.balanceDue.toFixed(2)}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
                     <div className="flex items-center gap-1">
