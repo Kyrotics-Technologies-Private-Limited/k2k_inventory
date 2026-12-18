@@ -1,19 +1,36 @@
 const { db } = require('../firebase/firebase-config');
-const { getWarehouseMapping } = require('../services/warehouseVariantMapping');
+const {
+  getWarehouseMapping,
+  readStockBalanceMap,
+  variantAvailabilityFromMap,
+} = require('../services/warehouseVariantMapping');
+
+function formatVariantWithPackagedStock(productId, variantId, data, balanceMap) {
+  const { units_in_stock: _legacyUnits, ...rest } = data || {};
+  const { availableUnits, target } = variantAvailabilityFromMap(productId, variantId, balanceMap);
+  return {
+    id: variantId,
+    productId,
+    ...rest,
+    ...(target.isWarehouseMapped ? { warehouseStock: { item: target.item, bottles: target.bottles } } : {}),
+    packagedStock: availableUnits,
+    inStock: availableUnits > 0,
+    stockStatus: availableUnits > 0 ? 'in_stock' : 'out_of_stock',
+  };
+}
 
 // Create Variant
 exports.createVariant = async (req, res) => {
   try {
     const { productId } = req.params;
-    const variantData = req.body;
+    const variantData = req.body || {};
 
     if (!productId) {
       return res.status(400).json({ error: 'productId is required' });
     }
 
-    const units = typeof variantData.units_in_stock === "number" ? variantData.units_in_stock : 0;
-    if (units < 0 || !Number.isInteger(units)) {
-      return res.status(400).json({ error: 'units_in_stock must be a non-negative integer' });
+    if (['units_in_stock', 'inStock', 'stockStatus', 'quantity', 'packagedStock'].some(key => key in variantData)) {
+      return res.status(400).json({ error: 'Manage variant stock through Stock Management.' });
     }
 
     if (variantData.price !== undefined) {
@@ -43,15 +60,13 @@ exports.createVariant = async (req, res) => {
       return res.status(404).json({ error: 'Parent product not found' });
     }
 
-
-    const inStock = units > 0;
     const { id, productId: _pId, ...dataToSave } = variantData;
     delete dataToSave.warehouseStock;
 
     const variantRef = await productRef.collection('variants').add({
       ...dataToSave,
-      units_in_stock: units,
-      inStock: inStock,
+      inStock: false,
+      stockStatus: 'out_of_stock',
       createdAt: new Date(),
       updatedAt: new Date(),
     });
@@ -60,8 +75,9 @@ exports.createVariant = async (req, res) => {
       id: variantRef.id,
       productId,
       ...dataToSave,
-      units_in_stock: units,
-      inStock: inStock,
+      packagedStock: 0,
+      inStock: false,
+      stockStatus: 'out_of_stock',
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -72,17 +88,15 @@ exports.createVariant = async (req, res) => {
 exports.getProductVariants = async (req, res) => {
   try {
     const { productId } = req.params;
-    
-    const variantsSnapshot = await db
-      .collection('products')
-      .doc(productId)
-      .collection('variants')
-      .get();
 
-    const variants = variantsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
+    const [variantsSnapshot, balanceMap] = await Promise.all([
+      db.collection('products').doc(productId).collection('variants').get(),
+      readStockBalanceMap(),
+    ]);
+
+    const variants = variantsSnapshot.docs.map(doc =>
+      formatVariantWithPackagedStock(productId, doc.id, doc.data(), balanceMap),
+    );
 
     res.status(200).json(variants);
   } catch (error) {
@@ -93,7 +107,10 @@ exports.getProductVariants = async (req, res) => {
 // Get All Variants (across all products)
 exports.getAllVariants = async (req, res) => {
   try {
-    const productsSnapshot = await db.collection('products').select().get();
+    const [productsSnapshot, balanceMap] = await Promise.all([
+      db.collection('products').select().get(),
+      readStockBalanceMap(),
+    ]);
     const allVariants = [];
 
     // Bound concurrency to avoid sequential network round trips without a new
@@ -101,7 +118,9 @@ exports.getAllVariants = async (req, res) => {
     for (let offset = 0; offset < productsSnapshot.docs.length; offset += 10) {
       const batches = await Promise.all(productsSnapshot.docs.slice(offset, offset + 10).map(async productDoc => {
         const variantsSnapshot = await productDoc.ref.collection('variants').get();
-        return variantsSnapshot.docs.map(doc => ({ id: doc.id, productId: productDoc.id, ...doc.data() }));
+        return variantsSnapshot.docs.map(doc =>
+          formatVariantWithPackagedStock(productDoc.id, doc.id, doc.data(), balanceMap),
+        );
       }));
       for (const variants of batches) allVariants.push(...variants);
     }
@@ -116,22 +135,17 @@ exports.getAllVariants = async (req, res) => {
 exports.getVariant = async (req, res) => {
   try {
     const { productId, variantId } = req.params;
-    
-    const variantDoc = await db
-      .collection('products')
-      .doc(productId)
-      .collection('variants')
-      .doc(variantId)
-      .get();
+
+    const [variantDoc, balanceMap] = await Promise.all([
+      db.collection('products').doc(productId).collection('variants').doc(variantId).get(),
+      readStockBalanceMap(),
+    ]);
 
     if (!variantDoc.exists) {
       return res.status(404).json({ error: 'Variant not found' });
     }
 
-    res.status(200).json({
-      id: variantDoc.id,
-      ...variantDoc.data()
-    });
+    res.status(200).json(formatVariantWithPackagedStock(productId, variantDoc.id, variantDoc.data(), balanceMap));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -147,24 +161,23 @@ exports.getVariantById = async (req, res) => {
     }
 
     if (productId) {
-      const directDoc = await db
-        .collection('products')
-        .doc(productId)
-        .collection('variants')
-        .doc(variantId)
-        .get();
+      const [directDoc, balanceMap] = await Promise.all([
+        db.collection('products').doc(productId).collection('variants').doc(variantId).get(),
+        readStockBalanceMap(),
+      ]);
       if (directDoc.exists) {
-        return res.status(200).json({
-          id: directDoc.id,
-          productId,
-          ...directDoc.data(),
-        });
+        return res.status(200).json(
+          formatVariantWithPackagedStock(productId, directDoc.id, directDoc.data(), balanceMap),
+        );
       }
     }
 
     const group = db.collectionGroup('variants');
     const hasSelect = typeof group.select === 'function';
-    const snapshot = await (hasSelect ? group.select() : group).get();
+    const [snapshot, balanceMap] = await Promise.all([
+      (hasSelect ? group.select() : group).get(),
+      readStockBalanceMap(),
+    ]);
     const match = snapshot.docs.find(d => d.id === variantId);
     if (!match) {
       return res.status(404).json({ error: 'Variant not found' });
@@ -176,11 +189,15 @@ exports.getVariantById = async (req, res) => {
     }
 
     const parentProductRef = (doc.ref || match.ref).parent.parent;
-    res.status(200).json({
-      id: doc.id || variantId,
-      productId: parentProductRef ? parentProductRef.id : null,
-      ...doc.data()
-    });
+    const resolvedProductId = parentProductRef ? parentProductRef.id : null;
+    const data = doc.data();
+    if (!resolvedProductId) {
+      const { units_in_stock: _legacyUnits, ...rest } = data || {};
+      return res.status(200).json({ id: doc.id || variantId, productId: null, ...rest });
+    }
+    res.status(200).json(
+      formatVariantWithPackagedStock(resolvedProductId, doc.id || variantId, data, balanceMap),
+    );
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -209,23 +226,13 @@ exports.updateVariant = async (req, res) => {
 
     const { id, productId: _pId, ...fieldsToUpdate } = updateData;
     delete fieldsToUpdate.warehouseStock;
+    if (['units_in_stock', 'inStock', 'stockStatus', 'quantity', 'packagedStock'].some(key => key in fieldsToUpdate)) {
+      return res.status(409).json({ error: 'Update this variant’s stock through Stock Management.' });
+    }
     if (getWarehouseMapping(productId, variantId)) {
-      if (['units_in_stock', 'inStock', 'stockStatus', 'quantity'].some(key => key in fieldsToUpdate)) {
-        return res.status(409).json({ error: 'Update this variant’s stock through Stock Management.' });
-      }
       if (fieldsToUpdate.weight !== undefined && fieldsToUpdate.weight !== existingDoc.data().weight) {
         return res.status(409).json({ error: 'The package size is linked to warehouse stock.' });
       }
-    }
-
-    // Validate units_in_stock only if explicitly provided; do not reset stock if omitted
-    if (fieldsToUpdate.units_in_stock !== undefined) {
-      const units = Number(fieldsToUpdate.units_in_stock);
-      if (isNaN(units) || units < 0 || !Number.isInteger(units)) {
-        return res.status(400).json({ error: 'units_in_stock must be a non-negative integer' });
-      }
-      fieldsToUpdate.units_in_stock = units;
-      fieldsToUpdate.inStock = units > 0;
     }
 
     if (fieldsToUpdate.price !== undefined) {
@@ -256,12 +263,10 @@ exports.updateVariant = async (req, res) => {
 
     await variantRef.update(fieldsToUpdate);
 
-    res.status(200).json({ 
-      id: variantId,
-      productId,
-      ...existingDoc.data(),
-      ...fieldsToUpdate,
-    });
+    const balanceMap = await readStockBalanceMap();
+    res.status(200).json(
+      formatVariantWithPackagedStock(productId, variantId, { ...existingDoc.data(), ...fieldsToUpdate }, balanceMap),
+    );
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

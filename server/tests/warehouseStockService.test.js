@@ -5,10 +5,12 @@ process.env.APP_ENV = 'testing';
 process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
 
 const { db } = require('../firebase/firebase-config');
-const { automaticReceiptMaterial, getBalances, getMovements, postMovement } = require('../services/warehouseStockService');
+delete process.env.WAREHOUSE_VARIANTS;
+const { automaticReceiptMaterial, getBalances, getMovements, getOilCakeSales, postMovement } = require('../services/warehouseStockService');
 
 const records = new Map();
 beforeEach(() => records.clear());
+db.doc = key => ({ id: key.split('/').at(-1), key });
 db.collection = name => ({ doc: id => ({ id, key: `${name}/${id}` }) });
 
 function read({ id, key }) {
@@ -21,6 +23,10 @@ db.runTransaction = async callback => {
     get: async ref => read(ref),
     getAll: async (...refs) => refs.map(read),
     set: (ref, data) => writes.set(ref.key, data),
+    update: (ref, data) => {
+      assert.equal(records.has(ref.key), true);
+      writes.set(ref.key, { ...records.get(ref.key), ...data });
+    },
     create: (ref, data) => {
       assert.equal(records.has(ref.key), false);
       writes.set(ref.key, data);
@@ -193,4 +199,207 @@ test('production date history queries the complete IST day by actual production 
   ]);
   assert.deepEqual(orders.at(-1), ['details.producedAt', 'desc']);
   await assert.rejects(getMovements(undefined, '2026-02-30'), { status: 400 });
+});
+
+test('packaged stock adjustments update dynamic variant stockBalances without units_in_stock', async () => {
+  records.set('products/prod-tea/variants/var-250g', { weight: '250g', price: 150, inStock: false });
+  const addResult = await postMovement({
+    type: 'adjustment',
+    operationId: 'pkg-add-1',
+    productId: 'prod-tea',
+    variantId: 'var-250g',
+    delta: 25,
+    reason: 'Initial packaged batch',
+  }, 'admin');
+  assert.equal(addResult.replayed, false);
+  assert.equal(records.get('stockBalances/variant__prod-tea__var-250g').quantity, 25);
+  assert.equal(records.get('products/prod-tea/variants/var-250g').inStock, true);
+  assert.equal(records.get('products/prod-tea/variants/var-250g').units_in_stock, undefined);
+
+  const replay = await postMovement({
+    type: 'adjustment',
+    operationId: 'pkg-add-1',
+    productId: 'prod-tea',
+    variantId: 'var-250g',
+    delta: 25,
+    reason: 'Initial packaged batch',
+  }, 'admin');
+  assert.equal(replay.replayed, true);
+  assert.equal(records.get('stockBalances/variant__prod-tea__var-250g').quantity, 25);
+
+  await assert.rejects(postMovement({
+    type: 'adjustment',
+    operationId: 'pkg-over-deduct',
+    productId: 'prod-tea',
+    variantId: 'var-250g',
+    delta: -30,
+    reason: 'Invalid deduction',
+  }, 'admin'), { status: 409 });
+  assert.equal(records.get('stockBalances/variant__prod-tea__var-250g').quantity, 25);
+});
+
+test('getMovements supports IST postedAt date range, pipeline filtering, and cursor pagination', async t => {
+  const filters = [];
+  const allDocs = [
+    { id: 'm5', data: () => ({ type: 'sale', changes: [{ item: 'ghee100', delta: -1 }] }) },
+    { id: 'm4', data: () => ({ type: 'packing', changes: [{ item: 'ghee100', delta: 5 }] }) },
+    { id: 'm3', data: () => ({ type: 'packing', changes: [{ item: 'mustardOil1L', delta: 3 }] }) },
+    { id: 'm2', data: () => ({ type: 'adjustment', changes: [{ item: 'ghee250', delta: 2 }] }) },
+    { id: 'm1', data: () => ({ type: 'packing', changes: [{ item: 'ghee500', delta: 1 }] }) },
+  ];
+  const makeQuery = (afterDoc, limitCount) => ({
+    where(field, comparator, value) {
+      filters.push([field, comparator, value.toISOString()]);
+      return makeQuery(afterDoc, limitCount);
+    },
+    orderBy() { return makeQuery(afterDoc, limitCount); },
+    startAfter(doc) { return makeQuery(doc, limitCount); },
+    limit(n) { return makeQuery(afterDoc, n); },
+    get: async () => {
+      const startIdx = afterDoc ? allDocs.findIndex(d => d.id === afterDoc.id) + 1 : 0;
+      return { docs: allDocs.slice(startIdx, startIdx + (limitCount || 50)) };
+    },
+  });
+  t.mock.method(db, 'collection', () => ({
+    doc: id => ({
+      get: async () => {
+        const found = allDocs.find(d => d.id === id);
+        return found ? { id: found.id, exists: true, data: found.data } : { id, exists: false };
+      },
+    }),
+    where(field, comparator, value) {
+      filters.push([field, comparator, value.toISOString()]);
+      return makeQuery(null, 50);
+    },
+    orderBy() { return makeQuery(null, 50); },
+  }));
+
+  const page1 = await getMovements(undefined, undefined, {
+    startDate: '2026-12-01',
+    endDate: '2026-12-10',
+    limit: 2,
+    pipeline: 'ghee',
+  });
+  assert.deepEqual(filters, [
+    ['postedAt', '>=', '2026-11-30T18:30:00.000Z'],
+    ['postedAt', '<', '2026-12-10T18:30:00.000Z'],
+  ]);
+  assert.deepEqual(page1.movements.map(m => m.id), ['m4', 'm2']);
+  assert.equal(page1.nextCursor, 'm2');
+
+  const page2 = await getMovements(page1.nextCursor, undefined, {
+    startDate: '2026-12-01',
+    endDate: '2026-12-10',
+    limit: 2,
+    pipeline: 'ghee',
+  });
+  assert.deepEqual(page2.movements.map(m => m.id), ['m1']);
+  assert.equal(page2.nextCursor, null);
+
+  await assert.rejects(
+    getMovements(undefined, undefined, { startDate: '2026-12-15', endDate: '2026-12-10' }),
+    { status: 400 },
+  );
+  await assert.rejects(
+    getMovements(undefined, '2026-12-10', { startDate: '2026-12-01' }),
+    { status: 400 },
+  );
+});
+
+test('oilCakeSale reduces mustardOilCake balance, records rate/date/total, and blocks overselling', async () => {
+  records.set('stockBalances/mustardOilCake', { quantity: 50000 });
+
+  const sale = await postMovement({
+    type: 'oilCakeSale',
+    operationId: 'cake-sale-1',
+    saleDate: '2026-12-18',
+    cakeGrams: 12500,
+    pricePerKg: 32.5,
+    totalPrice: 406.25,
+    notes: 'Local dairy buyer',
+  }, 'admin');
+
+  assert.equal(sale.replayed, false);
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 37500);
+  const movement = records.get(`stockMovements/${sale.id}`);
+  assert.equal(movement.type, 'oilCakeSale');
+  assert.equal(movement.details.saleDate, '2026-12-18');
+  assert.equal(movement.details.cakeGrams, 12500);
+  assert.equal(movement.details.pricePerKg, 32.5);
+  assert.equal(movement.details.totalPrice, 406.25);
+  assert.equal(movement.details.notes, 'Local dairy buyer');
+
+  const replay = await postMovement({
+    type: 'oilCakeSale',
+    operationId: 'cake-sale-1',
+    saleDate: '2026-12-18',
+    cakeGrams: 12500,
+    pricePerKg: 32.5,
+    totalPrice: 406.25,
+    notes: 'Local dairy buyer',
+  }, 'admin');
+  assert.equal(replay.replayed, true);
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 37500);
+
+  await assert.rejects(postMovement({
+    type: 'oilCakeSale',
+    operationId: 'cake-sale-over',
+    saleDate: '2026-12-18',
+    cakeGrams: 40000,
+    pricePerKg: 30,
+  }, 'admin'), { status: 409 });
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 37500);
+});
+
+test('getOilCakeSales filters by saleDate range, paginates, and exports all matching rows', async t => {
+  const filters = [];
+  const saleDocs = [
+    { id: 's3', data: () => ({ type: 'oilCakeSale', details: { saleDate: '2026-12-18', cakeGrams: 10000, pricePerKg: 32, totalPrice: 320 } }) },
+    { id: 's2', data: () => ({ type: 'oilCakeSale', details: { saleDate: '2026-12-15', cakeGrams: 20000, pricePerKg: 30, totalPrice: 600 } }) },
+    { id: 's1', data: () => ({ type: 'oilCakeSale', details: { saleDate: '2026-12-10', cakeGrams: 15000, pricePerKg: 28, totalPrice: 420 } }) },
+  ];
+  const makeQuery = (afterDoc, limitCount) => ({
+    where(field, comparator, value) {
+      filters.push([field, comparator, value]);
+      return makeQuery(afterDoc, limitCount);
+    },
+    orderBy() { return makeQuery(afterDoc, limitCount); },
+    startAfter(doc) { return makeQuery(doc, limitCount); },
+    limit(n) { return makeQuery(afterDoc, n); },
+    get: async () => {
+      const startIdx = afterDoc ? saleDocs.findIndex(d => d.id === afterDoc.id) + 1 : 0;
+      return { docs: limitCount ? saleDocs.slice(startIdx, startIdx + limitCount) : saleDocs.slice(startIdx) };
+    },
+  });
+  t.mock.method(db, 'collection', () => ({
+    doc: id => ({
+      get: async () => {
+        const found = saleDocs.find(d => d.id === id);
+        return found ? { id: found.id, exists: true, data: found.data } : { id, exists: false };
+      },
+    }),
+    where(field, comparator, value) {
+      filters.push([field, comparator, value]);
+      return makeQuery(null, 0);
+    },
+    orderBy() { return makeQuery(null, 0); },
+  }));
+
+  const page1 = await getOilCakeSales({ startDate: '2026-12-10', endDate: '2026-12-18', limit: 2 });
+  assert.deepEqual(filters, [
+    ['details.saleDate', '>=', '2026-12-10'],
+    ['details.saleDate', '<=', '2026-12-18'],
+  ]);
+  assert.deepEqual(page1.sales.map(s => s.id), ['s3', 's2']);
+  assert.equal(page1.nextCursor, 's2');
+
+  const page2 = await getOilCakeSales({ after: page1.nextCursor, startDate: '2026-12-10', endDate: '2026-12-18', limit: 2 });
+  assert.deepEqual(page2.sales.map(s => s.id), ['s1']);
+  assert.equal(page2.nextCursor, null);
+
+  const exported = await getOilCakeSales({ startDate: '2026-12-10', endDate: '2026-12-18', exportAll: true });
+  assert.deepEqual(exported.sales.map(s => s.id), ['s3', 's2', 's1']);
+  assert.equal(exported.nextCursor, null);
+
+  await assert.rejects(getOilCakeSales({ startDate: '2026-12-18', endDate: '2026-12-10' }), { status: 400 });
 });

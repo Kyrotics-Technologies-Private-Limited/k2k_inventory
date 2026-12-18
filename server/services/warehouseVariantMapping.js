@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { db } = require('../firebase/firebase-config');
 
 const packages = {
@@ -33,14 +34,58 @@ function getWarehouseMapping(productId, variantId) {
   return mappings.get(`products/${productId}/variants/${variantId}`);
 }
 
+function packagedVariantBalanceId(productId, variantId) {
+  if (!documentId(productId) || !documentId(variantId)) {
+    throw new Error('Invalid product or variant ID.');
+  }
+  const candidate = `variant__${productId}__${variantId}`;
+  if (/^[a-zA-Z0-9_-]{1,128}$/.test(candidate)) return candidate;
+  return `variant_${createHash('sha256').update(`${productId}/${variantId}`).digest('hex').slice(0, 40)}`;
+}
+
+function resolvePackagedStockTarget(productId, variantId) {
+  const mapping = getWarehouseMapping(productId, variantId);
+  if (mapping) {
+    return {
+      item: mapping.item,
+      bottles: mapping.bottles,
+      isWarehouseMapped: true,
+      isSharedPool: mapping.bottles > 1,
+    };
+  }
+  return {
+    item: packagedVariantBalanceId(productId, variantId),
+    bottles: 1,
+    productId,
+    variantId,
+    isWarehouseMapped: false,
+    isSharedPool: false,
+  };
+}
+
+function isPackagedVariantBalanceId(item) {
+  return typeof item === 'string' && (item.startsWith('variant__') || /^variant_[a-f0-9]{40}$/.test(item));
+}
+
 function writeWarehouseAvailability(transaction, changes, timestamp) {
-  const after = new Map(changes.map(change => [change.item, change.after]));
+  const byItem = new Map(changes.map(change => [change.item, change]));
   for (const [path, warehouseStock] of mappings) {
-    if (!after.has(warehouseStock.item)) continue;
-    const units = Math.floor(after.get(warehouseStock.item) / warehouseStock.bottles);
+    const change = byItem.get(warehouseStock.item);
+    if (!change) continue;
+    const units = Math.floor(change.after / warehouseStock.bottles);
     transaction.update(db.doc(path), {
       warehouseStock,
-      units_in_stock: units,
+      inStock: units > 0,
+      stockStatus: units > 0 ? 'in_stock' : 'out_of_stock',
+      updatedAt: timestamp,
+    });
+  }
+  for (const change of changes) {
+    if (!change.productId || !change.variantId) continue;
+    const path = `products/${change.productId}/variants/${change.variantId}`;
+    if (mappings.has(path)) continue;
+    const units = change.after;
+    transaction.update(db.doc(path), {
       inStock: units > 0,
       stockStatus: units > 0 ? 'in_stock' : 'out_of_stock',
       updatedAt: timestamp,
@@ -48,12 +93,44 @@ function writeWarehouseAvailability(transaction, changes, timestamp) {
   }
 }
 
-function physicalVariantUnits(variant) {
-  if (variant.warehouseStock?.bottles > 1) return 0;
-  if (typeof variant.units_in_stock === 'number') return variant.units_in_stock;
-  return typeof variant.quantity === 'number' ? variant.quantity : 0;
+function availableUnitsFromBalance(balanceQuantity, bottles = 1) {
+  const qty = Number(balanceQuantity);
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+  return Math.floor(qty / Math.max(1, Number(bottles) || 1));
+}
+
+function physicalVariantUnitsFromBalance(balanceQuantity, target) {
+  if (target?.isSharedPool) return 0;
+  return availableUnitsFromBalance(balanceQuantity, target?.bottles ?? 1);
+}
+
+async function readStockBalanceMap() {
+  const col = db.collection('stockBalances');
+  const query = typeof col.select === 'function' ? col.select('quantity') : col;
+  const snapshot = await query.get();
+  return new Map(snapshot.docs.map(doc => [doc.id, Number(doc.data()?.quantity) || 0]));
+}
+
+function variantAvailabilityFromMap(productId, variantId, balanceMap) {
+  const target = resolvePackagedStockTarget(productId, variantId);
+  const balanceQuantity = balanceMap.get(target.item) ?? 0;
+  return {
+    availableUnits: availableUnitsFromBalance(balanceQuantity, target.bottles),
+    physicalUnits: physicalVariantUnitsFromBalance(balanceQuantity, target),
+    target,
+  };
 }
 
 module.exports = {
-  mappings, getWarehouseMapping, writeWarehouseAvailability, physicalVariantUnits, documentId,
+  mappings,
+  getWarehouseMapping,
+  packagedVariantBalanceId,
+  resolvePackagedStockTarget,
+  isPackagedVariantBalanceId,
+  writeWarehouseAvailability,
+  availableUnitsFromBalance,
+  physicalVariantUnitsFromBalance,
+  readStockBalanceMap,
+  variantAvailabilityFromMap,
+  documentId,
 };

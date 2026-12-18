@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { Link } from "react-router-dom";
 import type { Variant } from "../../../types/variant";
 import variantApi from "../../../services/api/variantApi";
 import { ExclamationTriangleIcon, XMarkIcon, UserGroupIcon, ReceiptPercentIcon } from "@heroicons/react/24/outline";
@@ -31,8 +32,6 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
     memberPrice: 0,
     memberDiscount: 0,
     gstPercentage: 18,
-    inStock: true,
-    units_in_stock: 0,
   });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -49,8 +48,6 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
       memberPrice: variant.memberPrice || 0,
       memberDiscount: variant.memberDiscount || 0,
       gstPercentage: typeof variant.gstPercentage === "number" ? variant.gstPercentage : 18,
-      inStock: variant.inStock,
-      units_in_stock: typeof variant.units_in_stock === "number" ? variant.units_in_stock : 0,
     });
     setError("");
   }, [variant]);
@@ -82,7 +79,7 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
           [name]:
             type === "checkbox"
               ? checked
-              : ["price", "originalPrice", "discount", "memberPrice", "memberDiscount", "units_in_stock", "gstPercentage"].includes(name)
+              : ["price", "originalPrice", "discount", "memberPrice", "memberDiscount", "gstPercentage"].includes(name)
                 ? value === ""
                   ? 0
                   : Number(value)
@@ -140,11 +137,9 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
     }
 
     try {
-      const { units_in_stock, inStock, ...editable } = formData;
       const updatedVariant = await variantApi.updateVariant(productId, variant.id, {
         id: variant.id,
-        ...editable,
-        ...(!variant.warehouseStock && { units_in_stock, inStock }),
+        ...formData,
         price: Number(formData.price) || 0,
         originalPrice: Number(formData.originalPrice) || 0,
         discount: Number(formData.discount) || 0,
@@ -344,35 +339,22 @@ const EditVariantModal: React.FC<EditVariantModalProps> = ({
                 </div>
               </div>
 
-              {/* Units in Stock & Stock Status */}
-              <div className="grid grid-cols-2 gap-3">
+              {/* Packaged Stock (read-only from Stock Management) */}
+              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Units in Stock</label>
-                  <input
-                    type="number"
-                    name="units_in_stock"
-                    readOnly={Boolean(variant.warehouseStock)}
-                    value={formData.units_in_stock}
-                    onChange={handleInputChange}
-                    min="0"
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 text-sm"
-                    required
-                  />
+                  <span className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Packaged Stock
+                  </span>
+                  <span className="font-bold text-slate-900">
+                    {variant.packagedStock ?? 0} {(variant.packagedStock ?? 0) === 1 ? "unit" : "units"}
+                  </span>
                 </div>
-                <div className="flex items-center pt-6">
-                  <input
-                    type="checkbox"
-                    name="inStock"
-                    disabled={Boolean(variant.warehouseStock)}
-                    id="inStockEdit"
-                    checked={formData.inStock}
-                    onChange={handleInputChange}
-                    className="h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded cursor-pointer"
-                  />
-                  <label htmlFor="inStockEdit" className="ml-2 block text-sm text-gray-700 cursor-pointer font-medium">
-                    In Stock
-                  </label>
-                </div>
+                <Link
+                  to="/admin/stock-management"
+                  className="text-xs font-semibold text-blue-600 hover:underline"
+                >
+                  Manage in Stock Management →
+                </Link>
               </div>
             </div>
 

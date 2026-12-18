@@ -35,7 +35,7 @@ export interface ComboDocument {
     banner?: string;
   };
   pricing: ComboPricingInput;
-  availableUnits: number;
+  inStock: boolean;
   items: ComboItemInput[];
   status: "active" | "draft" | "hidden";
   categoryIds?: string[];
@@ -47,7 +47,7 @@ export interface ComboDocument {
   updatedAt?: string;
 }
 
-export type ComboInput = Omit<ComboDocument, "id" | "availableUnits">;
+export type ComboInput = Omit<ComboDocument, "id" | "inStock">;
 
 export interface StockHistoryEntry {
   id: string;
@@ -81,9 +81,14 @@ export async function getAllCombos(): Promise<ComboDocument[]> {
       kpMemberPrice?: number;
       originalTotalPrice?: number;
     })[]>("/admin/combos"),
-    api.get<{ availability: { id: string; units: number }[] }>("/admin/stock/combo-availability"),
+    api.get<{ availability: { id: string; units?: number; inStock?: boolean }[] }>("/admin/stock/combo-availability"),
   ]);
-  const available = new Map(availabilityData.availability.map((entry) => [entry.id, entry.units]));
+  const inStockById = new Map(
+    availabilityData.availability.map((entry) => [
+      entry.id,
+      typeof entry.inStock === "boolean" ? entry.inStock : (entry.units ?? 0) > 0,
+    ]),
+  );
 
   return combos.map((data) => {
     return {
@@ -100,7 +105,7 @@ export async function getAllCombos(): Promise<ComboDocument[]> {
         savingsAmount: data.pricing?.savingsAmount ?? 0,
         gstPercentage: data.pricing?.gstPercentage ?? 5,
       },
-      availableUnits: available.get(data.id) ?? 0,
+      inStock: inStockById.get(data.id) ?? false,
       items: Array.isArray(data.items) ? data.items : [],
       status: data.status || "active",
       categoryIds: Array.isArray(data.categoryIds) ? data.categoryIds : ["combo-packs"],

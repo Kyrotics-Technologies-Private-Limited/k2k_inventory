@@ -3,7 +3,7 @@ const router = express.Router();
 const admin = require("firebase-admin");
 const firebaseAuth = require("../middleware/firebaseAuth");
 const requireAdmin = require("../middleware/requireAdmin");
-const { physicalVariantUnits } = require("../services/warehouseVariantMapping");
+const { readStockBalanceMap, variantAvailabilityFromMap } = require("../services/warehouseVariantMapping");
 const { recordedRevenueLines } = require('../services/invoicePdf');
 
 const db = admin.firestore();
@@ -62,10 +62,11 @@ async function computeDashboardStats({ startDate, endDate }) {
 
     // Independent reads run concurrently. Only the fields used by these metrics
     // are transferred; counting customers does not download user documents.
-    const [ordersSnapshot, usersCount, productsSnapshot] = await Promise.all([
+    const [ordersSnapshot, usersCount, productsSnapshot, balanceMap] = await Promise.all([
       db.collection("orders").select('_devSeed', 'createdAt', 'created_at', 'timestamp', 'status', 'items', 'userId', 'user_id', 'distributorId', 'orderChannel', 'total_amount', 'shipping_amount', 'shipping_fee', 'kp_discount_percentage').get(),
       db.collection("users").count().get(),
-      db.collection("products").select('name', 'status', 'category', 'images').get(),
+      db.collection("products").select('name', 'status', 'category', 'images', 'isSample').get(),
+      readStockBalanceMap(),
     ]);
     const totalCustomers = usersCount.data().count;
 
@@ -123,7 +124,7 @@ async function computeDashboardStats({ startDate, endDate }) {
       await Promise.all(batch.map(async (productDoc) => {
         const col = db.collection("products").doc(productDoc.id).collection("variants");
         const variantsSnapshot = await (typeof col.select === 'function'
-          ? col.select('name', 'weight', 'price', 'units_in_stock', 'warehouseStock')
+          ? col.select('name', 'weight', 'price', 'warehouseStock')
           : col).get();
         variantsSnapshot.forEach((variantDoc) => {
           const variant = variantDoc.data();
@@ -257,21 +258,18 @@ async function computeDashboardStats({ startDate, endDate }) {
         productIdToMainImage[productDoc.id] = null;
       }
 
-      // Skip disabled or draft products from active inventory alerts (out of stock, low stock, overstock)
+      // Skip disabled, draft, or sample products from active inventory alerts (out of stock, low stock, overstock)
       const productStatus = (productData.status || 'active').toLowerCase();
-      if (productStatus === 'disabled' || productStatus === 'draft') {
+      if (productStatus === 'disabled' || productStatus === 'draft' || productData.isSample) {
         return;
       }
 
       // Get variants for this product from our allVariants map
       (variantsByProduct.get(productDoc.id) || new Map()).forEach((variant, variantId) => {
         if (variant.productId === productDoc.id) {
-          // accumulate total stock per product
-          if (typeof variant.units_in_stock === 'number') {
-            productTotalStock[productDoc.id] = (productTotalStock[productDoc.id] || 0) + physicalVariantUnits(variant);
-          }
-          // Consider out of stock if units_in_stock is 0 or falsy
-          if (variant.units_in_stock === 0 || variant.units_in_stock === undefined || variant.units_in_stock === null) {
+          const { availableUnits, physicalUnits } = variantAvailabilityFromMap(productDoc.id, variantId, balanceMap);
+          productTotalStock[productDoc.id] = (productTotalStock[productDoc.id] || 0) + physicalUnits;
+          if (availableUnits <= 0) {
             outOfStockVariants.push({
               product: productName,
               variant: variant.name || variant.weight || variantId || "Unnamed Variant",
@@ -279,21 +277,20 @@ async function computeDashboardStats({ startDate, endDate }) {
             });
           }
 
-          const units = typeof variant.units_in_stock === 'number' ? variant.units_in_stock : null;
-          if (units !== null && units > 0 && units <= LOW_STOCK_THRESHOLD) {
+          if (availableUnits > 0 && availableUnits <= LOW_STOCK_THRESHOLD) {
             lowStockVariants.push({
               product: productName,
               variant: variant.name || variant.weight || variantId || "Unnamed Variant",
-              unitsInStock: units,
+              packagedStock: availableUnits,
               image: productIdToMainImage[productDoc.id] || null,
             });
           }
 
-          if (units !== null && units >= OVERSTOCK_THRESHOLD) {
+          if (availableUnits >= OVERSTOCK_THRESHOLD) {
             overstockVariants.push({
               product: productName,
               variant: variant.name || variant.weight || variantId || "Unnamed Variant",
-              unitsInStock: units,
+              packagedStock: availableUnits,
               image: productIdToMainImage[productDoc.id] || null,
               category: productData.category || 'Unknown',
             });
@@ -385,14 +382,14 @@ async function computeDashboardStats({ startDate, endDate }) {
       let totalStock = 0;
       (variantsByProduct.get(productId) || new Map()).forEach((variant, vId) => {
         if (variant.productId === productId) {
-          const stock = typeof variant.units_in_stock === 'number' ? physicalVariantUnits(variant) : 0;
-          totalStock += stock;
+          const { availableUnits, physicalUnits } = variantAvailabilityFromMap(productId, vId, balanceMap);
+          totalStock += physicalUnits;
           variants.push({
             id: vId,
             name: variant.name || variant.weight || "Standard",
             weight: variant.weight || "",
             price: variant.price || 0,
-            unitsInStock: stock,
+            packagedStock: availableUnits,
           });
         }
       });

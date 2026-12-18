@@ -1,6 +1,6 @@
 const { db, FieldValue } = require('../firebase/firebase-config');
 const { StockError, prepareChanges, writeChanges } = require('./warehouseStockService');
-const { documentId, getWarehouseMapping } = require('./warehouseVariantMapping');
+const { documentId, resolvePackagedStockTarget } = require('./warehouseVariantMapping');
 const { enrichOrderLineItem } = require('./orderItemSnapshotService');
 
 function lineQuantity(value) {
@@ -10,20 +10,17 @@ function lineQuantity(value) {
 
 function collectDemand(lines) {
   const warehouse = {};
-  const variants = new Map();
+  const metadata = {};
   for (const { productId, variantId, quantity } of lines) {
     if (!documentId(productId) || !documentId(variantId)) throw new StockError('Invalid product or variant.');
     const amount = lineQuantity(quantity);
-    const mapping = getWarehouseMapping(productId, variantId);
-    if (mapping) {
-      warehouse[mapping.item] = lineQuantity((warehouse[mapping.item] ?? 0) + amount * mapping.bottles);
-    } else {
-      const key = variantKey(productId, variantId);
-      const previous = variants.get(key)?.quantity ?? 0;
-      variants.set(key, { productId, variantId, quantity: lineQuantity(previous + amount) });
+    const target = resolvePackagedStockTarget(productId, variantId);
+    warehouse[target.item] = lineQuantity((warehouse[target.item] ?? 0) + amount * target.bottles);
+    if (target.productId && target.variantId) {
+      metadata[target.item] = { productId: target.productId, variantId: target.variantId };
     }
   }
-  return { warehouse, variants: [...variants.values()] };
+  return { warehouse, metadata, variants: [] };
 }
 
 function variantKey(productId, variantId) {
@@ -44,36 +41,13 @@ async function readVariants(transaction, lines) {
   return new Map(docs.map(doc => [doc.ref.path, doc]));
 }
 
-function variantChanges(demand, docs, direction, allowMissing = false) {
-  const changes = [];
-  for (const { productId, variantId, quantity } of demand) {
-    const doc = docs.get(variantKey(productId, variantId));
-    if (!doc?.exists && allowMissing) continue;
-    if (!doc?.exists) throw new StockError(`Variant ${variantId} was not found.`, 404);
-    const data = doc.data();
-    const units = (data.units_in_stock ?? 0) + quantity * direction;
-    if (!Number.isSafeInteger(units) || units < 0 || (direction < 0 && data.inStock === false)) {
-      throw new StockError(`Insufficient stock for variant ${variantId}.`, 409);
-    }
-    changes.push({ ref: doc.ref, units });
-  }
-  return changes;
-}
-
-function writeInventory(transaction, orderRef, actorId, type, warehouse, variants) {
+function writeInventory(transaction, orderRef, actorId, type, warehouse) {
+  if (!warehouse.length) return;
   const timestamp = FieldValue.serverTimestamp();
-  for (const { ref, units } of variants) {
-    transaction.update(ref, {
-      units_in_stock: units, inStock: units > 0,
-      stockStatus: units > 0 ? 'in_stock' : 'out_of_stock', updatedAt: timestamp,
-    });
-  }
-  if (warehouse.length) {
-    writeChanges(transaction, warehouse, timestamp);
-    transaction.create(db.collection('stockMovements').doc(`${type}-${orderRef.id}`), {
-      type, source: { orderId: orderRef.id }, details: {}, changes: warehouse, actorId, postedAt: timestamp,
-    });
-  }
+  writeChanges(transaction, warehouse, timestamp);
+  transaction.create(db.collection('stockMovements').doc(`${type}-${orderRef.id}`), {
+    type, source: { orderId: orderRef.id }, details: {}, changes: warehouse, actorId, postedAt: timestamp,
+  });
 }
 
 async function deductOrderStock(transaction, orderRef, items, actorId, options = {}) {
@@ -121,10 +95,11 @@ async function deductOrderStock(transaction, orderRef, items, actorId, options =
   for (const line of components) {
     if (!docs.get(variantKey(line.productId, line.variantId))?.exists) throw new StockError('Order variant was not found.', 404);
   }
-  const legacy = variantChanges(demand.variants, docs, -1);
-  const warehouse = await prepareChanges(transaction, Object.fromEntries(
-    Object.entries(demand.warehouse).map(([item, quantity]) => [item, -quantity]),
-  ));
+  const warehouse = await prepareChanges(
+    transaction,
+    Object.fromEntries(Object.entries(demand.warehouse).map(([item, quantity]) => [item, -quantity])),
+    demand.metadata,
+  );
   let enrichedItems;
   try {
     enrichedItems = await Promise.all(orderLines.map(item => item.comboId ? item : enrichOrderLineItem(
@@ -133,22 +108,34 @@ async function deductOrderStock(transaction, orderRef, items, actorId, options =
   } catch (error) {
     throw new StockError(error.message || 'Invalid order line item.');
   }
-  writeInventory(transaction, orderRef, actorId, 'sale', warehouse, legacy);
+  writeInventory(transaction, orderRef, actorId, 'sale', warehouse);
   return { items: enrichedItems, stockDeduction: demand };
 }
 
 async function restoreOrderStock(transaction, orderRef, order, actorId) {
-  // Historical orders have no physical deduction snapshot. Review their managed returns during cutover.
-  const historicalLines = (order.items ?? []).filter(item => item.productId && item.variantId && Number.isSafeInteger(item.quantity) && item.quantity > 0);
-  const historical = order.stockDeduction ? null : collectDemand(historicalLines);
-  const demand = order.stockDeduction ?? { warehouse: {}, variants: historical.variants };
-  const docs = await readVariants(transaction, demand.variants);
-  const legacy = variantChanges(demand.variants, docs, 1, !order.stockDeduction);
-  const warehouse = await prepareChanges(transaction, demand.warehouse);
-  writeInventory(transaction, orderRef, actorId, 'saleReversal', warehouse, legacy);
-  return Boolean(historical && (Object.keys(historical.warehouse).length || (order.items ?? []).some(
-    item => item.comboId || item.combo_id || item.isCombo,
-  )));
+  // Historical orders placed before packaged-stock tracking have no stockDeduction snapshot.
+  if (!order.stockDeduction) {
+    const hasItems = Array.isArray(order.items) && order.items.some(
+      item => item.comboId || item.combo_id || item.isCombo || (item.productId && item.variantId),
+    );
+    return hasItems;
+  }
+
+  const warehouseDeltas = { ...(order.stockDeduction.warehouse || {}) };
+  const metadata = { ...(order.stockDeduction.metadata || {}) };
+
+  // Support pre-migration orders whose stockDeduction stored non-warehouse lines in variants[]
+  if (Array.isArray(order.stockDeduction.variants) && order.stockDeduction.variants.length) {
+    const converted = collectDemand(order.stockDeduction.variants);
+    for (const [item, qty] of Object.entries(converted.warehouse)) {
+      warehouseDeltas[item] = (warehouseDeltas[item] ?? 0) + qty;
+    }
+    Object.assign(metadata, converted.metadata);
+  }
+
+  const warehouse = await prepareChanges(transaction, warehouseDeltas, metadata);
+  writeInventory(transaction, orderRef, actorId, 'saleReversal', warehouse);
+  return false;
 }
 
 async function getComboAvailability(combos) {
@@ -163,21 +150,11 @@ async function getComboAvailability(combos) {
   });
   const balanceDocs = await db.collection('stockBalances').get();
   const balances = new Map(balanceDocs.docs.map(doc => [doc.id, doc.data().quantity]));
-  const refs = new Map();
-  for (const demand of demands) {
-    for (const { productId, variantId } of demand?.variants ?? []) {
-      const path = variantKey(productId, variantId);
-      if (!refs.has(path)) refs.set(path, db.doc(path));
-    }
-  }
-  const variants = refs.size ? await db.getAll(...refs.values()) : [];
-  const units = new Map(variants.map(doc => [
-    doc.ref.path, doc.exists && doc.data().inStock !== false ? doc.data().units_in_stock ?? 0 : 0,
-  ]));
-  return demands.map(demand => demand ? Math.min(
-    ...Object.entries(demand.warehouse).map(([item, count]) => Math.floor((balances.get(item) ?? 0) / count)),
-    ...demand.variants.map(({ productId, variantId, quantity }) => Math.floor((units.get(variantKey(productId, variantId)) ?? 0) / quantity)),
-  ) : 0);
+  return demands.map(demand => {
+    const entries = demand ? Object.entries(demand.warehouse) : [];
+    if (!entries.length) return 0;
+    return Math.min(...entries.map(([item, count]) => Math.floor((balances.get(item) ?? 0) / count)));
+  });
 }
 
 module.exports = { deductOrderStock, restoreOrderStock, getComboAvailability };

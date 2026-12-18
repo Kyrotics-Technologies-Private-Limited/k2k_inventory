@@ -183,7 +183,7 @@ export default function CreateOfflineOrder() {
 
   function handleProductChange(key: string, productId: string) {
     const productVariants = variantsByProduct.get(productId) || [];
-    const firstAvailable = productVariants.find(v => v.inStock && v.units_in_stock > 0) || productVariants[0];
+    const firstAvailable = productVariants.find(v => v.inStock && v.packagedStock > 0) || productVariants[0];
     updateLine(key, {
       productId,
       variantId: firstAvailable?.id || "",
@@ -245,9 +245,10 @@ export default function CreateOfflineOrder() {
       }
       const variant = variantById.get(line.variantId);
       const totalForVariant = requestedByVariant.get(line.variantId) || 0;
-      if (variant && (!variant.inStock || totalForVariant > variant.units_in_stock)) {
+      const availableStock = variant?.packagedStock ?? 0;
+      if (variant && (!variant.inStock || totalForVariant > availableStock)) {
         setSubmitError(
-          `Insufficient stock for ${variant.weight}: requested ${totalForVariant}, available ${variant.units_in_stock}.`,
+          `Insufficient packaged stock for ${variant.weight}: requested ${totalForVariant}, available ${availableStock}.`,
         );
         return;
       }
@@ -435,7 +436,8 @@ export default function CreateOfflineOrder() {
                 const priceNum = Number.parseFloat(line.unitPrice);
                 const lineTotal = Number.isFinite(priceNum) && priceNum >= 0 && qtyNum > 0 ? qtyNum * priceNum : 0;
                 const totalForVariant = line.variantId ? requestedByVariant.get(line.variantId) || 0 : 0;
-                const overStock = Boolean(variant && (!variant.inStock || totalForVariant > variant.units_in_stock));
+                const availableStock = variant?.packagedStock ?? 0;
+                const overStock = Boolean(variant && (!variant.inStock || totalForVariant > availableStock));
 
                 return (
                   <div key={line.key} className="pt-2.5 first:pt-0 space-y-1">
@@ -472,8 +474,8 @@ export default function CreateOfflineOrder() {
                         >
                           <option value="">Select variant…</option>
                           {productVariants.map(v => (
-                            <option key={v.id} value={v.id} disabled={!v.inStock || v.units_in_stock <= 0}>
-                              {v.weight} — {v.units_in_stock} in stock (Catalog {formatInr(v.price)})
+                            <option key={v.id} value={v.id} disabled={!v.inStock || (v.packagedStock ?? 0) <= 0}>
+                              {v.weight} — {v.packagedStock ?? 0} in stock (Catalog {formatInr(v.price)})
                             </option>
                           ))}
                         </select>
@@ -487,7 +489,7 @@ export default function CreateOfflineOrder() {
                           type="number"
                           min={1}
                           step={1}
-                          max={variant ? Math.max(1, variant.units_in_stock) : undefined}
+                          max={variant ? Math.max(1, variant.packagedStock ?? 0) : undefined}
                           className={inputClass}
                           value={line.quantity}
                           onChange={e => updateLine(line.key, { quantity: e.target.value })}
@@ -536,7 +538,7 @@ export default function CreateOfflineOrder() {
                         {variant && (
                           <>
                             <span>
-                              Stock: <strong className="text-slate-700">{variant.units_in_stock}</strong>
+                              Stock: <strong className="text-slate-700">{variant.packagedStock ?? 0}</strong>
                             </span>
                             <span>
                               Catalog: <strong className="text-slate-700">{formatInr(variant.price)}</strong>

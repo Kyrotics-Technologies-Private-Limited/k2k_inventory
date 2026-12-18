@@ -1,5 +1,5 @@
 const { db } = require('../firebase/firebase-config');
-const { physicalVariantUnits } = require('./warehouseVariantMapping');
+const { readStockBalanceMap, variantAvailabilityFromMap } = require('./warehouseVariantMapping');
 
 const PRODUCTS = 'products';
 const LOW_STOCK_THRESHOLD = 5;
@@ -10,15 +10,18 @@ function deriveStockStatusFromTotalUnits(totalUnits) {
   return 'in_stock';
 }
 
-function deriveStockStatusFromVariants(variantDataList) {
-  const total = variantDataList.reduce((sum, v) => sum + physicalVariantUnits(v), 0);
+function deriveStockStatusFromVariants(productId, variantDataList, balanceMap) {
+  const total = variantDataList.reduce(
+    (sum, v) => sum + variantAvailabilityFromMap(productId, v.id, balanceMap).physicalUnits,
+    0,
+  );
   return deriveStockStatusFromTotalUnits(total);
 }
 
 async function fetchVariantsForProduct(productId) {
   const col = db.collection(PRODUCTS).doc(productId).collection('variants');
   const query = typeof col.select === 'function'
-    ? col.select('name', 'weight', 'units_in_stock', 'warehouseStock')
+    ? col.select('name', 'weight', 'warehouseStock')
     : col;
   const snap = await query.get();
   return snap.docs.map((doc) => ({ ...doc.data(), id: doc.id }));
@@ -33,36 +36,46 @@ async function mapWithBoundedConcurrency(items, fn, concurrency = 10) {
   return results;
 }
 
-async function attachStockStatus(product) {
+async function attachStockStatus(product, sharedBalanceMap) {
   if (!product?.id) return product;
 
-  const variants = await fetchVariantsForProduct(product.id);
+  const [variants, balanceMap] = await Promise.all([
+    fetchVariantsForProduct(product.id),
+    sharedBalanceMap ? Promise.resolve(sharedBalanceMap) : readStockBalanceMap(),
+  ]);
   return {
     ...product,
-    stockStatus: deriveStockStatusFromVariants(variants),
+    stockStatus: deriveStockStatusFromVariants(product.id, variants, balanceMap),
   };
 }
 
 async function attachStockStatusToMany(products) {
   if (!products?.length) return products;
-  return mapWithBoundedConcurrency(products, (p) => attachStockStatus(p));
+  const balanceMap = await readStockBalanceMap();
+  return mapWithBoundedConcurrency(products, (p) => attachStockStatus(p, balanceMap));
 }
 
 // The product list already reads each product's variants to derive stock.
 // Reuse that single read for its alert banner instead of running the entire
 // dashboard aggregation (orders, customers and a second catalog scan).
 async function catalogWithStockAlerts(products) {
+  const balanceMap = await readStockBalanceMap();
   const rows = await mapWithBoundedConcurrency(products, async product => {
     const variants = await fetchVariantsForProduct(product.id);
-    return { product: { ...product, stockStatus: deriveStockStatusFromVariants(variants) }, variants };
+    return {
+      product: { ...product, stockStatus: deriveStockStatusFromVariants(product.id, variants, balanceMap) },
+      variants,
+    };
   });
   const outOfStockVariants = rows.flatMap(({ product, variants }) => {
-    if (['disabled', 'draft'].includes((product.status || 'active').toLowerCase())) return [];
-    return variants.filter(v => v.units_in_stock === 0 || v.units_in_stock == null).map(v => ({
-      product: product.name || product.id,
-      variant: v.name || v.weight || v.id || 'Unnamed Variant',
-      image: product.images?.main || product.images?.banner || null,
-    }));
+    if (['disabled', 'draft'].includes((product.status || 'active').toLowerCase()) || product.isSample) return [];
+    return variants
+      .filter(v => variantAvailabilityFromMap(product.id, v.id, balanceMap).availableUnits <= 0)
+      .map(v => ({
+        product: product.name || product.id,
+        variant: v.name || v.weight || v.id || 'Unnamed Variant',
+        image: product.images?.main || product.images?.banner || null,
+      }));
   });
   return { products: rows.map(row => row.product), outOfStockVariants };
 }
@@ -73,6 +86,7 @@ function stripStockFieldsFromWrite(body) {
   delete cleaned.stockStatus;
   delete cleaned.stock;
   delete cleaned.units_in_stock;
+  delete cleaned.packagedStock;
   return cleaned;
 }
 

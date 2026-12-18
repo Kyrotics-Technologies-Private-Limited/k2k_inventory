@@ -36,19 +36,31 @@ test('prefetch is deduplicated, bounded and does not abort on a missing lookup',
   assert.equal(calls, 46);
 });
 
-test('catalog stock alerts reuse each variant read and retain disabled/draft semantics', async t => {
+test('catalog stock alerts reuse each variant read and retain disabled/draft/sample semantics', async t => {
   const counts = new Map();
-  const variants = { a: [{ name: '100g', units_in_stock: 0 }, { name: '250g', units_in_stock: 4 }], b: [{ units_in_stock: 0 }], c: [{ units_in_stock: 0 }] };
+  const variants = { a: [{ name: '100g' }, { name: '250g' }], b: [{}], c: [{}], d: [{ name: 'Sample 50g' }] };
+  const stockDocs = [
+    { id: 'variant__a__v0', data: () => ({ quantity: 0 }) },
+    { id: 'variant__a__v1', data: () => ({ quantity: 4 }) },
+  ];
   t.mock.method(db, 'collection', name => {
+    if (name === 'stockBalances') {
+      return { select: () => ({ get: async () => ({ docs: stockDocs }) }), get: async () => ({ docs: stockDocs }) };
+    }
     assert.equal(name, 'products');
     return { doc: id => ({ collection: name => ({ get: async () => {
       assert.equal(name, 'variants'); counts.set(id, (counts.get(id) || 0) + 1);
       return { docs: variants[id].map((data, i) => ({ id: `v${i}`, data: () => data })) };
     } }) }) };
   });
-  const result = await catalogWithStockAlerts([{ id: 'a', name: 'Ghee', status: 'active', images: { main: 'image' } }, { id: 'b', status: 'disabled' }, { id: 'c', status: 'draft' }]);
-  assert.deepEqual([...counts.values()], [1, 1, 1]);
-  assert.deepEqual(result.products.map(p => p.stockStatus), ['low_stock', 'out_of_stock', 'out_of_stock']);
+  const result = await catalogWithStockAlerts([
+    { id: 'a', name: 'Ghee', status: 'active', images: { main: 'image' } },
+    { id: 'b', status: 'disabled' },
+    { id: 'c', status: 'draft' },
+    { id: 'd', name: 'Sample Ghee', status: 'active', isSample: true },
+  ]);
+  assert.deepEqual([...counts.values()], [1, 1, 1, 1]);
+  assert.deepEqual(result.products.map(p => p.stockStatus), ['low_stock', 'out_of_stock', 'out_of_stock', 'out_of_stock']);
   assert.deepEqual(result.outOfStockVariants, [{ product: 'Ghee', variant: '100g', image: 'image' }]);
 });
 
@@ -57,15 +69,26 @@ test('bulk variants use bounded concurrent reads without downloading product pay
   let active = 0; let peak = 0; let projected = false;
   const products = Array.from({ length: 23 }, (_, i) => ({ id: `p${i}`, ref: { collection: () => ({ get: async () => {
     active++; peak = Math.max(peak, active); await new Promise(resolve => setImmediate(resolve)); active--;
-    return { docs: [{ id: `v${i}`, data: () => ({ units_in_stock: i }) }] };
+    return { docs: [{ id: `v${i}`, data: () => ({ weight: '100g' }) }] };
   } }) } }));
-  t.mock.method(db, 'collection', () => ({ select: (...fields) => { projected = fields.length === 0; return { get: async () => ({ docs: products }) }; } }));
+  const balanceDocs = Array.from({ length: 23 }, (_, i) => ({
+    id: `variant__p${i}__v${i}`,
+    data: () => ({ quantity: i }),
+  }));
+  t.mock.method(db, 'collection', name => {
+    if (name === 'stockBalances') {
+      return { select: () => ({ get: async () => ({ docs: balanceDocs }) }), get: async () => ({ docs: balanceDocs }) };
+    }
+    return { select: (...fields) => { projected = fields.length === 0; return { get: async () => ({ docs: products }) }; } };
+  });
   let result; let status;
   await getAllVariants({}, { status(code) { status = code; return this; }, json(value) { result = value; return this; } });
   assert.equal(status, 200);
   assert.equal(projected, true);
   assert.equal(result.length, 23);
   assert.equal(result[22].productId, 'p22');
+  assert.equal(result[22].packagedStock, 22);
+  assert.equal(result[22].units_in_stock, undefined);
   assert.ok(peak > 1 && peak <= 10);
 });
 
@@ -75,12 +98,13 @@ test('dashboard counts users without fetching user documents and preserves the r
   const dateStamp = { toDate: () => date };
   const snap = docs => ({ docs, size: docs.length, forEach: cb => docs.forEach(cb) });
   const product = { id: 'p', data: () => ({ name: 'Ghee', status: 'active', category: 'Food', images: { main: 'image' } }) };
-  const variant = { id: 'v', data: () => ({ name: '250g', price: 125, units_in_stock: 0 }) };
+  const variant = { id: 'v', data: () => ({ name: '250g', price: 125 }) };
   const order = { id: 'o', data: () => ({ createdAt: dateStamp, status: 'Out for Delivery', userId: 'u', items: [{ productId: 'p', variantId: 'v', quantity: 2, unit_price: 100 }] }) };
   const reads = [];
   t.mock.method(db, 'collection', name => {
     if (name === 'users') return { count: () => ({ get: async () => { reads.push('user-count'); return { data: () => ({ count: 5000 }) }; } }), get: () => { throw new Error('Unbounded users download'); } };
     if (name === 'orders') return { select: (...fields) => ({ get: async () => { reads.push(fields); return snap([order]); } }) };
+    if (name === 'stockBalances') return { select: () => ({ get: async () => snap([{ id: 'variant__p__v', data: () => ({ quantity: 0 }) }]) }) };
     if (name === 'products') return {
       select: () => ({ get: async () => snap([product]) }),
       doc: () => ({ collection: () => ({ get: async () => snap([variant]) }) }),
@@ -162,7 +186,7 @@ test('GET /api/dashboard/stats coalesces concurrent identical requests into one 
           select() { return this; },
           get: async () => {
             counts.variants += 1;
-            return { docs: [{ id: 'v1', data: () => ({ weight: '1L', price: 400, units_in_stock: 10 }) }] };
+            return { docs: [{ id: 'v1', data: () => ({ weight: '1L', price: 400 }) }] };
           },
         }),
       },
@@ -186,7 +210,7 @@ test('GET /api/dashboard/stats coalesces concurrent identical requests into one 
       docs: orderDocs,
       forEach: fn => orderDocs.forEach(fn),
     };
-    const variantDocs = [{ id: 'v1', data: () => ({ weight: '1L', price: 400, units_in_stock: 10 }) }];
+    const variantDocs = [{ id: 'v1', data: () => ({ weight: '1L', price: 400 }) }];
     const variantSnap = {
       size: variantDocs.length,
       docs: variantDocs,
@@ -194,6 +218,14 @@ test('GET /api/dashboard/stats coalesces concurrent identical requests into one 
     };
 
     db.collection = name => {
+      if (name === 'stockBalances') {
+        return {
+          select() { return this; },
+          get: async () => ({
+            docs: [{ id: 'variant__prod-1__v1', data: () => ({ quantity: 10 }) }],
+          }),
+        };
+      }
       if (name === 'users') {
         return {
           count: () => ({

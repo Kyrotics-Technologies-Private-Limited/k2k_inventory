@@ -1,6 +1,12 @@
 const { createHash } = require('node:crypto');
 const { admin, db, FieldValue } = require('../firebase/firebase-config');
-const { writeWarehouseAvailability } = require('./warehouseVariantMapping');
+const {
+  documentId,
+  getWarehouseMapping,
+  isPackagedVariantBalanceId,
+  resolvePackagedStockTarget,
+  writeWarehouseAvailability,
+} = require('./warehouseVariantMapping');
 
 const balances = {
   gheeBulk: 'mL',
@@ -144,6 +150,37 @@ function reason(value) {
   return value.trim();
 }
 
+function moneyAmount(value, label) {
+  const num = Number(value);
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '' || !Number.isFinite(num) || num < 0 || num > 1e9) {
+    throw new StockError(`${label} must be a non-negative number.`);
+  }
+  return Math.round(num * 100) / 100;
+}
+
+function oilCakeSale(input) {
+  const cakeGrams = quantity(input.cakeGrams, 'Oil cake sold grams');
+  parseIstDay(input.saleDate, 'Sale date');
+  const pricePerKg = moneyAmount(input.pricePerKg, 'Price per kg');
+  const computedTotal = Math.round((cakeGrams / 1000) * pricePerKg * 100) / 100;
+  const totalPrice = input.totalPrice !== undefined && input.totalPrice !== null && input.totalPrice !== ''
+    ? moneyAmount(input.totalPrice, 'Total price')
+    : computedTotal;
+  const notes = typeof input.notes === 'string' && input.notes.trim()
+    ? reason(input.notes)
+    : undefined;
+  return {
+    details: {
+      saleDate: input.saleDate,
+      cakeGrams,
+      pricePerKg,
+      totalPrice,
+      ...(notes ? { notes } : {}),
+    },
+    deltas: { mustardOilCake: -cakeGrams },
+  };
+}
+
 async function movement(transaction, input, collection, newProcurement) {
   switch (input.type) {
     case 'receipt':
@@ -152,11 +189,38 @@ async function movement(transaction, input, collection, newProcurement) {
       return production(input);
     case 'packing':
       return packing(input);
-    case 'adjustment':
-      if (!Object.hasOwn(balances, input.item) || !Number.isSafeInteger(input.delta) || input.delta === 0) {
-        throw new StockError('Provide a stock item and a nonzero whole quantity change.');
+    case 'oilCakeSale':
+      return oilCakeSale(input);
+    case 'adjustment': {
+      if (!Number.isSafeInteger(input.delta) || input.delta === 0) {
+        throw new StockError('Provide a nonzero whole quantity change.');
+      }
+      if (input.productId !== undefined || input.variantId !== undefined) {
+        if (!documentId(input.productId) || !documentId(input.variantId)) {
+          throw new StockError('Select a valid product and variant.');
+        }
+        if (getWarehouseMapping(input.productId, input.variantId)) {
+          throw new StockError('Use the Ghee or Mustard Oil pipeline stock item for this variant.');
+        }
+        const variantSnap = await transaction.get(
+          db.doc(`products/${input.productId}/variants/${input.variantId}`),
+        );
+        if (!variantSnap.exists) {
+          throw new StockError('Product variant not found.', 404);
+        }
+        const target = resolvePackagedStockTarget(input.productId, input.variantId);
+        return {
+          source: { productId: input.productId, variantId: input.variantId },
+          details: { reason: reason(input.reason), productId: input.productId, variantId: input.variantId },
+          deltas: { [target.item]: input.delta },
+          metadata: { [target.item]: { productId: input.productId, variantId: input.variantId } },
+        };
+      }
+      if (!Object.hasOwn(balances, input.item)) {
+        throw new StockError('Provide a valid stock item and a nonzero whole quantity change.');
       }
       return { details: { reason: reason(input.reason) }, deltas: { [input.item]: input.delta } };
+    }
     case 'reversal': {
       const original = await transaction.get(collection.doc(input.movementId));
       if (!original.exists) throw new StockError('Movement not found.', 404);
@@ -164,10 +228,16 @@ async function movement(transaction, input, collection, newProcurement) {
       if (['reversal', 'sale', 'saleReversal', 'opening'].includes(data.type)) {
         throw new StockError('Use the order workflow for sales and a stock adjustment for opening-count corrections.');
       }
+      const metadata = Object.fromEntries(
+        data.changes
+          .filter(c => c.productId && c.variantId)
+          .map(c => [c.item, { productId: c.productId, variantId: c.variantId }]),
+      );
       return {
         source: { movementId: original.id },
         details: { reason: reason(input.reason) },
         deltas: Object.fromEntries(data.changes.map(({ item, delta }) => [item, -delta])),
+        metadata,
       };
     }
     default:
@@ -215,8 +285,8 @@ async function postMovement(input, actorId, transaction, newProcurement) {
       return { id: movementRef.id, replayed: true, changes: previous.data().changes };
     }
 
-    const { source = null, details, deltas } = await movement(transaction, input, collection, newProcurement);
-    const changes = await prepareChanges(transaction, deltas);
+    const { source = null, details, deltas, metadata = {} } = await movement(transaction, input, collection, newProcurement);
+    const changes = await prepareChanges(transaction, deltas, metadata);
     const timestamp = FieldValue.serverTimestamp();
     writeChanges(transaction, changes, timestamp);
     transaction.create(movementRef, {
@@ -227,25 +297,45 @@ async function postMovement(input, actorId, transaction, newProcurement) {
   return transaction ? post(transaction) : db.runTransaction(post);
 }
 
-async function prepareChanges(transaction, deltas) {
+async function prepareChanges(transaction, deltas, metadata = {}) {
   const entries = Object.entries(deltas).filter(([, delta]) => delta !== 0);
   if (!entries.length) return [];
   const collection = db.collection('stockBalances');
   const snapshots = await transaction.getAll(...entries.map(([item]) => collection.doc(item)));
   return entries.map(([item, delta], index) => {
-    const before = snapshots[index].exists ? snapshots[index].data().quantity : 0;
+    const snapshot = snapshots[index];
+    const snapData = snapshot.exists ? snapshot.data() : null;
+    const before = snapData ? snapData.quantity : 0;
     const after = before + delta;
-    if (!Object.hasOwn(balances, item) || !Number.isSafeInteger(delta) || !Number.isSafeInteger(after) || after < 0) {
+    const isPipelineItem = Object.hasOwn(balances, item);
+    const meta = metadata[item] || (snapData?.productId && snapData?.variantId
+      ? { productId: snapData.productId, variantId: snapData.variantId }
+      : null);
+    const isPackagedItem = isPackagedVariantBalanceId(item) && meta?.productId && meta?.variantId;
+    const unit = isPipelineItem ? balances[item] : 'units';
+    if ((!isPipelineItem && !isPackagedItem) || !Number.isSafeInteger(delta) || !Number.isSafeInteger(after) || after < 0) {
       throw new StockError(`Insufficient stock or quantity out of range for ${item}.`, 409);
     }
-    return { item, unit: balances[item], delta, before, after };
+    return {
+      item,
+      unit,
+      delta,
+      before,
+      after,
+      ...(meta ? { productId: meta.productId, variantId: meta.variantId } : {}),
+    };
   });
 }
 
 function writeChanges(transaction, changes, timestamp) {
   const collection = db.collection('stockBalances');
-  for (const { item, unit, after } of changes) {
-    transaction.set(collection.doc(item), { unit, quantity: after, updatedAt: timestamp });
+  for (const { item, unit, after, productId, variantId } of changes) {
+    transaction.set(collection.doc(item), {
+      unit,
+      quantity: after,
+      updatedAt: timestamp,
+      ...(productId && variantId ? { kind: 'packaged_variant', productId, variantId } : {}),
+    });
   }
   writeWarehouseAvailability(transaction, changes, timestamp);
 }
@@ -259,35 +349,170 @@ async function getBalances() {
   }));
 }
 
-async function getMovements(after, productionDate) {
+const pipelineItems = {
+  ghee: new Set(['gheeBulk', 'ghee100', 'ghee250', 'ghee500']),
+  'mustard-oil': new Set(['mustardSeed', 'mustardOilBulk', 'mustardOil1L', 'mustardOilCake']),
+};
+
+function parseIstDay(value, label) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new StockError(`${label} must be YYYY-MM-DD.`);
+  }
+  const midnight = new Date(`${value}T00:00:00Z`);
+  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== value) {
+    throw new StockError(`Invalid ${label.toLowerCase()}.`);
+  }
+  const start = new Date(`${value}T00:00:00+05:30`);
+  const end = new Date(start.getTime() + 86_400_000);
+  return { start, end };
+}
+
+function matchesMovementPipeline(data, pipeline) {
+  if (data.type === 'sale' || data.type === 'saleReversal') return false;
+  const changes = Array.isArray(data.changes) ? data.changes : [];
+  if (data.type === 'receipt') return false;
+  const allowed = pipelineItems[pipeline];
+  return Boolean(allowed && changes.some(change => allowed.has(change.item)));
+}
+
+async function getMovements(after, productionDate, options = {}) {
   const collection = db.collection('stockMovements');
-  let query = collection.orderBy('postedAt', 'desc');
+  const startDate = options.startDate ? String(options.startDate).trim() : undefined;
+  const endDate = options.endDate ? String(options.endDate).trim() : undefined;
+  const pipeline = options.pipeline ? String(options.pipeline).trim() : undefined;
+  const rawLimit = options.limit !== undefined && options.limit !== '' ? Number(options.limit) : pageSize;
+
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > pageSize) {
+    throw new StockError(`Page size must be a whole number between 1 and ${pageSize}.`);
+  }
+  if (pipeline !== undefined && !['ghee', 'mustard-oil'].includes(pipeline)) {
+    throw new StockError('Invalid stock pipeline filter.');
+  }
+  if (productionDate !== undefined && (startDate !== undefined || endDate !== undefined)) {
+    throw new StockError('Use either production date or a posted date range, not both.');
+  }
+
+  let baseQuery = collection;
   if (productionDate !== undefined) {
-    if (typeof productionDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(productionDate)) {
-      throw new StockError('Production date must be YYYY-MM-DD.');
-    }
-    const midnight = new Date(`${productionDate}T00:00:00Z`);
-    if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== productionDate) {
-      throw new StockError('Invalid production date.');
-    }
-    const start = new Date(`${productionDate}T00:00:00+05:30`);
-    const end = new Date(start.getTime() + 86_400_000);
-    query = collection
+    const { start, end } = parseIstDay(productionDate, 'Production date');
+    baseQuery = collection
       .where('details.producedAt', '>=', start)
       .where('details.producedAt', '<', end)
       .orderBy('details.producedAt', 'desc');
+  } else {
+    if (startDate !== undefined) {
+      baseQuery = baseQuery.where('postedAt', '>=', parseIstDay(startDate, 'Start date').start);
+    }
+    if (endDate !== undefined) {
+      baseQuery = baseQuery.where('postedAt', '<', parseIstDay(endDate, 'End date').end);
+    }
+    if (startDate !== undefined && endDate !== undefined && startDate > endDate) {
+      throw new StockError('Start date cannot be after end date.');
+    }
+    baseQuery = baseQuery.orderBy('postedAt', 'desc');
   }
-  if (after !== undefined) {
-    const cursor = await collection.doc(identifier(after, 'history cursor')).get();
-    if (!cursor.exists) throw new StockError('History cursor not found.', 404);
-    query = query.startAfter(cursor);
+
+  let cursorDoc = null;
+  if (after !== undefined && after !== '') {
+    cursorDoc = await collection.doc(identifier(after, 'history cursor')).get();
+    if (!cursorDoc.exists) throw new StockError('History cursor not found.', 404);
   }
-  const { docs } = await query.limit(pageSize + 1).get();
-  const movements = docs.slice(0, pageSize).map(doc => {
+
+  const formatDoc = doc => {
     const { fingerprint, ...data } = doc.data();
     return { id: doc.id, ...data };
-  });
-  return { movements, nextCursor: docs.length > pageSize ? movements.at(-1).id : null };
+  };
+
+  if (!pipeline) {
+    const query = cursorDoc ? baseQuery.startAfter(cursorDoc) : baseQuery;
+    const { docs } = await query.limit(rawLimit + 1).get();
+    const movements = docs.slice(0, rawLimit).map(formatDoc);
+    return { movements, nextCursor: docs.length > rawLimit ? movements.at(-1).id : null };
+  }
+
+  const matched = [];
+  let scanCursor = cursorDoc;
+  let exhausted = false;
+  for (let batch = 0; batch < 10 && matched.length <= rawLimit && !exhausted; batch += 1) {
+    const query = scanCursor ? baseQuery.startAfter(scanCursor) : baseQuery;
+    const { docs } = await query.limit(pageSize).get();
+    if (!docs.length) break;
+    for (const doc of docs) {
+      const data = doc.data();
+      if (matchesMovementPipeline(data, pipeline)) {
+        matched.push(formatDoc(doc));
+        if (matched.length > rawLimit) break;
+      }
+    }
+    if (docs.length < pageSize) {
+      exhausted = true;
+    } else {
+      scanCursor = docs.at(-1);
+    }
+  }
+
+  const movements = matched.slice(0, rawLimit);
+  return { movements, nextCursor: matched.length > rawLimit ? movements.at(-1).id : null };
 }
 
-module.exports = { automaticReceiptMaterial, StockError, balances, getBalances, getMovements, postMovement, prepareChanges, writeChanges };
+async function getOilCakeSales(options = {}) {
+  const collection = db.collection('stockMovements');
+  const startDate = options.startDate ? String(options.startDate).trim() : undefined;
+  const endDate = options.endDate ? String(options.endDate).trim() : undefined;
+  const after = options.after ? String(options.after).trim() : undefined;
+  const exportAll = Boolean(options.exportAll);
+  const rawLimit = options.limit !== undefined && options.limit !== '' ? Number(options.limit) : 10;
+
+  if (!exportAll && (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > pageSize)) {
+    throw new StockError(`Page size must be a whole number between 1 and ${pageSize}.`);
+  }
+  if (startDate !== undefined) parseIstDay(startDate, 'Start date');
+  if (endDate !== undefined) parseIstDay(endDate, 'End date');
+  if (startDate !== undefined && endDate !== undefined && startDate > endDate) {
+    throw new StockError('Start date cannot be after end date.');
+  }
+
+  let query = collection;
+  if (startDate !== undefined) {
+    query = query.where('details.saleDate', '>=', startDate);
+  }
+  if (endDate !== undefined) {
+    query = query.where('details.saleDate', '<=', endDate);
+  }
+  query = query.orderBy('details.saleDate', 'desc');
+
+  if (after && !exportAll) {
+    const cursorDoc = await collection.doc(identifier(after, 'history cursor')).get();
+    if (!cursorDoc.exists) throw new StockError('History cursor not found.', 404);
+    query = query.startAfter(cursorDoc);
+  }
+
+  const formatDoc = doc => {
+    const { fingerprint, ...data } = doc.data();
+    return { id: doc.id, ...data };
+  };
+
+  if (exportAll) {
+    const { docs } = await query.get();
+    return {
+      sales: docs.map(formatDoc).filter(item => item.type === 'oilCakeSale'),
+      nextCursor: null,
+    };
+  }
+
+  const { docs } = await query.limit(rawLimit + 1).get();
+  const sales = docs.slice(0, rawLimit).map(formatDoc).filter(item => item.type === 'oilCakeSale');
+  return { sales, nextCursor: docs.length > rawLimit ? sales.at(-1)?.id ?? null : null };
+}
+
+module.exports = {
+  automaticReceiptMaterial,
+  StockError,
+  balances,
+  getBalances,
+  getMovements,
+  getOilCakeSales,
+  postMovement,
+  prepareChanges,
+  writeChanges,
+};

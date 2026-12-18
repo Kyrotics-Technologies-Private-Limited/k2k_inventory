@@ -13,7 +13,7 @@ export interface outOfStockVariants {
 export interface StockVariant {
   product: string;
   variant: string;
-  unitsInStock: number;
+  packagedStock: number;
   image?: string | null;
 }
 
@@ -28,7 +28,7 @@ export interface ActiveProductSummary {
     name: string;
     weight: string;
     price: number;
-    unitsInStock: number;
+    packagedStock: number;
   }[];
   unitsSoldPeriod: number;
   unitsSold3M: number;

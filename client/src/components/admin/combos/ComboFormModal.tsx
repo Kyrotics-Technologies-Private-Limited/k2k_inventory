@@ -31,7 +31,7 @@ type ComboFormTab = "basics" | "pricing" | "items" | "media" | "badges";
 
 const TABS: { id: ComboFormTab; label: string; icon: React.ElementType }[] = [
   { id: "basics", label: "Basics", icon: DocumentTextIcon },
-  { id: "pricing", label: "Pricing & Stock", icon: BanknotesIcon },
+  { id: "pricing", label: "Pricing & Tax", icon: BanknotesIcon },
   { id: "items", label: "Included Items", icon: RectangleGroupIcon },
   { id: "media", label: "Media & Banners", icon: PhotoIcon },
   { id: "badges", label: "Badges & Benefits", icon: TagIcon },

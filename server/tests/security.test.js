@@ -521,22 +521,22 @@ describe('PHASE 1G & 1J: Input Validation and Storage Safety Tests', () => {
     };
   }
 
-  it('should reject negative units_in_stock with 400', async () => {
+  it('should reject units_in_stock on variant creation with 400', async () => {
     const req = {
       params: { productId: 'prod_1' },
-      body: { units_in_stock: -10, price: 500 },
+      body: { units_in_stock: 10, price: 500 },
     };
     const res = createMockRes();
 
     await variantController.createVariant(req, res);
     assert.equal(res.statusCode, 400);
-    assert.match(res.body.error, /non-negative integer/);
+    assert.match(res.body.error, /Stock Management/);
   });
 
   it('should reject negative price with 400', async () => {
     const req = {
       params: { productId: 'prod_1' },
-      body: { units_in_stock: 5, price: -100 },
+      body: { price: -100 },
     };
     const res = createMockRes();
 
@@ -548,7 +548,7 @@ describe('PHASE 1G & 1J: Input Validation and Storage Safety Tests', () => {
   it('should reject discount > 100 with 400', async () => {
     const req = {
       params: { productId: 'prod_1' },
-      body: { units_in_stock: 5, discount: 150 },
+      body: { discount: 150 },
     };
     const res = createMockRes();
 

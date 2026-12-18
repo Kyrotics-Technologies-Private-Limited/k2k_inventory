@@ -145,9 +145,15 @@ beforeEach(() => {
     price: 220,
     originalPrice: 260,
     gstPercentage: 5,
-    units_in_stock: 50,
     inStock: true,
     stockStatus: 'in_stock',
+  });
+  records.set('stockBalances/variant__prod-honey__var-500g', {
+    kind: 'packaged_variant',
+    productId: 'prod-honey',
+    variantId: 'var-500g',
+    unit: 'units',
+    quantity: 50,
   });
 });
 
@@ -245,14 +251,15 @@ test('offline bulk orders use custom per-order admin prices, share stock, and su
   assert.equal(order1.total_amount, 3700);
   assert.equal(order1.items[0].unit_price, 180);
   assert.equal(order1.items[0].catalog_price, 220);
-  assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, 30);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity, 30);
+  assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, undefined);
 
   // Idempotent retry returns same order without double-deducting stock
   const retryRes = makeRes();
   await adminCreateOfflineOrder(req1, retryRes);
   assert.equal(retryRes.statusCode, 201);
   assert.equal(retryRes.payload.orderId, order1Id);
-  assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, 30);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity, 30);
 
   // Order 2 at a DIFFERENT custom price ₹165 for 15 units
   const req2 = {
@@ -276,7 +283,7 @@ test('offline bulk orders use custom per-order admin prices, share stock, and su
   assert.deepEqual(order2.payments, []);
   assert.equal(order2.total_amount, 2475);
   assert.equal(order2.items[0].unit_price, 165);
-  assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, 15);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity, 15);
 
   // Overselling beyond remaining shared stock (15) fails with 409 and changes nothing
   const reqOver = {
@@ -292,7 +299,7 @@ test('offline bulk orders use custom per-order admin prices, share stock, and su
   const resOver = makeRes();
   await adminCreateOfflineOrder(reqOver, resOver);
   assert.equal(resOver.statusCode, 409);
-  assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, 15);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity, 15);
 
   // Revenue lines & invoice PDF honor custom unit prices and distributor GSTIN
   assert.deepEqual(recordedRevenueLines(order1), [3600]);
@@ -322,7 +329,7 @@ test('offline bulk orders use custom per-order admin prices, share stock, and su
   const cancelRes = makeRes();
   await adminUpdateOrderStatus({ params: { orderId: order1Id }, body: { status: 'cancelled' }, user: { uid: 'admin-1' } }, cancelRes);
   assert.equal(cancelRes.statusCode, 200);
-  assert.equal(records.get('products/prod-honey/variants/var-500g').units_in_stock, 35);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity, 35);
 });
 
 test('public deductOrderStock without allowCustomPrice still enforces catalog variant price', async () => {

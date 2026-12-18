@@ -65,7 +65,7 @@ const VariantListTable: React.FC<VariantListTableProps> = ({
                   Stock Status
                 </th>
                 <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
-                  Units in Stock
+                  Packaged Stock
                 </th>
                 <th className="px-4 py-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wider">
                   Actions
@@ -102,7 +102,7 @@ const VariantListTable: React.FC<VariantListTableProps> = ({
                     </span>
                   </td>
                   <td className="px-4 py-3.5 whitespace-nowrap text-sm text-gray-900 font-semibold">
-                    {variant.units_in_stock}
+                    {variant.packagedStock ?? 0}
                   </td>
                   <td className="px-4 py-3.5 whitespace-nowrap text-right text-sm font-medium">
                     <div className="flex items-center justify-end gap-1">

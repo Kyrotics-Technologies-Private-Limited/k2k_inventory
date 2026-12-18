@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { useParams, useNavigate } from "react-router-dom";
-import type {Variant} from "../../types/variant";
+import { useParams, useNavigate, Link } from "react-router-dom";
+import type { Variant } from "../../types/variant";
 import variantApi from "../../services/api/variantApi";
 import {
   ArrowLeftIcon,
@@ -9,17 +9,7 @@ import {
 } from "@heroicons/react/24/outline";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
-// interface Variant {
-//   id: string;
-//   productId: string;
-//   weight: string;
-//   price: number;
-//   originalPrice?: number;
-//   discount?: number;
-//   inStock: boolean;
-//   createdAt?: Date;
-//   updatedAt?: Date;
-// }
+
 const VariantEditPage: React.FC = () => {
   const { productId, variantId } = useParams<{
     productId: string;
@@ -34,16 +24,12 @@ const VariantEditPage: React.FC = () => {
     price: "",
     originalPrice: "",
     discount: "",
-    inStock: true,
-    units_in_stock: "",
   });
   const [originalFormData, setOriginalFormData] = useState({
     weight: "",
     price: "",
     originalPrice: "",
     discount: "",
-    inStock: true,
-    units_in_stock: "",
   });
 
   useEffect(() => {
@@ -57,11 +43,6 @@ const VariantEditPage: React.FC = () => {
           price: data.price ? String(data.price) : "",
           originalPrice: data.originalPrice ? String(data.originalPrice) : "",
           discount: data.discount ? String(data.discount) : "",
-          inStock: data.inStock,
-          units_in_stock:
-            data.units_in_stock !== undefined && data.units_in_stock !== null
-              ? String(data.units_in_stock)
-              : "",
         };
         setFormData(loadedForm);
         setOriginalFormData(loadedForm);
@@ -73,28 +54,14 @@ const VariantEditPage: React.FC = () => {
       }
     };
     fetchVariant();
-  }, [variantId]);
+  }, [variantId, productId]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value, type, checked } = e.target;
-
-    if (name === "units_in_stock") {
-      // Remove all non-digit characters
-      let sanitized = value.replace(/\D/g, "");
-      // Remove leading zeros (but allow a single zero)
-      if (sanitized.length > 1) {
-        sanitized = sanitized.replace(/^0+/, "");
-      }
-      setFormData(prev => ({
-        ...prev,
-        [name]: sanitized
-      }));
-    } else {
-      setFormData(prev => ({
-        ...prev,
-        [name]: type === "checkbox" ? checked : value
-      }));
-    }
+    const { name, value } = e.target;
+    setFormData(prev => ({
+      ...prev,
+      [name]: value,
+    }));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -107,14 +74,10 @@ const VariantEditPage: React.FC = () => {
         price: Number(formData.price) || 0,
         originalPrice: Number(formData.originalPrice) || 0,
         discount: Number(formData.discount) || 0,
-        ...(!variant?.warehouseStock && {
-          inStock: formData.inStock,
-          units_in_stock: Number(formData.units_in_stock) || 0,
-        }),
       };
       await variantApi.updateVariant(productId!, variantId!, variantData);
-      navigate(`/admin/products/${productId}/variants`, { 
-        state: { refreshVariants: true } 
+      navigate(`/admin/products/${productId}/variants`, {
+        state: { refreshVariants: true },
       });
     } catch (err) {
       console.error("Update error:", err);
@@ -138,8 +101,8 @@ const VariantEditPage: React.FC = () => {
           {error || "Variant not found"}
         </div>
         <button
-          onClick={() => navigate(`/admin/products/${productId}/variants`, { 
-            state: { refreshVariants: true } 
+          onClick={() => navigate(`/admin/products/${productId}/variants`, {
+            state: { refreshVariants: true },
           })}
           className="mt-4 flex items-center text-blue-600 hover:text-blue-800"
         >
@@ -154,8 +117,8 @@ const VariantEditPage: React.FC = () => {
     <div className="container mx-auto space-y-6 px-4 py-8">
       <PageHeader
         title="Edit Variant"
-        onBack={() => navigate(`/admin/products/${productId}/variants`, { 
-          state: { refreshVariants: true } 
+        onBack={() => navigate(`/admin/products/${productId}/variants`, {
+          state: { refreshVariants: true },
         })}
         backText="Back to Variants"
       />
@@ -227,32 +190,21 @@ const VariantEditPage: React.FC = () => {
                 className="w-full px-3 py-2 border border-gray-300 rounded-md"
               />
             </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Units in Stock
-              </label>
-              <input
-                type="text"
-                name="units_in_stock"
-                readOnly={Boolean(variant.warehouseStock)}
-                value={formData.units_in_stock === "" ? "0" : formData.units_in_stock}
-                onChange={handleInputChange}
-                className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                required
-              />
-            </div>
-          <div className="flex items-center">
-            <input
-                name="inStock"
-                disabled={Boolean(variant.warehouseStock)}
-              type="checkbox"
-                checked={formData.inStock}
-              onChange={handleInputChange}
-              className="h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded"
-            />
-              <label className="ml-2 block text-sm text-gray-700">
-                In Stock
-              </label>
+            <div className="md:col-span-2 flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+              <div>
+                <span className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Packaged Stock
+                </span>
+                <span className="font-bold text-slate-900">
+                  {variant.packagedStock ?? 0} {(variant.packagedStock ?? 0) === 1 ? "unit" : "units"}
+                </span>
+              </div>
+              <Link
+                to="/admin/stock-management"
+                className="text-xs font-semibold text-blue-600 hover:underline"
+              >
+                Manage in Stock Management →
+              </Link>
             </div>
           </div>
           <div className="mt-4 flex justify-end space-x-3">
