@@ -1,0 +1,8 @@
+
+> server@1.0.0 dev
+> npm run dev:testing
+
+
+> server@1.0.0 dev:testing
+> npm run start:testing
+
