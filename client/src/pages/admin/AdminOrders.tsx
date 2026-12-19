@@ -1,18 +1,29 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import type { Order } from "../../types/order";
-import { OrderListStatus, canStartProcessing, statusLabel } from "../../components/admin/OrderListStatus";
-import { OrderShippingLabelAction } from "../../components/admin/OrderShippingLabelAction";
-import { shipmentView } from "../../utils/shipment";
-import { milestoneDate, isShadowfaxManaged } from "../../utils/orderProgress";
+import { deliveryCityFor } from "../../utils/deliveryCity";
+import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
+import { trackingUrl } from "../../utils/shipment";
+import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
+import { computeOfflineOrderPaymentSummary, offlinePaymentBadgeClasses } from "../../components/admin/RecordOfflinePaymentModal";
+import { FiTruck } from "react-icons/fi";
 import { toast } from "react-toastify";
-import { FiEye, FiSearch, FiCalendar, FiPrinter, FiLoader } from "react-icons/fi";
+import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader, FiPlus } from "react-icons/fi";
 import { auth } from "../../services/firebase/firebase";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
 import PageHeader from "../../components/common/PageHeader";
 import Loader from "../../components/common/Loader";
+import {
+  deriveAssistedPaymentBadge,
+  formatInr,
+  formatIstDateTime,
+  isAssistedFulfillableOrder,
+  isAssistedOnlineWorkflowOrder,
+  isAssistedOrder,
+  isTestModeEnvironment,
+} from "../../utils/assistedOrder";
 
 function OrderAction({ label, orderId, children, className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   label: string;
@@ -36,6 +47,8 @@ function OrderAction({ label, orderId, children, className, ...props }: React.Bu
 }
 
 const ORDER_STATUSES = [
+  "awaiting payment",
+  "payment review",
   "placed",
   "processing",
   "shipped",
@@ -49,21 +62,29 @@ const ORDER_STATUSES = [
 ] as const;
 
 // Helper functions for date and time formatting
-const placedDateFormat = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric",
-});
-const formatDate = (timestamp: unknown) => {
-  const date = milestoneDate(timestamp);
-  return date ? placedDateFormat.format(date).replace(/ /g, "-") : "-";
-};
+const formatDate = (timestamp: any) => {
+  if (!timestamp) return "-";
+  try {
+    let date;
+    // Handle Firestore Timestamp
+    if (timestamp?.seconds) {
+      date = new Date(timestamp.seconds * 1000);
+    } else {
+      // Handle ISO string or number
+      date = new Date(timestamp);
+    }
 
-const placedDate = (order: Order) => order.createdAt ?? order.created_at ?? order.placedDate;
-const expectedDelivery = (order: Order) => {
-  const view = shipmentView(order);
-  return {
-    value: view.expectedPending ? "Awaiting update" : view.expected?.replace(/^[^,]+, /, "") || "—",
-    preliminary: view.isPreliminary,
-  };
+    if (isNaN(date.getTime())) return "-";
+
+    const day = String(date.getDate()).padStart(2, "0");
+    const month = date.toLocaleString("default", { month: "short" });
+    const year = date.getFullYear();
+
+    return `${day}-${month}-${year}`;
+  } catch (error) {
+    console.error("Error formatting date:", error);
+    return "-";
+  }
 };
 
 const formatDateForDatePicker = (timestamp: any) => {
@@ -100,27 +121,35 @@ const AdminOrdersPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [paymentFilter, setPaymentFilter] = useState<string>("all");
+  const [activeTab, setActiveTab] = useState<"online" | "offline" | "assisted">("online");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [startDate, setStartDate] = useState<Date | null>(null);
   const [endDate, setEndDate] = useState<Date | null>(null);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [savingId, setSavingId] = useState<string | null>(null);
-  const savingRef = useRef(false);
-  const fetchSequence = useRef(0);
-  const inFlight = useRef(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
+  const [selectedStatus, setSelectedStatus] = useState<Order['status'] | null>(null);
   const [revenueFilter, setRevenueFilter] = useState<boolean>(false);
   const [page, setPage] = useState(0);
   const [showAllOrders, setShowAllOrders] = useState(false);
   const ordersPerPage = 50;
 
+  useEffect(() => {
+    void fetchOrders();
+  }, []);
+
   // Handle URL parameters for status filtering, revenue filtering, and date range
   useEffect(() => {
     const statusFromUrl = searchParams.get('status');
+    const tabFromUrl = searchParams.get('tab');
     const revenueFromUrl = searchParams.get('revenue');
     const startDateFromUrl = searchParams.get('startDate');
     const endDateFromUrl = searchParams.get('endDate');
+
+    if (tabFromUrl === 'offline' || tabFromUrl === 'online' || tabFromUrl === 'assisted') {
+      setActiveTab(tabFromUrl);
+    }
 
     if (statusFromUrl && ORDER_STATUSES.includes(statusFromUrl as any)) {
       setStatusFilter(statusFromUrl);
@@ -145,61 +174,25 @@ const AdminOrdersPage: React.FC = () => {
     }
   }, [searchParams]);
 
-  const fetchOrders = useCallback(async (silent = false, force = false) => {
-    if (inFlight.current && !force) return;
+  const fetchOrders = async () => {
     if (!auth.currentUser) {
-      if (!silent) {
-        setError("Authentication required");
-        setLoading(false);
-      }
+      setError("Authentication required");
       return;
     }
-    const seq = ++fetchSequence.current;
-    inFlight.current = true;
+
     try {
-      if (!silent) {
-        setLoading(true);
-        setError(null);
-      }
+      setLoading(true);
+      setError(null);
       const data = await orderApi.getAllOrdersForAdmin();
-      if (seq !== fetchSequence.current) return;
       setOrders(data);
-      setRefreshFailed(false);
     } catch (err: any) {
-      if (seq !== fetchSequence.current) return;
-      if (silent) setRefreshFailed(true);
-      else {
-        setError(err.message || "Failed to fetch orders");
-        toast.error(err.message || "Failed to fetch orders");
-      }
+      console.error("Error fetching admin orders:", err);
+      setError(err.message || "Failed to fetch orders");
+      toast.error(err.message || "Failed to fetch orders");
     } finally {
-      if (seq === fetchSequence.current) {
-        inFlight.current = false;
-        setLoading(false);
-      }
+      setLoading(false);
     }
-  }, []);
-
-  useEffect(() => {
-    void fetchOrders(false, true);
-    return () => { fetchSequence.current++; inFlight.current = false; };
-  }, [fetchOrders]);
-
-  // Read persisted webhook updates, not the carrier API, and only poll when
-  // an active shipment is displayed in a visible tab.
-  const hasActiveShipments = orders.some(order => isShadowfaxManaged(order) &&
-    ["placed", "processing", "shipped", "out for delivery", "returning"].includes(order.status));
-  useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState === "visible" && !savingRef.current) void fetchOrders(true);
-    };
-    document.addEventListener("visibilitychange", refresh);
-    const timer = hasActiveShipments ? window.setInterval(refresh, 60000) : undefined;
-    return () => {
-      document.removeEventListener("visibilitychange", refresh);
-      if (timer !== undefined) window.clearInterval(timer);
-    };
-  }, [fetchOrders, hasActiveShipments]);
+  };
 
   const [printingId, setPrintingId] = useState<string | null>(null);
   const handlePrint = async (id: string) => {
@@ -213,29 +206,61 @@ const AdminOrdersPage: React.FC = () => {
     }
   };
 
-  const handleStatusUpdate = async (orderId: string, city: string) => {
+  const [deliveryCity, setDeliveryCity] = useState("");
+  const [savingStatus, setSavingStatus] = useState(false);
+  const handleStatusUpdate = async (
+    orderId: string,
+    status: Order["status"]
+  ) => {
     const order = orders.find(item => item.id === orderId);
-    if (savingRef.current || refreshFailed || !order || !canStartProcessing(order) || !city.trim()) return;
-    savingRef.current = true;
-    setSavingId(orderId);
-    // Discard any background read started before the booking.
-    fetchSequence.current++;
-    inFlight.current = false;
+    if (!order || !canManuallySetStatus(order, status)) {
+      toast.error(order ? SHADOWFAX_MANAGED_MESSAGE : "Order not found");
+      return;
+    }
     try {
+      setSavingStatus(true);
       const booking = await orderApi.updateOrderStatus(orderId, {
-        status: "processing", deliveryCity: city.trim(),
+        status, deliveryCity: status === "processing" ? deliveryCity.trim() : undefined,
       });
-      toast.success(booking?.awb ? "Shadowfax pickup booked" : "Order status updated");
+      await fetchOrders();
+      
+      // Show specific message for cancellation and refresh inventory
+      if (booking?.awb) {
+        toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
+      } else if (status.toLowerCase() === 'cancelled') {
+        toast.success("Order cancelled successfully. Inventory has been restocked.");
+        // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
+      } else {
+        toast.success("Order status updated successfully");
+      }
+      
+      setEditingOrderId(null);
     } catch (err: any) {
+      console.error("Failed to update order status:", err);
       toast.error(err.response?.data?.message || err.message || "Failed to update order status");
     } finally {
-      // Re-read even on failure: an uncertain carrier response may be saved as
-      // pending/review, and must never enable an unsafe repeat booking.
-      await fetchOrders(true, true);
-      savingRef.current = false;
-      setSavingId(null);
+      setSavingStatus(false);
     }
   };
+
+  const { onlineCount, offlineCount, assistedCount } = useMemo(() => {
+    let online = 0;
+    let offline = 0;
+    let assisted = 0;
+    for (const order of orders) {
+      if (order.orderChannel === "offline" || Boolean(order.distributorId)) {
+        offline += 1;
+      } else if (isAssistedOrder(order)) {
+        assisted += 1;
+        if (isAssistedOnlineWorkflowOrder(order)) {
+          online += 1;
+        }
+      } else {
+        online += 1;
+      }
+    }
+    return { onlineCount: online, offlineCount: offline, assistedCount: assisted };
+  }, [orders]);
 
   const filteredOrders = useMemo(() => {
     const queryLower = searchQuery.trim().toLowerCase();
@@ -245,16 +270,32 @@ const AdminOrdersPage: React.FC = () => {
     return orders.filter((order) => {
       const revenueMatch = !revenueFilter || (order.status !== 'cancelled' && order.status !== 'returned');
       const statusMatch = statusFilter === "all" || order.status === statusFilter;
+      const isOffline = order.orderChannel === "offline" || Boolean(order.distributorId);
+      const assisted = isAssistedOrder(order);
+      const channelMatch =
+        activeTab === "offline"
+          ? isOffline
+          : activeTab === "assisted"
+          ? !isOffline && assisted
+          : !isOffline && (!assisted || isAssistedOnlineWorkflowOrder(order));
+      const paymentMatch =
+        activeTab !== "assisted" ||
+        paymentFilter === "all" ||
+        deriveAssistedPaymentBadge(order).key === paymentFilter;
+      const phoneStr = String(order.customerPhone || order.address?.phone || "").toLowerCase();
       const searchMatch =
         queryLower === "" ||
         order.orderNumber?.toLowerCase().includes(queryLower) ||
         order.id.toLowerCase().includes(queryLower) ||
         (order.username && order.username.toLowerCase().includes(queryLower)) ||
+        (order.distributorSnapshot?.name && order.distributorSnapshot.name.toLowerCase().includes(queryLower)) ||
+        phoneStr.includes(queryLower) ||
+        (queryLower.replace(/\D/g, "").length >= 4 && phoneStr.replace(/\D/g, "").includes(queryLower.replace(/\D/g, ""))) ||
         (order.userId && order.userId.toLowerCase().includes(queryLower));
 
       let dateMatch = true;
       if (startMs !== null || endMs !== null) {
-        const orderDate = formatDateForDatePicker(placedDate(order));
+        const orderDate = formatDateForDatePicker(order.created_at);
         if (!orderDate) {
           dateMatch = false;
         } else {
@@ -264,13 +305,13 @@ const AdminOrdersPage: React.FC = () => {
         }
       }
 
-      return revenueMatch && statusMatch && searchMatch && dateMatch;
+      return revenueMatch && statusMatch && channelMatch && paymentMatch && searchMatch && dateMatch;
     });
-  }, [orders, revenueFilter, statusFilter, searchQuery, startDate, endDate]);
+  }, [orders, revenueFilter, statusFilter, paymentFilter, activeTab, searchQuery, startDate, endDate]);
 
   useEffect(() => {
     setPage(0);
-  }, [revenueFilter, statusFilter, searchQuery, startDate, endDate]);
+  }, [revenueFilter, statusFilter, paymentFilter, activeTab, searchQuery, startDate, endDate]);
 
   const totalPages = Math.max(1, Math.ceil(filteredOrders.length / ordersPerPage));
   const currentPage = Math.min(page, totalPages - 1);
@@ -295,17 +336,29 @@ const AdminOrdersPage: React.FC = () => {
         address.phone && "Phone: " + address.phone,
       ].filter(Boolean).join(", ") : "";
 
+      const isOffline = order.orderChannel === "offline" || Boolean(order.distributorId);
+      const isAssisted = isAssistedOrder(order);
+      const paymentSummary = isOffline ? computeOfflineOrderPaymentSummary(order) : null;
       const row: Record<string, any> = {
         "Order Number": order.orderNumber || order.id,
-        "User ID": order.userId,
-        Username: order.username || "",
+        Channel: isOffline ? "Distributor Order" : isAssisted ? "Assisted Order" : "Online",
+        "User ID": order.userId || "",
+        "Buyer / Distributor": order.username || "",
+        "Customer Phone": order.customerPhone || order.address?.phone || "",
+        "Distributor GSTIN": order.distributorSnapshot?.gstin || "",
         Address: fullAddress,
         "Total Amount": order.total_amount,
         "Payment Method": order.payment_method,
+        "Payment Status": paymentSummary
+          ? paymentSummary.status
+          : isAssisted
+          ? deriveAssistedPaymentBadge(order).label
+          : (order.payment_status || ""),
+        "Amount Received": paymentSummary ? paymentSummary.paidAmount : "",
+        "Balance Due": paymentSummary ? paymentSummary.balanceDue : "",
         "Shipping Method": order.shipping_method,
         Status: order.status,
-        "Order Date": formatDate(placedDate(order)),
-        EDD: expectedDelivery(order).value,
+        "Order Date": formatDate(order.created_at),
       };
 
       // Dynamically add item columns
@@ -377,7 +430,7 @@ const AdminOrdersPage: React.FC = () => {
             </div>
           </div>
           <button
-            onClick={() => void fetchOrders()}
+            onClick={fetchOrders}
             className="mt-4 px-4 py-2 bg-red-100 text-red-700 rounded hover:bg-red-200"
           >
             Try Again
@@ -404,131 +457,251 @@ const AdminOrdersPage: React.FC = () => {
               }`
             : undefined
         }
+        actions={
+          <div className="flex flex-wrap items-center gap-2.5">
+            {activeTab === "assisted" && isTestModeEnvironment() && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                Test Mode
+              </span>
+            )}
+            {activeTab === "offline" ? (
+              <button
+                type="button"
+                onClick={() => navigate("/admin/orders/new-offline")}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 cursor-pointer"
+              >
+                <FiPlus className="h-4 w-4" />
+                Create Distributor Order
+              </button>
+            ) : activeTab === "assisted" ? (
+              <button
+                type="button"
+                onClick={() => navigate("/admin/orders/new-assisted")}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 cursor-pointer"
+              >
+                <FiPlus className="h-4 w-4" />
+                Create Order
+              </button>
+            ) : null}
+          </div>
+        }
       />
 
+      {/* Channel Tabs */}
+      <div role="tablist" aria-label="Order channels" className="border-b border-gray-200 flex items-center gap-6 overflow-x-auto whitespace-nowrap">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "online"}
+          onClick={() => setActiveTab("online")}
+          className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+            activeTab === "online"
+              ? "border-blue-600 text-blue-600"
+              : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300"
+          }`}
+        >
+          <span>Online Order</span>
+          <span
+            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+              activeTab === "online" ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-600"
+            }`}
+          >
+            {onlineCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "offline"}
+          onClick={() => setActiveTab("offline")}
+          className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+            activeTab === "offline"
+              ? "border-blue-600 text-blue-600"
+              : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300"
+          }`}
+        >
+          <span>Distributor Order</span>
+          <span
+            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+              activeTab === "offline" ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-600"
+            }`}
+          >
+            {offlineCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "assisted"}
+          onClick={() => setActiveTab("assisted")}
+          className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+            activeTab === "assisted"
+              ? "border-blue-600 text-blue-600"
+              : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300"
+          }`}
+        >
+          <span>Assisted Orders</span>
+          <span
+            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+              activeTab === "assisted" ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-600"
+            }`}
+          >
+            {assistedCount}
+          </span>
+        </button>
+      </div>
+
       {/* Filters Section */}
-      <div className="mb-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-          {/* Status Filter */}
-          <div className="flex items-center gap-2">
-            <label
-              htmlFor="statusFilter"
-              className="text-sm font-medium text-gray-700"
-            >
-              Filter by Status:
+      <div className="mb-6 flex flex-wrap items-center gap-3">
+        {/* Payment Status Filter (Assisted Orders tab) */}
+        {activeTab === "assisted" && (
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="paymentFilter" className="text-sm font-medium text-gray-700 whitespace-nowrap">
+              Payment:
             </label>
             <div className="relative">
               <select
-                id="statusFilter"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[120px]"
+                id="paymentFilter"
+                value={paymentFilter}
+                onChange={(e) => setPaymentFilter(e.target.value)}
+                className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[130px]"
               >
-                <option value="all">All</option>
-                {ORDER_STATUSES.map((status) => (
-                  <option key={status} value={status}>
-                    {statusLabel(status)}
-                  </option>
-                ))}
+                <option value="all">All Payments</option>
+                <option value="pending">Pending</option>
+                <option value="paid">Paid</option>
+                <option value="expired">Expired</option>
+                <option value="link_failed">Link Failed</option>
+                <option value="reconciliation">Reconciliation</option>
+                <option value="cancelled">Cancelled</option>
               </select>
               <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-gray-400">
                 ▼
               </span>
             </div>
           </div>
+        )}
 
-          {/* Search Bar */}
-          <div className="relative flex-grow max-w-md">
-            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <FiSearch className="text-gray-400" />
-            </div>
-            <input
-              type="text"
-              placeholder="Search by order number, username or user ID..."
-              className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+        {/* Status Filter */}
+        <div className="flex items-center gap-2 shrink-0">
+          <label
+            htmlFor="statusFilter"
+            className="text-sm font-medium text-gray-700 whitespace-nowrap"
+          >
+            {activeTab === "assisted" ? "Order Status:" : "Filter by Status:"}
+          </label>
+          <div className="relative">
+            <select
+              id="statusFilter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[110px]"
+            >
+              <option value="all">All</option>
+              {ORDER_STATUSES.filter(
+                (status) =>
+                  activeTab === "assisted" ||
+                  (status !== "awaiting payment" && status !== "payment review")
+              ).map((status) => (
+                <option key={status} value={status}>
+                  {status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-gray-400">
+              ▼
+            </span>
+          </div>
+        </div>
+
+        {/* Search Bar */}
+        <div className="relative flex-1 min-w-[200px]">
+          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+            <FiSearch className="text-gray-400" />
+          </div>
+          <input
+            type="text"
+            placeholder={
+              activeTab === "offline"
+                ? "Search by order number, distributor or ID..."
+                : activeTab === "assisted"
+                ? "Search by order number, customer name or phone number..."
+                : "Search by order number, username or user ID..."
+            }
+            className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        </div>
+
+        {/* Date Range Filter */}
+        <div className="flex items-center gap-2 shrink-0">
+          <label className="text-sm font-medium text-gray-700 whitespace-nowrap flex items-center gap-1">
+            <FiCalendar className="shrink-0" />
+            <span>Date Range:</span>
+          </label>
+          <div className="flex items-center gap-1.5">
+            <DatePicker
+              selected={startDate}
+              onChange={(date) => setStartDate(date)}
+              selectsStart
+              startDate={startDate}
+              endDate={endDate}
+              placeholderText="Start date"
+              className="w-28 border border-gray-300 rounded px-2.5 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+              maxDate={endDate || new Date()}
+            />
+            <span className="text-sm text-gray-500">to</span>
+            <DatePicker
+              selected={endDate}
+              onChange={(date) => setEndDate(date)}
+              selectsEnd
+              startDate={startDate}
+              endDate={endDate}
+              minDate={startDate ?? undefined}
+              placeholderText="End date"
+              className="w-28 border border-gray-300 rounded px-2.5 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+              maxDate={new Date()}
             />
           </div>
-
-          {/* Clear Filters */}
-          {(statusFilter !== "all" || searchQuery || startDate || endDate || revenueFilter) && (
+          {(startDate || endDate) && (
             <button
-              onClick={() => {
-                setStatusFilter("all");
-                setSearchQuery("");
-                setRevenueFilter(false);
-                clearDateFilters();
-                // Update URL to remove all parameters
-                navigate("/admin/orders", { replace: true });
-              }}
-              className="button inline-flex items-center px-2 py-1 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition"
+              onClick={clearDateFilters}
+              className="button inline-flex items-center px-2 py-1 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition whitespace-nowrap"
             >
-              Clear All Filters
-              <span className="ml-1">✕</span>
+              Clear Dates
             </button>
           )}
         </div>
 
-        {/* Date Range Filter */}
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-          <div className="flex items-center gap-2">
-            <label className="text-sm font-medium text-gray-700">
-              <FiCalendar className="inline-block mr-1" />
-              Date Range:
-            </label>
-            <div className="flex items-center gap-2">
-              <DatePicker
-                selected={startDate}
-                onChange={(date) => setStartDate(date)}
-                selectsStart
-                startDate={startDate}
-                endDate={endDate}
-                placeholderText="Start date"
-                className="border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                maxDate={endDate || new Date()}
-              />
-              <span>to</span>
-              <DatePicker
-                selected={endDate}
-                onChange={(date) => setEndDate(date)}
-                selectsEnd
-                startDate={startDate}
-                endDate={endDate}
-                minDate={startDate ?? undefined}
-                placeholderText="End date"
-                className="border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                maxDate={new Date()}
-              />
-            </div>
-            {(startDate || endDate) && (
-              <button
-                onClick={clearDateFilters}
-                className="button inline-flex items-center px-2 py-1 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition"
-              >
-                Clear Dates
-              </button>
-            )}
-          </div>
-
-          {/* Export Button */}
+        {/* Clear Filters */}
+        {(statusFilter !== "all" || paymentFilter !== "all" || searchQuery || startDate || endDate || revenueFilter) && (
           <button
-            onClick={handleExportExcel}
-            className="button px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 transition"
-            disabled={filteredOrders.length === 0}
+            onClick={() => {
+              setStatusFilter("all");
+              setPaymentFilter("all");
+              setSearchQuery("");
+              setRevenueFilter(false);
+              clearDateFilters();
+              // Update URL to remove all parameters
+              navigate(activeTab === "assisted" ? "/admin/orders?tab=assisted" : activeTab === "offline" ? "/admin/orders?tab=offline" : "/admin/orders", { replace: true });
+            }}
+            className="button inline-flex items-center px-2.5 py-2 text-xs font-medium rounded bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 transition whitespace-nowrap shrink-0"
           >
-            Export to Excel
+            Clear All Filters
+            <span className="ml-1">✕</span>
           </button>
-        </div>
-      </div>
+        )}
 
-      {refreshFailed && (
-        <div role="status" className="flex items-center gap-3 rounded bg-amber-50 p-3 text-sm text-amber-800">
-          Could not refresh orders. Showing saved information.
-          <button type="button" onClick={() => void fetchOrders(true, true)} disabled={savingId !== null}
-            className="font-semibold underline">Retry</button>
-        </div>
-      )}
+        {/* Export Button */}
+        <button
+          onClick={handleExportExcel}
+          className="button px-4 py-2 bg-green-600 text-white text-sm font-medium rounded hover:bg-green-700 transition whitespace-nowrap shrink-0"
+          disabled={filteredOrders.length === 0}
+        >
+          Export to Excel
+        </button>
+      </div>
 
       {/* Orders Table */}
       {filteredOrders.length === 0 ? (
@@ -536,14 +709,15 @@ const AdminOrdersPage: React.FC = () => {
           <p className="text-gray-500 text-lg">
             No orders found matching your criteria
           </p>
-          {(statusFilter !== "all" || searchQuery || startDate || endDate || revenueFilter) && (
+          {(statusFilter !== "all" || paymentFilter !== "all" || searchQuery || startDate || endDate || revenueFilter) && (
             <button
               onClick={() => {
                 setStatusFilter("all");
+                setPaymentFilter("all");
                 setSearchQuery("");
                 setRevenueFilter(false);
                 clearDateFilters();
-                navigate("/admin/orders", { replace: true });
+                navigate(activeTab === "assisted" ? "/admin/orders?tab=assisted" : activeTab === "offline" ? "/admin/orders?tab=offline" : "/admin/orders", { replace: true });
               }}
               className="mt-4 px-4 py-2 bg-blue-100 text-blue-700 rounded hover:bg-blue-200 transition"
             >
@@ -555,7 +729,7 @@ const AdminOrdersPage: React.FC = () => {
         <div className="overflow-x-auto ring-1 ring-gray-200 rounded-lg bg-white shadow-sm">
           <div className="p-2 bg-gray-50 flex flex-wrap items-center justify-between gap-2 text-sm text-gray-500">
             <span>
-              Showing {visibleOrders.length} of {filteredOrders.length} filtered orders ({orders.length} total)
+              Showing {visibleOrders.length} of {filteredOrders.length} {activeTab === "offline" ? "distributor" : activeTab === "assisted" ? "assisted" : "online"} orders ({activeTab === "offline" ? offlineCount : activeTab === "assisted" ? assistedCount : onlineCount} in tab · {orders.length} total)
             </span>
             {filteredOrders.length > ordersPerPage && (
               <div className="flex items-center gap-2">
@@ -593,80 +767,256 @@ const AdminOrdersPage: React.FC = () => {
           <table className="min-w-full divide-y divide-gray-200">
             <thead>
               <tr>
-                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Order Number
                 </th>
-                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  User
+                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                  {activeTab === "offline" ? "Distributor" : activeTab === "assisted" ? "Customer" : "User"}
                 </th>
-                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  Date
+                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                  {activeTab === "assisted" ? "Order Date" : "Date"}
                 </th>
-                <th title="Estimated Delivery Date" className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  EDD
-                </th>
-                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  Status
-                </th>
-                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  Total
-                </th>
-                <th className="px-4 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                {activeTab === "assisted" ? (
+                  <>
+                    <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                      Total Payable
+                    </th>
+                    <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                      Payment Status
+                    </th>
+                    <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                      Order Status
+                    </th>
+                  </>
+                ) : (
+                  <>
+                    <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                      Status
+                    </th>
+                    <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                      Total
+                    </th>
+                  </>
+                )}
+                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
                   Actions
                 </th>
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-gray-100">
               {visibleOrders.map((order) => {
-                const delivery = expectedDelivery(order);
+                const trackUrl = trackingUrl(order);
+                const assisted = isAssistedOrder(order);
+                const assistedPay = assisted ? deriveAssistedPaymentBadge(order) : null;
+                const fulfillable = isAssistedFulfillableOrder(order);
+                const invoiceReady = canDownloadInvoice(order.status, order);
+
+                const statusBadgeEl = editingOrderId === order.id ? (
+                  (() => {
+                    let availableStatuses: Order['status'][] = [];
+                    switch (order.status) {
+                      case "awaiting payment":
+                      case "payment review":
+                        availableStatuses = ["cancelled"];
+                        break;
+                      case "placed":
+                        availableStatuses = ["processing", "cancelled"];
+                        break;
+                      case "processing":
+                        availableStatuses = ["shipped", "cancelled"];
+                        break;
+                      case "shipped":
+                        availableStatuses = ["out for delivery", "delivered", "returned", "cancelled"];
+                        break;
+                      case "out for delivery":
+                        availableStatuses = ["delivered", "returned", "cancelled"];
+                        break;
+                      case "returning":
+                      case "return requested":
+                        availableStatuses = ["returned"];
+                        break;
+                      case "delivered":
+                      case "cancelled":
+                      case "returned":
+                        availableStatuses = [];
+                        break;
+                    }
+                    const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
+                    const currentValue = selectedStatus ?? order.status;
+                    const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
+                    const needsCity = !isOfflineOrder && order.status === "placed" && !order.address?.city?.trim()
+                      && !order.tracking_number && !order.logistics?.awb_number;
+
+                    return (
+                      <div className="flex flex-col gap-1">
+                        {needsCity && (
+                          <input aria-label="Delivery city for Shadowfax" placeholder="Delivery city"
+                            className="border rounded px-2 py-1 text-sm w-44" value={deliveryCity}
+                            maxLength={50} disabled={savingStatus} onChange={e => setDeliveryCity(e.target.value)} />
+                        )}
+                        <select
+                          disabled={savingStatus}
+                          value={currentValue}
+                          onChange={async (e) => {
+                            const newStatus = e.target.value as Order['status'];
+                            setSelectedStatus(newStatus);
+                            await handleStatusUpdate(order.id, newStatus);
+                            setSelectedStatus(null);
+                          }}
+                          className="border rounded px-2 py-1 text-sm"
+                          autoFocus
+                        >
+                          {options.map((s) => (
+                            <option key={s} value={s} disabled={!canManuallySetStatus(order, s) || (s === "processing" && needsCity && !deliveryCity.trim())}>
+                              {s === "processing" && order.status === "placed" && !isOfflineOrder ? "Processing · Book Shadowfax" : s.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
+                            </option>
+                          ))}
+                        </select>
+                        {needsCity && !deliveryCity.trim() && <span className="text-xs text-gray-500">Enter city to book pickup</span>}
+                        {isShadowfaxManaged(order) && <span className="max-w-52 whitespace-normal text-xs text-gray-500">{SHADOWFAX_MANAGED_MESSAGE}</span>}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <span
+                    className={`px-2 py-1 inline-flex text-xs leading-5 font-semibold rounded-full ${
+                      order.status === "cancelled"
+                        ? "bg-red-100 text-red-800"
+                        : order.status === "payment review"
+                        ? "bg-rose-100 text-rose-800"
+                        : order.status === "awaiting payment"
+                        ? "bg-amber-100 text-amber-800"
+                        : order.status === "delivered"
+                        ? "bg-green-100 text-green-800"
+                        : order.status === "returned"
+                        ? "bg-yellow-100 text-yellow-800"
+                        : order.status === "processing"
+                        ? "bg-purple-100 text-purple-800"
+                        : order.status === "shipped"
+                        ? "bg-indigo-100 text-indigo-800"
+                        : order.status === "out for delivery"
+                        ? "bg-sky-100 text-sky-800"
+                        : order.status === "returning" || order.status === "return requested"
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-gray-100 text-gray-800"
+                    }`}
+                  >
+                    {order.status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
+                  </span>
+                );
+
                 return (
                 <tr
                   key={order.id}
                   className="hover:bg-gray-50 transition-colors duration-150"
                 >
-                  <td className="px-4 py-4 whitespace-nowrap">
-                    <button
-                      onClick={() => viewDetails(order.id)}
-                      className="text-sm font-medium text-blue-600 hover:text-blue-800 hover cursor-pointer transition-colors duration-150"
-                    >
-                      {order.orderNumber || order.id}
-                    </button>
+                  <td className="px-6 py-4 whitespace-nowrap">
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => viewDetails(order.id)}
+                        className="text-sm font-medium text-blue-600 hover:text-blue-800 hover cursor-pointer transition-colors duration-150"
+                      >
+                        {order.orderNumber || order.id}
+                      </button>
+                      {(order.orderChannel === "offline" || order.distributorId) && (
+                        <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                          Distributor Order
+                        </span>
+                      )}
+                      {assisted && (
+                        <span className="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                          Assisted
+                        </span>
+                      )}
+                    </div>
+                    <ShipmentSummary order={order} />
                   </td>
-                  <td className="px-4 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900">
+                  <td className="px-6 py-4 whitespace-nowrap">
+                    <div className="text-sm font-medium text-gray-900">
                       {order.username || "Profile unavailable"}
                     </div>
+                    {assisted && (order.customerPhone || order.address?.phone) && (
+                      <div className="text-xs font-mono text-gray-500 mt-0.5">
+                        {order.customerPhone || order.address?.phone}
+                      </div>
+                    )}
                   </td>
-                  <td className="px-4 py-4 whitespace-nowrap">
+                  <td className="px-6 py-4 whitespace-nowrap">
                     <div className="text-sm text-gray-900">
-                      {formatDate(placedDate(order))}
+                      {assisted ? formatIstDateTime(order.created_at || order.createdAt) : formatDate(order.created_at)}
                     </div>
                   </td>
-                  <td className="px-4 py-4 whitespace-nowrap text-sm">
-                    <span className={delivery.value === "Awaiting update" || delivery.value === "—" ? "text-gray-500" : "text-gray-900"}>
-                      {delivery.value}
-                    </span>
-                    {delivery.preliminary && <span className="block text-xs text-gray-500">Preliminary</span>}
-                  </td>
-                  <td className="px-4 py-4 whitespace-nowrap">
-                    <OrderListStatus order={order} saving={savingId === order.id}
-                      disabled={savingId !== null || refreshFailed} onProcess={handleStatusUpdate} />
-                  </td>
 
-                  <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-500">
-                    ₹{order.total_amount.toFixed(2)}
-                  </td>
-                  <td className="px-4 py-4 whitespace-nowrap text-sm font-medium">
-                    <div className="flex items-center gap-1">
-                      <OrderAction
-                        label="View Order"
-                        orderId={order.orderNumber || order.id}
-                        onClick={() => viewDetails(order.id)}
-                        className="text-indigo-600 hover:bg-indigo-50"
-                      >
-                        <FiEye />
-                      </OrderAction>
-                      {canDownloadInvoice(order.status) && (
+                  {activeTab === "assisted" ? (
+                    <>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm font-semibold tabular-nums text-gray-900">
+                        {formatInr(order.total_amount)}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        {assistedPay && (
+                          <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ${assistedPay.badgeClass}`}>
+                            {assistedPay.label}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">{statusBadgeEl}</td>
+                    </>
+                  ) : (
+                    <>
+                      <td className="px-6 py-4 whitespace-nowrap">{statusBadgeEl}</td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        <div>₹{order.total_amount.toFixed(2)}</div>
+                        {(order.orderChannel === "offline" || Boolean(order.distributorId)) && (() => {
+                          const summary = computeOfflineOrderPaymentSummary(order);
+                          return (
+                            <div className="mt-1 flex items-center gap-1.5 text-[11px]">
+                              <span className={`inline-flex rounded-full px-1.5 py-0.5 font-semibold ring-1 ${offlinePaymentBadgeClasses(summary.status)}`}>
+                                {summary.status}
+                              </span>
+                              {summary.balanceDue > 0 && (
+                                <span className="font-medium text-amber-700">
+                                  Due ₹{summary.balanceDue.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
+                    </>
+                  )}
+
+                  <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                    <div className="flex items-center gap-1.5">
+                      {activeTab === "assisted" && assisted ? (
+                        <button
+                          type="button"
+                          onClick={() => viewDetails(order.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 cursor-pointer"
+                        >
+                          <FiEye className="h-3.5 w-3.5" />
+                          View Details
+                        </button>
+                      ) : (
+                        <OrderAction
+                          label="View Order"
+                          orderId={order.orderNumber || order.id}
+                          onClick={() => viewDetails(order.id)}
+                          className="text-indigo-600 hover:bg-indigo-50"
+                        >
+                          <FiEye />
+                        </OrderAction>
+                      )}
+                      {trackUrl && fulfillable && (
+                        <OrderAction
+                          label="Track Order"
+                          orderId={order.orderNumber || order.id}
+                          onClick={() => window.open(trackUrl, "_blank", "noopener,noreferrer")}
+                          className="text-blue-600 hover:bg-blue-50"
+                        >
+                          <FiTruck />
+                        </OrderAction>
+                      )}
+                      {invoiceReady && (
                         <OrderAction
                           label={printingId === order.id ? "Preparing…" : "Print Invoice"}
                           orderId={order.orderNumber || order.id}
@@ -677,7 +1027,25 @@ const AdminOrdersPage: React.FC = () => {
                           {printingId === order.id ? <FiLoader className="animate-spin" /> : <FiPrinter />}
                         </OrderAction>
                       )}
-                      <OrderShippingLabelAction order={order} disabled={refreshFailed || savingId !== null} />
+                      {order.status !== "delivered" &&
+                        order.status !== "cancelled" &&
+                        order.status !== "returned" &&
+                        (!assisted || fulfillable) && (
+                          <OrderAction
+                            label={editingOrderId === order.id ? "Cancel Edit" : "Update Status"}
+                            disabled={savingStatus}
+                            orderId={order.orderNumber || order.id}
+                            onClick={() => {
+                              const editing = editingOrderId === order.id;
+                              setDeliveryCity(deliveryCityFor(order));
+                              setEditingOrderId(editing ? null : order.id);
+                              setSelectedStatus(editing ? null : order.status);
+                            }}
+                            className="text-blue-600 hover:bg-blue-50"
+                          >
+                            {editingOrderId === order.id ? <FiX /> : <FiEdit2 />}
+                          </OrderAction>
+                        )}
                     </div>
                   </td>
                 </tr>

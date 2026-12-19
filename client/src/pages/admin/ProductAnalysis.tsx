@@ -184,16 +184,16 @@ const ProductAnalysis: React.FC = () => {
       csv += "\n";
     }
     if (stats.lowStockVariants?.length) {
-      csv += "LOW STOCK PRODUCTS\nProduct,Variant,Units in Stock\n";
+      csv += "LOW STOCK PRODUCTS\nProduct,Variant,Packaged Stock\n";
       stats.lowStockVariants.forEach((item) => {
-        csv += `${item.product ?? "N/A"},${item.variant ?? "N/A"},${item.unitsInStock ?? 0}\n`;
+        csv += `${item.product ?? "N/A"},${item.variant ?? "N/A"},${item.packagedStock ?? 0}\n`;
       });
       csv += "\n";
     }
     if (stats.overstockVariants?.length) {
-      csv += "OVERSTOCK PRODUCTS\nProduct,Variant,Units in Stock\n";
+      csv += "OVERSTOCK PRODUCTS\nProduct,Variant,Packaged Stock\n";
       stats.overstockVariants.forEach((item) => {
-        csv += `${item.product ?? "N/A"},${item.variant ?? "N/A"},${item.unitsInStock ?? 0}\n`;
+        csv += `${item.product ?? "N/A"},${item.variant ?? "N/A"},${item.packagedStock ?? 0}\n`;
       });
       csv += "\n";
     }
@@ -364,7 +364,7 @@ const ProductAnalysis: React.FC = () => {
                     {item.image && <img src={item.image} alt={`${item.product} ${item.variant}`} className="w-8 h-8 rounded object-cover" />}
                     <span className="text-medium font-bold text-blue-700">{idx + 1}. {item.product} ({item.variant})</span>
                   </div>
-                  <span className="text-md font-bold text-blue-700">{item.unitsInStock}</span>
+                  <span className="text-md font-bold text-blue-700">{item.packagedStock}</span>
                 </li>
               ))}
             </ul>
@@ -377,13 +377,13 @@ const ProductAnalysis: React.FC = () => {
           {loading ? (
             <p className="text-gray-500">Loading...</p>
           ) : stats?.overstockVariants?.length ? (() => {
-            // Group by product name, summing unitsInStock across all variants
+            // Group by product name, summing packagedStock across all variants
             const productMap = stats.overstockVariants.reduce<Record<string, { total: number; image: string | null | undefined }>>(
               (acc, item) => {
                 if (!acc[item.product]) {
                   acc[item.product] = { total: 0, image: item.image };
                 }
-                acc[item.product].total += item.unitsInStock;
+                acc[item.product].total += item.packagedStock;
                 return acc;
               },
               {}

@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 
 process.env.APP_ENV = 'testing';
 process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
+
+const { db } = require('../firebase/firebase-config');
 process.env.WAREHOUSE_VARIANTS = JSON.stringify({
   ghee100: { productId: 'ghee', variantId: '100' },
   ghee250: { productId: 'ghee', variantId: '250' },
@@ -11,8 +13,6 @@ process.env.WAREHOUSE_VARIANTS = JSON.stringify({
   mustardOil2L: { productId: 'oil', variantId: '2L' },
   mustardOil3L: { productId: 'oil', variantId: '3L' },
 });
-
-const { db } = require('../firebase/firebase-config');
 const records = new Map();
 let sequence = 0;
 let tail = Promise.resolve();
@@ -63,7 +63,7 @@ const { getComboAvailability } = require('../services/checkoutStockService');
 
 function variant(productId, variantId, quantity) {
   records.set(`products/${productId}/variants/${variantId}`, {
-    units_in_stock: quantity, inStock: quantity > 0, price: 100,
+    inStock: quantity > 0, price: 100,
   });
 }
 
@@ -75,8 +75,11 @@ beforeEach(() => {
   variant('tea', 'regular', 4);
   records.set('stockBalances/mustardOil1L', { quantity: 10 });
   records.set('stockBalances/ghee250', { quantity: 3 });
+  records.set('stockBalances/variant__tea__regular', {
+    kind: 'packaged_variant', productId: 'tea', variantId: 'regular', unit: 'units', quantity: 4,
+  });
   records.set('combos/mixed', {
-    status: 'active', name: 'Mixed combo', units_in_stock: 99,
+    status: 'active', name: 'Mixed combo',
     items: [
       { productId: 'ghee', variantId: '250', quantity: 1 },
       { productId: 'oil', variantId: '2L', quantity: 1 },
@@ -134,13 +137,17 @@ test('combo and standalone sales aggregate stock and restore the original quanti
   assert.equal(records.get(`orders/${orderId}`).orderNumber, order.data.orderNumber);
   assert.equal(records.get(`orderNumbers/${order.data.orderNumber}`).orderId, orderId);
   const deduction = records.get(`orders/${orderId}`).stockDeduction;
-  assert.deepEqual(deduction.warehouse, { ghee250: 1, mustardOil1L: 8 });
+  assert.deepEqual(deduction.warehouse, { ghee250: 1, mustardOil1L: 8, variant__tea__regular: 2 });
   assert.equal(records.get('stockBalances/mustardOil1L').quantity, 2);
   assert.equal(records.get('stockBalances/ghee250').quantity, 2);
-  assert.equal(records.get('products/oil/variants/2L').units_in_stock, 1);
-  assert.equal(records.get('products/oil/variants/3L').units_in_stock, 0);
-  assert.equal(records.get('products/tea/variants/regular').units_in_stock, 2);
-  assert.equal(records.get(`stockMovements/sale-${orderId}`).changes.length, 2);
+  assert.equal(records.get('stockBalances/variant__tea__regular').quantity, 2);
+  assert.equal(records.get('products/oil/variants/2L').units_in_stock, undefined);
+  assert.equal(records.get('products/oil/variants/3L').units_in_stock, undefined);
+  assert.equal(records.get('products/tea/variants/regular').units_in_stock, undefined);
+  assert.equal(records.get('products/oil/variants/2L').inStock, true);
+  assert.equal(records.get('products/oil/variants/3L').inStock, false);
+  assert.equal(records.get('products/tea/variants/regular').inStock, true);
+  assert.equal(records.get(`stockMovements/sale-${orderId}`).changes.length, 3);
 
   records.delete('combos/mixed');
   const cancellations = await Promise.all([
@@ -149,9 +156,14 @@ test('combo and standalone sales aggregate stock and restore the original quanti
   assert.deepEqual(cancellations.map(result => result.code), [200, 200]);
   assert.equal(records.get('stockBalances/mustardOil1L').quantity, 10);
   assert.equal(records.get('stockBalances/ghee250').quantity, 3);
-  assert.equal(records.get('products/oil/variants/3L').units_in_stock, 3);
-  assert.equal(records.get('products/tea/variants/regular').units_in_stock, 4);
-  assert.equal(records.get(`stockMovements/saleReversal-${orderId}`).changes.length, 2);
+  assert.equal(records.get('stockBalances/variant__tea__regular').quantity, 4);
+  assert.equal(records.get('products/oil/variants/3L').inStock, true);
+  assert.equal(records.get(`stockMovements/saleReversal-${orderId}`).changes.length, 3);
+  records.set('stockBalances/ghee250', { quantity: 0 });
+  assert.deepEqual(
+    await getComboAvailability([{ status: 'active', items: [{ productId: 'ghee', variantId: '250', quantity: 1 }, { productId: 'tea', variantId: 'regular', quantity: 1 }] }]),
+    [0],
+  );
 });
 
 test('an oversize mixed cart writes nothing and competing purchases share the same balance', async () => {
@@ -182,13 +194,14 @@ test('an admin return restores every line once, including ordinary variants', as
   });
   assert.equal(order.code, 201);
   const { orderId } = order.data;
-  assert.equal(records.get('products/tea/variants/regular').units_in_stock, 3);
+  assert.equal(records.get('stockBalances/variant__tea__regular').quantity, 3);
+  assert.equal(records.get('products/tea/variants/regular').units_in_stock, undefined);
   for (let retry = 0; retry < 2; retry++) {
     const result = await request(adminUpdateOrderStatus, { status: 'Returned' }, { orderId });
     assert.equal(result.code, 200);
   }
   assert.equal(records.get('stockBalances/mustardOil1L').quantity, 10);
-  assert.equal(records.get('products/tea/variants/regular').units_in_stock, 4);
+  assert.equal(records.get('stockBalances/variant__tea__regular').quantity, 4);
 });
 
 test('direct order creation requires a complete account before stock changes', async () => {

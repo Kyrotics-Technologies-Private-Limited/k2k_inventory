@@ -33,8 +33,17 @@ export function requiresShadowfaxForwardUpdates(order: Shipment): boolean {
       !order.tracking_number && !order.logistics?.awb_number);
 }
 
-export function canManuallySetStatus(order: Shipment & { status?: OrderStatus }, status: OrderStatus): boolean {
-  if (status === "processing" && order.status && !["placed", "processing"].includes(order.status)) return false;
+export function canManuallySetStatus(order: Shipment & Partial<Order>, status: OrderStatus): boolean {
+  const orderStage = String(order.status || "").toLowerCase();
+  if (order.orderSource === "admin_assisted") {
+    const deducted = order.stockDeductionStatus === "deducted" && String(order.payment_status || "").toLowerCase() === "paid";
+    if (!deducted) {
+      return status === "cancelled" && ["awaiting payment", "payment review"].includes(orderStage);
+    }
+  } else if (["awaiting payment", "payment review"].includes(orderStage)) {
+    return status === "cancelled";
+  }
+  if (status === "processing" && orderStage && !["placed", "processing"].includes(orderStage)) return false;
   if (CARRIER_STAGES.includes(status) && requiresShadowfaxForwardUpdates(order)) return false;
   if (!isShadowfaxManaged(order)) return true;
   const carrierStatus = String(order.logistics?.status || '').toLowerCase();
@@ -112,19 +121,22 @@ export function orderProgress(order: Order) {
     managed ? verifiedCarrierDate(order, "outForDeliveryDate") : milestoneDate(order.outForDeliveryDate),
     managed ? verifiedCarrierDate(order, "deliveredDate") : milestoneDate(order.deliveredDate) || milestoneDate(order.delivered_at),
   ];
+  const unpaidAssisted =
+    ["awaiting payment", "payment review"].includes(stage) ||
+    (order.orderSource === "admin_assisted" && order.stockDeductionStatus !== "deducted" && stage !== "cancelled");
   const statusIndex = ["placed", "processing", "shipped", "out for delivery", "delivered"].indexOf(stage);
-  let reached = Math.max(0, statusIndex);
+  let reached = unpaidAssisted ? -1 : Math.max(0, statusIndex);
   // Legacy orders could be marked Shipped when only the AWB was booked.
   // Explicit pre-pickup evidence cannot represent a physical handover.
-  if (managed && stage === "shipped" && !dates[2] &&
+  if (!unpaidAssisted && managed && stage === "shipped" && !dates[2] &&
       ["new", "assigned_for_pickup", "assigned_for_seller_pickup"].includes(code)) reached = 1;
   if (!managed && ["returning", "return requested"].includes(stage)) reached = Math.max(reached, 2);
   for (let i = 1; i < dates.length; i++) {
-    if (dates[i] && !(exception && i === 4)) reached = Math.max(reached, i);
+    if (!unpaidAssisted && dates[i] && !(exception && i === 4)) reached = Math.max(reached, i);
   }
   if (exception) reached = Math.min(reached, 3);
   return {
-    managed, exception, percent: reached * 25,
+    managed, exception, percent: Math.max(0, reached * 25),
     steps: PROGRESS_LABELS.map((label, index) => ({
       label,
       reached: index <= reached,

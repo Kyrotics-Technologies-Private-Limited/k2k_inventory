@@ -35,7 +35,7 @@ function Test-ProjectIsolation {
     }
 }
 
-function Run-Checks {
+function Invoke-PreflightChecks {
     Write-Host "[STEP 1/5] Checking CLI tools and authentication..." -ForegroundColor Yellow
     if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
         Write-Error "gcloud CLI is not installed or not in PATH."
@@ -62,7 +62,7 @@ function Run-Checks {
     Write-Host "[OK] Billing is active." -ForegroundColor Green
 
     Write-Host "[STEP 3/5] Verifying required GCP APIs are enabled..." -ForegroundColor Yellow
-    $requiredApis = @("run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "firestore.googleapis.com")
+    $requiredApis = @("run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "firestore.googleapis.com", "secretmanager.googleapis.com")
     foreach ($api in $requiredApis) {
         $enabled = gcloud services list --project=$EXPECTED_PROJECT --enabled --filter="name:$api" --format="value(name)"
         if (-not $enabled) {
@@ -70,7 +70,7 @@ function Run-Checks {
             exit 1
         }
     }
-    Write-Host "[OK] Cloud Run, Cloud Build, Artifact Registry, and Firestore APIs are enabled." -ForegroundColor Green
+    Write-Host "[OK] Cloud Run, Cloud Build, Artifact Registry, Firestore, and Secret Manager APIs are enabled." -ForegroundColor Green
 
     Write-Host "[STEP 4/5] Verifying runtime service account..." -ForegroundColor Yellow
     $sa = gcloud iam service-accounts describe $SERVICE_ACCOUNT --project=$EXPECTED_PROJECT --format="value(email)" 2>$null
@@ -80,15 +80,30 @@ function Run-Checks {
     }
     Write-Host "[OK] Runtime service account verified: $SERVICE_ACCOUNT" -ForegroundColor Green
 
-    Write-Host "[STEP 5/5] Running automated backend security test suite..." -ForegroundColor Yellow
+    $requiredSecrets = @("membership-coupon-encryption-key", "assisted-internal-secret")
+    foreach ($sec in $requiredSecrets) {
+        $secState = (& gcloud secrets versions describe 1 "--secret=$sec" "--project=$EXPECTED_PROJECT" '--format=value(state)' 2>$null)
+        if ($LASTEXITCODE -ne 0 -or "$secState".Trim() -cne "ENABLED") {
+            Write-Error "Required Secret Manager secret '$sec' (version 1) is missing or not ENABLED in $EXPECTED_PROJECT."
+            exit 1
+        }
+    }
+    Write-Host "[OK] Required testing Secret Manager secrets are ENABLED." -ForegroundColor Green
+
+    Write-Host "[STEP 5/5] Validating testing Cloud Run env and running backend test suite..." -ForegroundColor Yellow
     Push-Location $ScriptDir
     try {
+        $null = node ./scripts/cloudRunEnv.js testing
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Cloud Run testing environment validation failed (check WAREHOUSE_VARIANTS)."
+            exit 1
+        }
         npm test
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Backend test suite failed with exit code $LASTEXITCODE."
             exit 1
         }
-        Write-Host "[OK] All security unit and integration tests passed." -ForegroundColor Green
+        Write-Host "[OK] Cloud Run environment config and all backend tests passed." -ForegroundColor Green
     }
     finally {
         Pop-Location
@@ -98,8 +113,8 @@ function Run-Checks {
     Write-Host ">>> ALL PRE-DEPLOYMENT CHECKS PASSED SUCCESSFULLY." -ForegroundColor Green
 }
 
-function Run-Deploy {
-    Run-Checks
+function Invoke-Deploy {
+    Invoke-PreflightChecks
 
     Write-Host ""
     Write-Host "========================================================" -ForegroundColor Cyan
@@ -108,7 +123,14 @@ function Run-Deploy {
     Write-Host ""
 
     Push-Location $ScriptDir
+    $flagsFile = [IO.Path]::GetTempFileName()
     try {
+        $runtimeEnv = node ./scripts/cloudRunEnv.js testing | Out-String
+        if ($LASTEXITCODE -ne 0 -or -not $runtimeEnv) {
+            Write-Error "Failed to generate testing Cloud Run environment flags."
+            exit 1
+        }
+        [IO.File]::WriteAllText($flagsFile, $runtimeEnv)
         gcloud run deploy $SERVICE_NAME `
             --source=. `
             --region=$REGION `
@@ -121,7 +143,8 @@ function Run-Deploy {
             --cpu=1 `
             --cpu-boost `
             --cpu-throttling `
-            --update-env-vars="NODE_ENV=production,APP_ENV=testing,FIREBASE_PROJECT_ID=$EXPECTED_PROJECT,FIREBASE_STORAGE_BUCKET=$EXPECTED_PROJECT.firebasestorage.app,FRONTEND_URL=https://univillage-inventory-testing.web.app" `
+            "--flags-file=$flagsFile" `
+            "--update-secrets=MEMBERSHIP_COUPON_ENCRYPTION_KEY=membership-coupon-encryption-key:1,ASSISTED_INTERNAL_SECRET=assisted-internal-secret:1" `
             --quiet
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Cloud Run deployment failed with exit code $LASTEXITCODE."
@@ -129,6 +152,7 @@ function Run-Deploy {
         }
     }
     finally {
+        if (Test-Path -LiteralPath $flagsFile) { Remove-Item -LiteralPath $flagsFile -Force }
         Pop-Location
     }
 
@@ -153,7 +177,7 @@ function Run-Deploy {
     }
 }
 
-function Run-Status {
+function Get-ServiceStatus {
     Write-Host "Retrieving Cloud Run status for $SERVICE_NAME in $EXPECTED_PROJECT..." -ForegroundColor Yellow
     $checkService = gcloud run services describe $SERVICE_NAME --region=$REGION --project=$EXPECTED_PROJECT 2>&1 | Out-String
     if ($checkService -match "Cannot find service" -or $LASTEXITCODE -ne 0) {
@@ -182,9 +206,9 @@ function Run-Status {
 
 $normalizedAction = $Action.ToLower().TrimStart('-')
 switch ($normalizedAction) {
-    "check"  { Run-Checks }
-    "deploy" { Run-Deploy }
-    "status" { Run-Status }
+    "check"  { Invoke-PreflightChecks }
+    "deploy" { Invoke-Deploy }
+    "status" { Get-ServiceStatus }
     default  {
         Write-Host "Usage: deploy.inventory.backend.testing.ps1 [-Action <check|deploy|status>]"
         Write-Host "Supported action aliases: --check, -check, check, --deploy, -deploy, deploy, --status, -status, status"

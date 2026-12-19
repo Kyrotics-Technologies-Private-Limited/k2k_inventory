@@ -27,8 +27,6 @@ const AddVariantForm: React.FC<AddVariantFormProps> = ({
     memberPrice: "",
     memberDiscount: "",
     gstPercentage: "18",
-    inStock: true,
-    units_in_stock: "",
   });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -49,7 +47,7 @@ const AddVariantForm: React.FC<AddVariantFormProps> = ({
         [name]:
           type === "checkbox"
             ? checked
-            : ["price", "originalPrice", "discount", "memberPrice", "memberDiscount", "units_in_stock", "gstPercentage"].includes(name)
+            : ["price", "originalPrice", "discount", "memberPrice", "memberDiscount", "gstPercentage"].includes(name)
               ? value === ""
                 ? ""
                 : value
@@ -122,9 +120,7 @@ const AddVariantForm: React.FC<AddVariantFormProps> = ({
         memberPrice: Number(formData.memberPrice) || 0,
         memberDiscount: Number(formData.memberDiscount) || 0,
         gstPercentage: Number(formData.gstPercentage) ?? 0,
-        inStock: formData.inStock,
-        units_in_stock: Number(formData.units_in_stock),
-      });
+      } as Omit<Variant, "id">);
 
       onSuccess(newVariant);
       setFormData({
@@ -137,8 +133,6 @@ const AddVariantForm: React.FC<AddVariantFormProps> = ({
         memberPrice: "",
         memberDiscount: "",
         gstPercentage: "18",
-        inStock: true,
-        units_in_stock: "",
       });
     } catch (err) {
       setError("Failed to add variant. Please try again.");
@@ -317,34 +311,10 @@ const AddVariantForm: React.FC<AddVariantFormProps> = ({
             </div>
           </div>
 
-          {/* Units in Stock & Stock Status */}
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Units in Stock</label>
-              <input
-                type="number"
-                name="units_in_stock"
-                value={formData.units_in_stock}
-                onChange={handleInputChange}
-                min="0"
-                placeholder="e.g. 50"
-                className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 text-sm"
-                required
-              />
-            </div>
-            <div className="flex items-center pt-6">
-              <input
-                name="inStock"
-                id="inStockAdd"
-                type="checkbox"
-                checked={formData.inStock}
-                onChange={handleInputChange}
-                className="h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded cursor-pointer"
-              />
-              <label htmlFor="inStockAdd" className="ml-2 block text-sm text-gray-700 cursor-pointer font-medium">
-                In Stock
-              </label>
-            </div>
+          {/* Stock managed in Stock Management */}
+          <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-900">
+            Packaged stock for this variant starts at <strong>0</strong> and is managed from{" "}
+            <strong>Stock Management</strong>.
           </div>
         </div>
 

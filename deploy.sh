@@ -45,12 +45,15 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "backend" ]; then
         exit 1
     fi
     cd "$SCRIPT_DIR/server"
+    flags_file=$(mktemp)
+    trap 'rm -f -- "$flags_file"' RETURN
+    node ./scripts/cloudRunEnv.js production --frontend-url "$FRONTEND_URL" > "$flags_file"
     gcloud run deploy "$BACKEND_SERVICE" \
         --source . \
         --region "$REGION" \
         --project "$PROJECT_ID" \
         --clear-base-image \
-        --update-env-vars "NODE_ENV=production,APP_ENV=production,FIREBASE_PROJECT_ID=$PROJECT_ID,FIREBASE_STORAGE_BUCKET=$PROJECT_ID.firebasestorage.app,FRONTEND_URL=$FRONTEND_URL" \
+        --flags-file="$flags_file" \
         --update-secrets "MEMBERSHIP_COUPON_ENCRYPTION_KEY=$COUPON_SECRET:1" \
         --quiet
 

@@ -25,6 +25,8 @@ spec:
           value: univillage-testing-a640c.firebasestorage.app
         - name: FRONTEND_URL
           value: https://univillage-inventory-testing.web.app
+        - name: WAREHOUSE_VARIANTS
+          value: '{"ghee100":{"productId":"gQrDjBHALohaVZxTRLor","variantId":"SWIOxl6oZdGq4wrybtyd"},"ghee250":{"productId":"gQrDjBHALohaVZxTRLor","variantId":"qCbUBT7mBAmKMDMBkRYl"},"ghee500":{"productId":"gQrDjBHALohaVZxTRLor","variantId":"1bcVqOrxQTue2chjNWkO"},"mustardOil1L":{"productId":"tntjKqnxzoHaK3EwsHlh","variantId":"p43bWnGLy0f52njkkRCz"},"mustardOil2L":{"productId":"tntjKqnxzoHaK3EwsHlh","variantId":"EQh7swufnDUljchjFgrN"},"mustardOil3L":{"productId":"tntjKqnxzoHaK3EwsHlh","variantId":"DraYJon3E1O3e0odvZnM"}}'
         resources:
           limits:
             cpu: '1'

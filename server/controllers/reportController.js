@@ -139,6 +139,7 @@ exports.getInvoiceReports = async (req, res) => {
       'shipping_fee', 'discount', 'orderNumber', 'invoiceNumber',
       'invoiceDate', 'deliveredDate', 'createdAt', 'kp_discount_percentage',
       'total_amount', 'gstIncludingSubtotal', 'invoiceUrl',
+      'orderChannel', 'distributorId', 'distributorSnapshot', 'customerName',
     ];
     if (typeof query.select === 'function') {
       query = query.select(...reportFields);
@@ -159,7 +160,7 @@ exports.getInvoiceReports = async (req, res) => {
       const data = doc.data();
 
       // ── Customer name ──────────────────────────────────────────────────
-      let customerName = 'Unknown Customer';
+      let customerName = data.distributorSnapshot?.name || data.customerName || 'Unknown Customer';
       if (data.userId) {
         try {
           const userDoc = await users.get(data.userId);
@@ -260,6 +261,8 @@ exports.getInvoiceReports = async (req, res) => {
         allInvoiceRows.push({
           orderId: doc.id,
           orderNumber: data.orderNumber || doc.id,
+          orderChannel: data.orderChannel || 'online',
+          buyerGstin: data.distributorSnapshot?.gstin || data.address?.gstin || '',
           customerName,
           invoiceNumber: data.invoiceNumber || `K2K-${doc.id.slice(-6)}`,
           invoiceDate:

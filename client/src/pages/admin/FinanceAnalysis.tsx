@@ -22,7 +22,7 @@ interface Variant {
   productId: string;
   weight: string;
   price: number;
-  units_in_stock: number;
+  packagedStock: number;
   warehouseStock?: { bottles: number };
 }
 
@@ -129,9 +129,9 @@ const FinanceAnalysis: React.FC = () => {
       try {
         const vars = await variantApi.getVariants();
 
-        // Inventory value from variants
+        // Inventory value from packaged stock
         const invValue = vars.reduce((t: number, v: Variant) =>
-          v.warehouseStock && v.warehouseStock.bottles > 1 ? t : t + v.price * v.units_in_stock, 0);
+          v.warehouseStock && v.warehouseStock.bottles > 1 ? t : t + v.price * (v.packagedStock ?? 0), 0);
         setTotalInventoryValue(invValue);
 
       } catch (err) {

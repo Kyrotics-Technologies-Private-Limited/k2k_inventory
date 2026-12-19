@@ -10,6 +10,7 @@ const requireAdmin = require('../middleware/requireAdmin');
 router.use([firebaseAuth, requireAdmin]);
 
 router.use('/vendors', require('./vendorRoutes'));
+router.use('/distributors', require('./distributorRoutes'));
 router.use('/procurements', require('./procurementRoutes'));
 router.use('/stock', require('./stockRoutes'));
 
@@ -23,6 +24,8 @@ router.get('/combos/:comboId/stock-history', adminController.getComboStockHistor
 
 // GET /api/admin/customers/:customerId - Get customer details with order history
 router.get('/customers/:customerId', adminController.getCustomerWithOrders);
+router.get('/customers/:customerId/addresses', adminController.getCustomerAddresses);
+router.post('/customers/:customerId/addresses', adminController.createCustomerAddress);
 
 // Traceability integrity (Inventory ↔ productCategory roots)
 router.get('/traceability/issue-types', traceabilityAdminController.traceabilityIssueTypes);

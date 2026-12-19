@@ -6,11 +6,21 @@ import { printPdf } from '../../utils/printPdf';
 // import { getAuth } from 'firebase/auth';
 import type {
   Order,
- 
   TrackingInfo,
   CreateOrderPayload,
-  
-  UpdateOrderStatusPayload
+  CreateOfflineOrderPayload,
+  CreateOfflineOrderResponse,
+  RecordOfflinePaymentPayload,
+  RecordOfflinePaymentResponse,
+  UpdateOrderStatusPayload,
+  AssistedCatalogResponse,
+  CustomerAddressesResponse,
+  CustomerAddress,
+  AssistedQuoteItemInput,
+  AssistedQuoteResponse,
+  AssistedSpecialDiscount,
+  CreateAssistedOrderPayload,
+  AssistedOrderSummary,
 } from '../../types/order';
 
 
@@ -22,8 +32,8 @@ import type {
 //   return await user.getIdToken();
 // };
 
-export const canDownloadInvoice = (status?: string) =>
-  ["processing", "shipped", "out for delivery", "delivered"].includes(status?.toLowerCase() || "");
+import { canDownloadInvoice } from '../../utils/assistedOrder';
+export { canDownloadInvoice };
 
 async function fetchInvoicePdf(orderId: string): Promise<Blob> {
   const response = await api.get(`/orders/${orderId}/invoice?download=true`, { responseType: "blob" });
@@ -52,6 +62,111 @@ export const orderApi = {
     const response = await api.post(`/orders/create`, payload, {
       //headers: { Authorization: `Bearer ${token}` }
     });
+    return response.data;
+  },
+
+  createOfflineOrder: async (payload: CreateOfflineOrderPayload): Promise<CreateOfflineOrderResponse> => {
+    const response = await api.post(`/orders/admin/offline`, payload);
+    return response.data;
+  },
+
+  recordOfflinePayment: async (
+    orderId: string,
+    payload: RecordOfflinePaymentPayload,
+  ): Promise<RecordOfflinePaymentResponse> => {
+    const response = await api.post(`/orders/admin/offline/${encodeURIComponent(orderId)}/payments`, payload);
+    return response.data;
+  },
+
+  getAssistedCatalog: async (): Promise<AssistedCatalogResponse> => {
+    const response = await api.get(`/orders/admin/assisted/catalog`, { skipRemoteFallback: true } as any);
+    return response.data;
+  },
+
+  checkAssistedServiceability: async (
+    pincode: string,
+  ): Promise<{ pincode: string; serviceable: boolean; services: string[] }> => {
+    const response = await api.get(`/orders/admin/assisted/serviceability`, {
+      params: { pincode },
+      skipRemoteFallback: true,
+    } as any);
+    return response.data;
+  },
+
+  quoteAssistedOrder: async (payload: {
+    customerId: string;
+    addressId?: string | null;
+    address?: Omit<CustomerAddress, "id">;
+    items: AssistedQuoteItemInput[];
+    specialDiscount?: AssistedSpecialDiscount;
+  }): Promise<AssistedQuoteResponse> => {
+    const response = await api.post(`/orders/admin/assisted/quote`, payload, { skipRemoteFallback: true } as any);
+    return response.data;
+  },
+
+  createAssistedOrder: async (payload: CreateAssistedOrderPayload): Promise<AssistedOrderSummary> => {
+    const response = await api.post(`/orders/admin/assisted`, payload, {
+      timeout: 30000,
+      skipRemoteFallback: true,
+    } as any);
+    return response.data;
+  },
+
+  getAssistedOrderById: async (orderId: string): Promise<AssistedOrderSummary> => {
+    const response = await api.get(`/orders/admin/assisted/${encodeURIComponent(orderId)}`, {
+      skipRemoteFallback: true,
+    } as any);
+    return response.data;
+  },
+
+  retryAssistedPaymentLink: async (
+    orderId: string,
+    options?: { regenerateIfTerminal?: boolean; expiresInSeconds?: number },
+  ): Promise<AssistedOrderSummary> => {
+    const response = await api.post(
+      `/orders/admin/assisted/${encodeURIComponent(orderId)}/payment-link`,
+      options || {},
+      { timeout: 30000, skipRemoteFallback: true } as any
+    );
+    return response.data;
+  },
+
+  sendAssistedPaymentLinkSms: async (
+    orderId: string,
+  ): Promise<{ sent: boolean; orderId: string; providerLinkId: string; phone?: string | null; order?: AssistedOrderSummary }> => {
+    const response = await api.post(
+      `/orders/admin/assisted/${encodeURIComponent(orderId)}/notify-sms`,
+      {},
+      { skipRemoteFallback: true } as any
+    );
+    return response.data;
+  },
+
+  checkAssistedPaymentStatus: async (
+    orderId: string,
+  ): Promise<{ syncResult: { synced: boolean; status: string; code?: string | null; linkState?: string; paymentId?: string | null }; order: AssistedOrderSummary }> => {
+    const response = await api.post(
+      `/orders/admin/assisted/${encodeURIComponent(orderId)}/check-payment`,
+      {},
+      { timeout: 30000, skipRemoteFallback: true } as any
+    );
+    return response.data;
+  },
+
+  getAssistedCustomerAddresses: async (customerId: string): Promise<CustomerAddressesResponse> => {
+    const response = await api.get(`/admin/customers/${encodeURIComponent(customerId)}/addresses`, {
+      skipRemoteFallback: true,
+    } as any);
+    return response.data;
+  },
+
+  createAssistedCustomerAddress: async (
+    customerId: string,
+    payload: Omit<CustomerAddress, "id">,
+  ): Promise<CustomerAddress> => {
+    const response = await api.post(`/admin/customers/${encodeURIComponent(customerId)}/addresses`, payload, {
+      skipRemoteFallback: true,
+    } as any);
     return response.data;
   },
 

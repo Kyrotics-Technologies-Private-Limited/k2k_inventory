@@ -29,7 +29,13 @@ const VendorProfile = lazy(() => import("./pages/admin/AdminVendors").then(m => 
 const VendorEditor = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.VendorEditor })));
 const VendorReceiptEditor = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.VendorReceiptEditor })));
 const ProcurementDirectory = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.ProcurementDirectory })));
+const ProcurementDetails = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.ProcurementDetails })));
 const ProcurementEditor = lazy(() => import("./pages/admin/AdminVendors").then(m => ({ default: m.ProcurementEditor })));
+const DistributorDirectory = lazy(() => import("./pages/admin/AdminDistributors").then(m => ({ default: m.DistributorDirectory })));
+const DistributorProfile = lazy(() => import("./pages/admin/AdminDistributors").then(m => ({ default: m.DistributorProfile })));
+const DistributorEditor = lazy(() => import("./pages/admin/AdminDistributors").then(m => ({ default: m.DistributorEditor })));
+const CreateOfflineOrder = lazy(() => import("./pages/admin/CreateOfflineOrder"));
+const CreateAssistedOrder = lazy(() => import("./pages/admin/CreateAssistedOrder"));
 
 function App() {
   return (
@@ -141,13 +147,32 @@ function App() {
           {/* Procurements */}
           <Route path="procurements" element={<ProcurementDirectory />} />
           <Route path="procurements/new" element={<ProcurementEditor />} />
+          <Route path="procurements/:procurementId" element={<ProcurementDetails />} />
           <Route path="stock-management" element={<StockManagement />} />
+
+          {/* Distributors */}
+          <Route path="distributors" element={<DistributorDirectory />} />
+          <Route path="distributors/new" element={<DistributorEditor />} />
+          <Route path="distributors/:distributorId" element={<DistributorProfile />} />
+          <Route path="distributors/:distributorId/edit" element={<DistributorEditor />} />
 
           {/* Orders */}
           <Route
             path="orders"
             element={
               <AdminOrders />
+            }
+          />
+          <Route
+            path="orders/new-offline"
+            element={
+              <CreateOfflineOrder />
+            }
+          />
+          <Route
+            path="orders/new-assisted"
+            element={
+              <CreateAssistedOrder />
             }
           />
           <Route

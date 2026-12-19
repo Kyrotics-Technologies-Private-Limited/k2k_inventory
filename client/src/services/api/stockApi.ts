@@ -5,7 +5,7 @@ export type StockItem =
   | "gheeBulk" | "ghee100" | "ghee250" | "ghee500"
   | "mustardSeed" | "mustardOilBulk" | "mustardOil1L" | "mustardOilCake";
 export type BottleItem = Extract<StockItem, "ghee100" | "ghee250" | "ghee500" | "mustardOil1L">;
-export type StockUnit = "g" | "mL" | "bottles";
+export type StockUnit = "g" | "mL" | "bottles" | "units";
 
 export interface StockBalance {
   item: StockItem;
@@ -14,7 +14,9 @@ export interface StockBalance {
   gramsPerLitre?: number;
 }
 
-interface StockChange extends Omit<StockBalance, "quantity"> {
+interface StockChange {
+  item: string;
+  unit: StockUnit;
   delta: number;
   before: number;
   after: number;
@@ -33,6 +35,10 @@ export interface StockMovement {
     seedGrams?: number;
     oilGrams?: number;
     cakeGrams?: number;
+    saleDate?: string;
+    pricePerKg?: number;
+    totalPrice?: number;
+    notes?: string;
     receivedKg?: number;
     conversion?: StockConversion & { millilitres: number };
     reason?: string;
@@ -56,10 +62,50 @@ export async function getStockBalances(signal: AbortSignal) {
   return data.balances;
 }
 
-export async function getStockMovements(signal: AbortSignal, after?: string, productionDate?: string) {
+export async function getStockMovements(
+  signal: AbortSignal,
+  options?: {
+    after?: string;
+    productionDate?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+    pipeline?: "ghee" | "mustard-oil";
+  },
+) {
   const { data } = await api.get<MovementPage>(`${endpoint}/movements`, {
     signal,
-    params: { after, productionDate },
+    params: {
+      after: options?.after || undefined,
+      productionDate: options?.productionDate || undefined,
+      startDate: options?.startDate || undefined,
+      endDate: options?.endDate || undefined,
+      limit: options?.limit,
+      pipeline: options?.pipeline,
+    },
+  });
+  return data;
+}
+
+export async function getOilCakeSales(
+  signal: AbortSignal,
+  options?: {
+    after?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+    all?: boolean;
+  },
+) {
+  const { data } = await api.get<{ sales: StockMovement[]; nextCursor: string | null }>(`${endpoint}/oil-cake-sales`, {
+    signal,
+    params: {
+      after: options?.after || undefined,
+      startDate: options?.startDate || undefined,
+      endDate: options?.endDate || undefined,
+      limit: options?.limit,
+      all: options?.all ? "true" : undefined,
+    },
   });
   return data;
 }
@@ -79,6 +125,21 @@ export async function postOilProduction(lot: {
 }) {
   const { data } = await api.post<{ replayed: boolean }>(`${endpoint}/movements`, {
     type: "production", ...lot,
+  });
+  return data;
+}
+
+export async function postOilCakeSale(sale: {
+  operationId: string;
+  saleDate: string;
+  cakeGrams: number;
+  pricePerKg: number;
+  totalPrice: number;
+  notes?: string;
+}) {
+  const { data } = await api.post<{ replayed: boolean }>(`${endpoint}/movements`, {
+    type: "oilCakeSale",
+    ...sale,
   });
   return data;
 }

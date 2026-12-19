@@ -6,6 +6,8 @@ import { canManuallySetStatus, isShadowfaxManaged } from "../../utils/orderProgr
 import { awbOf } from "../../utils/shipment";
 
 const colors: Record<Order["status"], string> = {
+  "awaiting payment": "bg-amber-100 text-amber-800",
+  "payment review": "bg-rose-100 text-rose-800",
   placed: "bg-gray-100 text-gray-800",
   processing: "bg-purple-100 text-purple-800",
   shipped: "bg-indigo-100 text-indigo-800",

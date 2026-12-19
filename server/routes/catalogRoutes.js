@@ -11,7 +11,13 @@ router.get('/combo-availability', async (req, res) => {
   const { docs } = await db.collection('combos').select('items', 'status').get();
   const active = docs.filter(doc => (doc.data().status ?? 'active') === 'active');
   const counts = await getComboAvailability(active.map(doc => doc.data()));
-  res.json({ availability: active.map((doc, index) => ({ id: doc.id, units: counts[index] })) });
+  res.json({
+    availability: active.map((doc, index) => ({
+      id: doc.id,
+      units: counts[index],
+      inStock: counts[index] > 0,
+    })),
+  });
 });
 router.post('/manifest/rebuild', [firebaseAuth, requireAdmin], catalogController.rebuildManifest);
 

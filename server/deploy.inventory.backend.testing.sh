@@ -66,6 +66,7 @@ run_checks() {
     "cloudbuild.googleapis.com"
     "artifactregistry.googleapis.com"
     "firestore.googleapis.com"
+    "secretmanager.googleapis.com"
   )
   for api in "${required_apis[@]}"; do
     if ! gcloud services list --project="${EXPECTED_PROJECT}" --enabled --filter="name:${api}" --format="value(name)" | grep -q "${api}"; then
@@ -73,7 +74,7 @@ run_checks() {
       exit 1
     fi
   done
-  echo "[OK] Cloud Run, Cloud Build, Artifact Registry, and Firestore APIs are enabled."
+  echo "[OK] Cloud Run, Cloud Build, Artifact Registry, Firestore, and Secret Manager APIs are enabled."
 
   echo "[STEP 4/5] Verifying runtime service account..."
   if ! gcloud iam service-accounts describe "${SERVICE_ACCOUNT}" --project="${EXPECTED_PROJECT}" &>/dev/null; then
@@ -82,10 +83,22 @@ run_checks() {
   fi
   echo "[OK] Runtime service account verified: ${SERVICE_ACCOUNT}"
 
-  echo "[STEP 5/5] Running automated backend security test suite..."
+  local required_secrets=("membership-coupon-encryption-key" "assisted-internal-secret")
+  for sec in "${required_secrets[@]}"; do
+    local sec_state
+    sec_state=$(gcloud secrets versions describe 1 --secret="${sec}" --project="${EXPECTED_PROJECT}" --format="value(state)" 2>/dev/null || echo "")
+    if [[ "${sec_state}" != "ENABLED" ]]; then
+      echo "[ERROR] Required Secret Manager secret '${sec}' (version 1) is missing or not ENABLED in ${EXPECTED_PROJECT}."
+      exit 1
+    fi
+  done
+  echo "[OK] Required testing Secret Manager secrets are ENABLED."
+
+  echo "[STEP 5/5] Validating testing Cloud Run env and running backend test suite..."
   cd "${SCRIPT_DIR}"
+  node ./scripts/cloudRunEnv.js testing >/dev/null
   npm test
-  echo "[OK] All security unit and integration tests passed."
+  echo "[OK] Cloud Run environment config and all backend tests passed."
   echo ""
   echo ">>> ALL PRE-DEPLOYMENT CHECKS PASSED SUCCESSFULLY."
 }
@@ -100,6 +113,10 @@ run_deploy() {
   echo ""
 
   cd "${SCRIPT_DIR}"
+  local flags_file
+  flags_file=$(mktemp)
+  trap 'rm -f -- "$flags_file"' RETURN
+  node ./scripts/cloudRunEnv.js testing > "$flags_file"
 
   gcloud run deploy "${SERVICE_NAME}" \
     --source=. \
@@ -113,7 +130,8 @@ run_deploy() {
     --cpu=1 \
     --cpu-boost \
     --cpu-throttling \
-    --update-env-vars="NODE_ENV=production,APP_ENV=testing,FIREBASE_PROJECT_ID=${EXPECTED_PROJECT},FIREBASE_STORAGE_BUCKET=${EXPECTED_PROJECT}.firebasestorage.app,FRONTEND_URL=https://univillage-inventory-testing.web.app" \
+    --flags-file="$flags_file" \
+    --update-secrets="MEMBERSHIP_COUPON_ENCRYPTION_KEY=membership-coupon-encryption-key:1,ASSISTED_INTERNAL_SECRET=assisted-internal-secret:1" \
     --quiet
 
   local service_url

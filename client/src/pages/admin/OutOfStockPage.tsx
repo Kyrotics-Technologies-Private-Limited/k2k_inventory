@@ -3,7 +3,7 @@ import { productApi } from "../../services/api/productApi";
 import variantApi from "../../services/api/variantApi";
 import type { Product } from "../../types";
 import type { Variant } from "../../types/variant";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, Link } from "react-router-dom";
 import { ArrowPathIcon } from "@heroicons/react/24/outline";
 import Loader from "../../components/common/Loader";
 import PageHeader from "../../components/common/PageHeader";
@@ -55,15 +55,18 @@ const OutOfStockPage: React.FC = () => {
     }
   }, [location.state, location.pathname, navigate]);
 
-  // Filter products with out of stock or low stock variants (excluding sample products)
+  // Filter active, non-sample products with out of stock (<= 0) or low stock (1..5) packaged stock
   const allProblemVariants = useMemo(() => {
     const filtered = products
-      .filter((product) => !product.isSample)
+      .filter((product) => {
+        const status = (product.status || "active").toLowerCase();
+        return !product.isSample && status !== "disabled" && status !== "draft";
+      })
       .map((product) => {
         const variants = variantsMap[product.id] || [];
-        const outOfStock = variants.filter((v) => v.units_in_stock <= 0);
+        const outOfStock = variants.filter((v) => (v.packagedStock ?? 0) <= 0);
         const lowStock = variants.filter(
-          (v) => v.units_in_stock > 0 && v.units_in_stock < 5
+          (v) => (v.packagedStock ?? 0) > 0 && (v.packagedStock ?? 0) <= 5
         );
         return {
           ...product,
@@ -107,7 +110,7 @@ const OutOfStockPage: React.FC = () => {
       Category: variant.product.category || "—",
       Variant: variant.weight || 'Unnamed Variant',
       'Stock Status': variant.issueType === 'outOfStock' ? 'Out of Stock' : 'Low Stock',
-      'Current Stock': variant.issueType === 'outOfStock' ? 0 : variant.units_in_stock
+      'Packaged Stock': variant.issueType === 'outOfStock' ? 0 : (variant.packagedStock ?? 0)
     }));
     const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
     const worksheet = XLSX.utils.json_to_sheet(exportData);
@@ -171,12 +174,21 @@ const OutOfStockPage: React.FC = () => {
                     Stock Status
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    Current Stock
+                    Packaged Stock
+                  </th>
+                  <th className="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
+                    Action
                   </th>
                 </tr>
               </thead>
               <tbody className="bg-white divide-y divide-gray-200">
                 {allProblemVariants.map((variant, variantIdx) => {
+                  const stockItem = variant.warehouseStock?.item || "";
+                  const stockLink = stockItem.startsWith("ghee")
+                    ? "/admin/stock-management?pipeline=ghee"
+                    : stockItem.startsWith("mustardOil")
+                      ? "/admin/stock-management?pipeline=mustard-oil"
+                      : "/admin/stock-management";
                   return (
                     <tr 
                       key={`${variant.id || variantIdx}-${variant.issueType}`} 
@@ -218,7 +230,15 @@ const OutOfStockPage: React.FC = () => {
                       </span>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                      {variant.issueType === 'outOfStock' ? 0 : variant.units_in_stock}
+                      {variant.issueType === 'outOfStock' ? 0 : (variant.packagedStock ?? 0)}
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm">
+                      <Link
+                        to={stockLink}
+                        className="text-xs font-semibold text-blue-600 hover:underline"
+                      >
+                        Manage Stock →
+                      </Link>
                     </td>
                   </tr>
                 );

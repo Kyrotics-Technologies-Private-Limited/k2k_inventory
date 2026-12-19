@@ -6,7 +6,13 @@ const { getComboAvailability } = require('../services/checkoutStockService');
 router.get('/combo-availability', async (req, res) => {
   const { docs } = await db.collection('combos').select('items').get();
   const counts = await getComboAvailability(docs.map(doc => doc.data()));
-  res.json({ availability: docs.map((doc, index) => ({ id: doc.id, units: counts[index] })) });
+  res.json({
+    availability: docs.map((doc, index) => ({
+      id: doc.id,
+      units: counts[index],
+      inStock: counts[index] > 0,
+    })),
+  });
 });
 
 router.get('/balances', async (req, res) => {
@@ -14,7 +20,22 @@ router.get('/balances', async (req, res) => {
 });
 
 router.get('/movements', async (req, res) => {
-  res.json(await stock.getMovements(req.query.after, req.query.productionDate));
+  res.json(await stock.getMovements(req.query.after, req.query.productionDate, {
+    startDate: req.query.startDate,
+    endDate: req.query.endDate,
+    limit: req.query.limit,
+    pipeline: req.query.pipeline,
+  }));
+});
+
+router.get('/oil-cake-sales', async (req, res) => {
+  res.json(await stock.getOilCakeSales({
+    after: req.query.after,
+    startDate: req.query.startDate,
+    endDate: req.query.endDate,
+    limit: req.query.limit,
+    exportAll: req.query.all === 'true',
+  }));
 });
 
 router.post('/movements', async (req, res) => {

@@ -69,11 +69,19 @@ async function main() {
   if (variantDocs.some(doc => !doc.exists)) {
     throw new Error(`Mapped variants missing: ${variantDocs.filter(doc => !doc.exists).map(doc => doc.ref.path).join(', ')}`);
   }
+  const current = await getBalances();
+  const balanceByItem = new Map(current.map(entry => [entry.item, entry.quantity]));
   console.log(`Warehouse reconciliation for ${appEnv} project ${projectId}`);
-  console.table(variantDocs.map(doc => ({
-    path: doc.ref.path, size: doc.data().weight, currentAvailable: doc.data().units_in_stock,
-    ...mappings.get(doc.ref.path),
-  })));
+  console.table(variantDocs.map(doc => {
+    const mapping = mappings.get(doc.ref.path);
+    const balanceQty = balanceByItem.get(mapping.item) ?? 0;
+    return {
+      path: doc.ref.path,
+      size: doc.data().weight,
+      currentAvailable: Math.floor(balanceQty / mapping.bottles),
+      ...mapping,
+    };
+  }));
 
   const combos = await db.collection('combos').select('name', 'title', 'items', 'units_in_stock', 'inStock', 'stockStatus').get();
   const affected = [];
@@ -105,7 +113,6 @@ async function main() {
   });
   console.log('Pending pre-cutover orders to reconcile:', review.map(doc => doc.id).join(', ') || 'none');
 
-  const current = await getBalances();
   console.table(current.map(({ item, unit, quantity }) => ({
     item, unit, recorded: quantity, ...(counts && { counted: counts[item], change: counts[item] - quantity }),
   })));
@@ -114,7 +121,6 @@ async function main() {
     const posted = await postOpeningCounts(counts, values.actor.trim());
     console.log(posted ? 'Opening counts posted.' : 'Opening count snapshot was already posted.');
   } else if (values['remove-combo-stock']) {
-    if (!(await openingRef.get()).exists) throw new Error('Post opening counts before removing legacy combo stock fields.');
     const writer = db.bulkWriter();
     const updates = legacy.map(ref => writer.update(ref, Object.fromEntries(
       stockFields.map(field => [field, FieldValue.delete()]),

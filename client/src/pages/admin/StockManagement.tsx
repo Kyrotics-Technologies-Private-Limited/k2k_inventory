@@ -16,6 +16,8 @@ import {
   X,
 } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
+import OilCakeSaleForm from "../../components/admin/stock/OilCakeSaleForm";
+import OilCakeSalesList from "../../components/admin/stock/OilCakeSalesList";
 import OilProductionForm from "../../components/admin/stock/OilProductionForm";
 import ProductionLotFlow from "../../components/admin/stock/ProductionLotFlow";
 import {
@@ -62,6 +64,7 @@ const pipelines: Record<"ghee" | "mustard-oil", Pipeline> = {
 
 const movementLabels: Record<string, string> = {
   receipt: "Vendor receipt", production: "Production lot", packing: "Packing run",
+  oilCakeSale: "Oil cake sale",
   adjustment: "Adjustment", reversal: "Reversal", sale: "Sale",
   saleReversal: "Sale reversal", opening: "Opening count",
 };
@@ -70,6 +73,7 @@ const movementBadgeStyles: Record<string, string> = {
   receipt: "bg-emerald-100 text-emerald-800 border-emerald-200",
   production: "bg-amber-100 text-amber-800 border-amber-200",
   packing: "bg-indigo-100 text-indigo-800 border-indigo-200",
+  oilCakeSale: "bg-orange-100 text-orange-800 border-orange-200",
   adjustment: "bg-violet-100 text-violet-800 border-violet-200",
   reversal: "bg-rose-100 text-rose-800 border-rose-200",
   sale: "bg-sky-100 text-sky-800 border-sky-200",
@@ -110,13 +114,39 @@ const bottleCardThemes: Record<BottleItem, {
 };
 
 const numberFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 3 });
+const currencyFormat = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateFormat = new Intl.DateTimeFormat("en-IN", {
   dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata",
 });
+const istCalendarFormat = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+});
 const outlineButton = "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
+
+function istTodayString(now = new Date()) {
+  const parts = istCalendarFormat.formatToParts(now);
+  return ["year", "month", "day"].map(type => parts.find(p => p.type === type)?.value ?? "").join("-");
+}
+
+function shiftIsoDate(isoDate: string, { days = 0, months = 0 }: { days?: number; months?: number }) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  if (months !== 0) {
+    const targetMonth = date.getUTCMonth() + months;
+    date.setUTCDate(1);
+    date.setUTCMonth(targetMonth);
+    const maxDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    date.setUTCDate(Math.min(d, maxDay));
+  }
+  if (days !== 0) {
+    date.setUTCDate(date.getUTCDate() + days);
+  }
+  return date.toISOString().slice(0, 10);
+}
 
 function formatQuantity(quantity: number, unit: StockUnit) {
   if (unit === "bottles") return `${numberFormat.format(quantity)} ${Math.abs(quantity) === 1 ? "bottle" : "bottles"}`;
+  if (unit === "units") return `${numberFormat.format(quantity)} ${Math.abs(quantity) === 1 ? "unit" : "units"}`;
   return `${numberFormat.format(quantity / 1000)} ${unit === "g" ? "kg" : "L"}`;
 }
 
@@ -282,19 +312,32 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
           {details.oilGrams !== undefined && <span className="block text-xs text-slate-600">
             {formatQuantity(details.oilGrams, "g")} oil produced
           </span>}
-          {details.cakeGrams !== undefined && <span className="block text-xs text-slate-600">
+          {details.cakeGrams !== undefined && movement.type !== "oilCakeSale" && <span className="block text-xs text-slate-600">
             {formatQuantity(details.cakeGrams, "g")} oil cake produced
           </span>}
+          {movement.type === "oilCakeSale" && (
+            <>
+              {details.saleDate && (
+                <span className="block text-xs text-slate-600">Sale date: {details.saleDate}</span>
+              )}
+              {details.pricePerKg !== undefined && details.totalPrice !== undefined && (
+                <span className="block text-xs font-medium text-orange-800">
+                  ₹{currencyFormat.format(details.pricePerKg)}/kg · Total ₹{currencyFormat.format(details.totalPrice)}
+                </span>
+              )}
+              {details.notes && <span className="block text-xs text-slate-600">{details.notes}</span>}
+            </>
+          )}
           {details.reason && <span className="block text-xs text-slate-600">{details.reason}</span>}
         </div>
       </td>
       <td className="px-5 py-3.5">
         <ul className="space-y-1">
-          {movement.changes.filter(({ item }) => pipelineItems.includes(item)).map(({ item, unit, delta }) => (
+          {movement.changes.filter(({ item }) => pipelineItems.includes(item as StockItem)).map(({ item, unit, delta }) => (
             <li key={item} className="whitespace-nowrap text-slate-700">
               <span className={`inline-block rounded-md px-1.5 py-0.5 text-xs font-semibold ${delta > 0 ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
                 {delta > 0 ? "+" : ""}{formatQuantity(delta, unit)}
-              </span>{" "}{items[item].label}
+              </span>{" "}{items[item as StockItem].label}
             </li>
           ))}
         </ul>
@@ -305,16 +348,29 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
 
 export default function StockManagement() {
   const [params] = useSearchParams();
-  const selected = params.get("pipeline") === "mustard-oil" ? "mustard-oil" : "ghee";
+  const selected: "ghee" | "mustard-oil" = params.get("pipeline") === "mustard-oil" ? "mustard-oil" : "ghee";
   const pipeline = pipelines[selected];
   const [balances, setBalances] = useState<StockBalance[] | null>(null);
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
+  const [pageSize, setPageSize] = useState<number>(10);
   const [refresh, setRefresh] = useState(0);
   const [productionDate, setProductionDate] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const dateFilter = selected === "mustard-oil" ? productionDate || undefined : undefined;
+  const startFilter = dateFilter ? undefined : startDate || undefined;
+  const endFilter = dateFilter ? undefined : endDate || undefined;
+  const scopeKey = [selected, dateFilter ?? "", startFilter ?? "", endFilter ?? "", pageSize, refresh].join("::");
+  const [pagination, setPagination] = useState<{ scope: string; index: number; cursors: (string | undefined)[] }>({
+    scope: scopeKey,
+    index: 0,
+    cursors: [undefined],
+  });
+  const pageIndex = pagination.scope === scopeKey ? pagination.index : 0;
+  const currentAfter = pagination.scope === scopeKey ? pagination.cursors[pageIndex] : undefined;
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingPage, setLoadingPage] = useState(false);
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -322,45 +378,82 @@ export default function StockManagement() {
   useEffect(() => {
     const controller = new AbortController();
     request.current = controller;
-    setLoading(true);
-    setLoadingMore(false);
+    const isInitialLoad = balances === null;
+    if (isInitialLoad) setLoading(true);
+    setLoadingPage(true);
     setError("");
     setHistoryError("");
-    Promise.all([getStockBalances(controller.signal), getStockMovements(controller.signal, undefined, dateFilter)])
-      .then(([nextBalances, history]) => {
-        if (controller.signal.aborted) return;
-        setBalances(nextBalances);
-        setMovements(history.movements);
-        setCursor(history.nextCursor);
-      })
-      .catch(error => {
-        if (!controller.signal.aborted) setError(stockError(error, "Unable to load warehouse stock."));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [refresh, dateFilter]);
 
-  async function loadMore() {
-    const controller = request.current;
-    if (!cursor || !controller || loading || loadingMore) return;
-    setLoadingMore(true);
-    setHistoryError("");
-    try {
-      const history = await getStockMovements(controller.signal, cursor, dateFilter);
-      if (controller.signal.aborted) return;
-      setMovements(current => [...current, ...history.movements]);
-      setCursor(history.nextCursor);
-    } catch (error) {
-      if (!controller.signal.aborted) setHistoryError(stockError(error, "Unable to load older stock movements."));
-    } finally {
-      if (!controller.signal.aborted) setLoadingMore(false);
+    const movementRequest = getStockMovements(controller.signal, {
+      after: currentAfter,
+      productionDate: dateFilter,
+      startDate: startFilter,
+      endDate: endFilter,
+      limit: pageSize,
+      pipeline: selected,
+    });
+
+    if (isInitialLoad || pageIndex === 0) {
+      Promise.all([getStockBalances(controller.signal), movementRequest])
+        .then(([nextBalances, history]) => {
+          if (controller.signal.aborted) return;
+          setBalances(nextBalances);
+          setMovements(history.movements);
+          setCursor(history.nextCursor);
+        })
+        .catch(err => {
+          if (!controller.signal.aborted) setError(stockError(err, "Unable to load warehouse stock."));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setLoading(false);
+            setLoadingPage(false);
+          }
+        });
+    } else {
+      movementRequest
+        .then(history => {
+          if (controller.signal.aborted) return;
+          setMovements(history.movements);
+          setCursor(history.nextCursor);
+        })
+        .catch(err => {
+          if (!controller.signal.aborted) setHistoryError(stockError(err, "Unable to load stock movements page."));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoadingPage(false);
+        });
     }
+    return () => controller.abort();
+  }, [scopeKey, pageIndex, currentAfter]);
+
+  function goNextPage() {
+    if (!cursor || loading || loadingPage) return;
+    const baseCursors = pagination.scope === scopeKey ? pagination.cursors.slice(0, pageIndex + 1) : [undefined];
+    setPagination({
+      scope: scopeKey,
+      index: pageIndex + 1,
+      cursors: [...baseCursors, cursor],
+    });
   }
 
+  function goPrevPage() {
+    if (pageIndex <= 0 || loading || loadingPage) return;
+    const baseCursors = pagination.scope === scopeKey ? pagination.cursors : [undefined];
+    setPagination({
+      scope: scopeKey,
+      index: Math.max(0, pageIndex - 1),
+      cursors: baseCursors,
+    });
+  }
+
+  const isOrderMovement = (movement: StockMovement) =>
+    movement.type === "sale" || movement.type === "saleReversal";
   const visibleMovements = movements.filter(
-    movement => movement.type !== "receipt" && movement.changes.some(change => pipeline.items.includes(change.item)),
+    movement =>
+      movement.type !== "receipt" &&
+      !isOrderMovement(movement) &&
+      movement.changes.some(change => pipeline.items.includes(change.item as StockItem)),
   );
   const latestProductionLot = visibleMovements
     .filter(movement => movement.type === "production" && movement.details.seedGrams !== undefined)
@@ -699,6 +792,9 @@ export default function StockManagement() {
                 <PackingForm pipeline={option} available={quantities.get(option.bulk) ?? 0} refreshing={loading} onPosted={refreshData} />
               </div>
             ))}
+            <div hidden={selected !== "mustard-oil"} className="has-[form]:w-full">
+              <OilCakeSaleForm cakeAvailable={oilCakeQty} refreshing={loading} onPosted={refreshData} />
+            </div>
           </div>
 
           {selected === "mustard-oil" && (
@@ -746,28 +842,112 @@ export default function StockManagement() {
             </section>
           )}
 
+          {selected === "mustard-oil" && (
+            <OilCakeSalesList refreshKey={refresh} />
+          )}
+
           <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-            <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-blue-50/50 px-5 py-4">
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-blue-50/50 px-5 py-4">
               <h2 className="flex items-center gap-2.5 font-semibold text-slate-900">
                 <span className="rounded-lg bg-blue-100 p-1.5 text-blue-700">
                   <History size={18} />
                 </span>
                 Movement history
               </h2>
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {(() => {
+                  const today = istTodayString();
+                  const presets = [
+                    { label: "Today", start: today, end: today },
+                    { label: "Last week", start: shiftIsoDate(today, { days: -6 }), end: today },
+                    { label: "Last month", start: shiftIsoDate(today, { months: -1 }), end: today },
+                  ];
+                  return (
+                    <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-0.5">
+                      {presets.map(preset => {
+                        const active = !productionDate && startDate === preset.start && endDate === preset.end;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() => {
+                              setProductionDate("");
+                              setStartDate(preset.start);
+                              setEndDate(preset.end);
+                            }}
+                            className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                              active
+                                ? "bg-blue-600 text-white"
+                                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+                <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                  <span>From</span>
+                  <input
+                    type="date"
+                    value={startDate}
+                    max={endDate || undefined}
+                    onChange={event => {
+                      setProductionDate("");
+                      setStartDate(event.target.value);
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-200"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                  <span>To</span>
+                  <input
+                    type="date"
+                    value={endDate}
+                    min={startDate || undefined}
+                    onChange={event => {
+                      setProductionDate("");
+                      setEndDate(event.target.value);
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-200"
+                  />
+                </label>
                 {selected === "mustard-oil" && (
-                  <label className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-600">
+                  <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
                     <span>Production date</span>
-                    <input type="date" value={productionDate} onChange={event => setProductionDate(event.target.value)}
-                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-200" />
+                    <input
+                      type="date"
+                      value={productionDate}
+                      onChange={event => {
+                        setStartDate("");
+                        setEndDate("");
+                        setProductionDate(event.target.value);
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-200"
+                    />
                   </label>
+                )}
+                {(startDate || endDate || productionDate) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartDate("");
+                      setEndDate("");
+                      setProductionDate("");
+                    }}
+                    className="cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                  >
+                    Clear dates
+                  </button>
                 )}
                 <span className="rounded-full bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200">
                   Times in IST
                 </span>
               </div>
             </header>
-            {loading ? (
+            {loading || loadingPage ? (
               <p role="status" className="px-5 py-4 text-sm text-slate-600">Loading movements…</p>
             ) : visibleMovements.length > 0 ? (
               <div className="overflow-x-auto">
@@ -780,22 +960,66 @@ export default function StockManagement() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {visibleMovements.map(movement => <MovementRow key={movement.id} movement={movement} pipelineItems={pipeline.items} />)}
+                    {visibleMovements.map(movement => (
+                      <MovementRow
+                        key={movement.id}
+                        movement={movement}
+                        pipelineItems={pipeline.items}
+                      />
+                    ))}
                   </tbody>
                 </table>
               </div>
             ) : (
               <p className="px-5 py-4 text-sm text-slate-600">
-                {dateFilter ? "No production lots on this date."
-                  : cursor ? "No movements for this pipeline in the records loaded so far." : "No stock movements yet."}
+                {dateFilter
+                  ? "No production lots on this date."
+                  : (startFilter || endFilter)
+                    ? "No stock movements in the selected date range."
+                    : pageIndex > 0
+                      ? "No more movements on this page."
+                      : "No stock movements yet."}
               </p>
             )}
-            {(cursor || historyError) && <footer className="space-y-2 border-t border-slate-100 bg-slate-50/50 px-5 py-3">
-              {historyError && <p role="alert" className="text-sm text-rose-700">{historyError}</p>}
-              {cursor && <button type="button" onClick={loadMore} disabled={loading || loadingMore} className={outlineButton}>
-                {loadingMore ? "Loading…" : "Load older movements"}
-              </button>}
-            </footer>}
+            <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/50 px-5 py-3">
+              <div className="flex items-center gap-3 text-xs text-slate-600">
+                <span>
+                  Page <strong className="text-slate-900">{pageIndex + 1}</strong>
+                </span>
+                <label className="flex items-center gap-1.5">
+                  <span>Rows per page</span>
+                  <select
+                    value={pageSize}
+                    onChange={event => setPageSize(Number(event.target.value))}
+                    disabled={loading || loadingPage}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900"
+                  >
+                    {[10, 20, 50].map(size => (
+                      <option key={size} value={size}>{size}</option>
+                    ))}
+                  </select>
+                </label>
+                {historyError && <span role="alert" className="text-rose-700">{historyError}</span>}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={goPrevPage}
+                  disabled={pageIndex === 0 || loading || loadingPage}
+                  className={outlineButton}
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  onClick={goNextPage}
+                  disabled={!cursor || loading || loadingPage}
+                  className={outlineButton}
+                >
+                  Next
+                </button>
+              </div>
+            </footer>
           </section>
         </>
       )}

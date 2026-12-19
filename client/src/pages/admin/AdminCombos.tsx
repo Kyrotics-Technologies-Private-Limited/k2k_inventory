@@ -79,7 +79,7 @@ export const AdminCombos: React.FC = () => {
       } else {
         total += 1;
         if (c.status === "active") active += 1;
-        if (c.availableUnits <= 0) outOfStock += 1;
+        if (!c.inStock) outOfStock += 1;
       }
     }
     return {
@@ -143,7 +143,7 @@ export const AdminCombos: React.FC = () => {
     const matchesSearch = c.name.toLowerCase().includes(searchQuery.toLowerCase());
     if (statusFilter === "active") return matchesSearch && c.status === "active" && !c.isSample;
     if (statusFilter === "draft") return matchesSearch && c.status === "draft" && !c.isSample;
-    if (statusFilter === "out_of_stock") return matchesSearch && c.availableUnits <= 0 && !c.isSample;
+    if (statusFilter === "out_of_stock") return matchesSearch && !c.inStock && !c.isSample;
     if (statusFilter === "sample") return matchesSearch && Boolean(c.isSample);
     return matchesSearch;
   });
@@ -285,7 +285,7 @@ export const AdminCombos: React.FC = () => {
                     <thead className="bg-gray-50 text-gray-500 uppercase text-xs font-semibold tracking-wider border-b border-gray-200">
                       <tr>
                         <th className="px-6 py-3">Combo Offer</th>
-                        <th className="px-6 py-3">Physical Stock</th>
+                        <th className="px-6 py-3">Availability</th>
                         <th className="px-6 py-3">Original MRP</th>
                         <th className="px-6 py-3">Non-Member Price</th>
                         <th className="px-6 py-3">K2K Member Price</th>
@@ -295,8 +295,7 @@ export const AdminCombos: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-gray-200 bg-white">
                       {items.map((combo) => {
-                        const isOutOfStock = combo.availableUnits <= 0;
-                        const isLowStock = combo.availableUnits > 0 && combo.availableUnits <= 5;
+                        const isOutOfStock = !combo.inStock;
                         const mrp = combo.pricing.originalTotalPrice || combo.pricing.comboPrice || 0;
                         const regularPrice = combo.pricing.comboPrice || 0;
                         const memberPrice = combo.pricing.kpMemberPrice ?? regularPrice;
@@ -336,19 +335,15 @@ export const AdminCombos: React.FC = () => {
                             </td>
 
                             <td className="px-6 py-4 whitespace-nowrap">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className={`px-2.5 py-1 rounded-full text-xs font-medium ${isOutOfStock
-                                      ? "bg-red-100 text-red-800"
-                                      : isLowStock
-                                        ? "bg-amber-100 text-amber-800"
-                                        : "bg-emerald-100 text-emerald-800"
-                                    }`}
-                                >
-                                  {combo.availableUnits} available
-                                </span>
-
-                              </div>
+                              <span
+                                className={`px-2.5 py-1 rounded-full text-xs font-medium ${
+                                  isOutOfStock
+                                    ? "bg-red-100 text-red-800"
+                                    : "bg-emerald-100 text-emerald-800"
+                                }`}
+                              >
+                                {isOutOfStock ? "Out of Stock" : "In Stock"}
+                              </span>
                             </td>
 
                             <td className="px-6 py-4 whitespace-nowrap font-medium text-gray-500">

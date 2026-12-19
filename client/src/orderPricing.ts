@@ -7,6 +7,7 @@ type PriceLine = {
   memberPrice?: number;
   member_price?: number;
   effective_unit_price?: number;
+  effective_line_value?: number;
 };
 
 type PriceSnapshot = {
@@ -38,8 +39,12 @@ export function orderPricing(order?: PriceSnapshot | null) {
       ? member(i) || unitMrp - unitMrp * pct / 100
       : base;
     const unitSelling = Number(i.effective_unit_price ?? fallback);
-    const itemTotal = money(unitSelling * qty);
-    const itemOrigPrice = money(Math.max(unitMrp, unitSelling) * qty);
+    const hasEffectiveLine =
+      typeof i.effective_line_value === "number" &&
+      Number.isFinite(i.effective_line_value) &&
+      i.effective_line_value >= 0;
+    const itemTotal = hasEffectiveLine ? money(i.effective_line_value!) : money(unitSelling * qty);
+    const itemOrigPrice = Math.max(money(unitMrp * qty), itemTotal);
     return { qty, unitMrp, unitSelling, itemTotal, itemOrigPrice, itemSavings: money(itemOrigPrice - itemTotal) };
   });
   const totalUnits = lines.reduce((sum, line) => sum + line.qty, 0);

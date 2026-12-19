@@ -236,9 +236,16 @@ function resolveInvoiceLinePricing(item, { memberMode, kpPct }) {
   const effectiveUnitPrice = typeof item.effective_unit_price === 'number' && Number.isFinite(item.effective_unit_price) && item.effective_unit_price >= 0
     ? item.effective_unit_price : fallbackPrice;
 
-  const lineTotal = round2(effectiveUnitPrice * qty);
+  const hasEffectiveLine =
+    typeof item.effective_line_value === 'number' &&
+    Number.isFinite(item.effective_line_value) &&
+    item.effective_line_value >= 0;
+  const lineTotal = hasEffectiveLine ? round2(item.effective_line_value) : round2(effectiveUnitPrice * qty);
+  const origLineTotal = round2(originalPrice * qty);
   const discountPercent =
-    originalPrice > effectiveUnitPrice && originalPrice > 0
+    origLineTotal > lineTotal && origLineTotal > 0
+      ? ((origLineTotal - lineTotal) / origLineTotal) * 100
+      : originalPrice > effectiveUnitPrice && originalPrice > 0
       ? ((originalPrice - effectiveUnitPrice) / originalPrice) * 100
       : 0;
 
@@ -514,11 +521,13 @@ async function generateInvoicePdf(order) {
       // Row 3: Bill To / Ship To Addresses
       const addr = order.address || {};
       const customerName = addr.name || [addr.first_name, addr.last_name].filter(Boolean).join(' ') || order.customerName || order.user_name || order.userName || 'Customer';
+      const buyerGstin = order.distributorSnapshot?.gstin || addr.gstin || '';
       const addressLines = [
         addr.appartment || addr.apartment || '',
         addr.address || addr.street || '',
         [addr.city, addr.state, addr.country, (addr.pincode || addr.postal_code) ? `- ${addr.pincode || addr.postal_code}` : ''].filter(Boolean).join(' '),
         addr.phone ? `Phone: ${addr.phone}` : '',
+        buyerGstin ? `GSTIN: ${buyerGstin}` : '',
       ].filter(Boolean);
 
       const addressBlockText = [customerName, ...addressLines].join('\n');
@@ -793,4 +802,11 @@ async function generateInvoicePdf(order) {
   });
 }
 
-module.exports = { generateInvoicePdf, formatInvoiceNumber, recordedRevenueLines };
+module.exports = {
+  generateInvoicePdf,
+  formatInvoiceNumber,
+  recordedRevenueLines,
+  prepareLineItems,
+  computeInvoiceTotals,
+  resolveInvoiceLinePricing,
+};
