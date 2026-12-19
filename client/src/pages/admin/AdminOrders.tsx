@@ -20,6 +20,7 @@ import {
   formatInr,
   formatIstDateTime,
   isAssistedFulfillableOrder,
+  isAssistedOnlineWorkflowOrder,
   isAssistedOrder,
   isTestModeEnvironment,
 } from "../../utils/assistedOrder";
@@ -251,6 +252,9 @@ const AdminOrdersPage: React.FC = () => {
         offline += 1;
       } else if (isAssistedOrder(order)) {
         assisted += 1;
+        if (isAssistedOnlineWorkflowOrder(order)) {
+          online += 1;
+        }
       } else {
         online += 1;
       }
@@ -266,13 +270,14 @@ const AdminOrdersPage: React.FC = () => {
     return orders.filter((order) => {
       const revenueMatch = !revenueFilter || (order.status !== 'cancelled' && order.status !== 'returned');
       const statusMatch = statusFilter === "all" || order.status === statusFilter;
-      const orderChannel =
-        order.orderChannel === "offline" || Boolean(order.distributorId)
-          ? "offline"
-          : isAssistedOrder(order)
-          ? "assisted"
-          : "online";
-      const channelMatch = orderChannel === activeTab;
+      const isOffline = order.orderChannel === "offline" || Boolean(order.distributorId);
+      const assisted = isAssistedOrder(order);
+      const channelMatch =
+        activeTab === "offline"
+          ? isOffline
+          : activeTab === "assisted"
+          ? !isOffline && assisted
+          : !isOffline && (!assisted || isAssistedOnlineWorkflowOrder(order));
       const paymentMatch =
         activeTab !== "assisted" ||
         paymentFilter === "all" ||
@@ -593,7 +598,11 @@ const AdminOrdersPage: React.FC = () => {
               className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[110px]"
             >
               <option value="all">All</option>
-              {ORDER_STATUSES.map((status) => (
+              {ORDER_STATUSES.filter(
+                (status) =>
+                  activeTab === "assisted" ||
+                  (status !== "awaiting payment" && status !== "payment review")
+              ).map((status) => (
                 <option key={status} value={status}>
                   {status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
                 </option>
@@ -978,7 +987,7 @@ const AdminOrdersPage: React.FC = () => {
 
                   <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
                     <div className="flex items-center gap-1.5">
-                      {assisted ? (
+                      {activeTab === "assisted" && assisted ? (
                         <button
                           type="button"
                           onClick={() => viewDetails(order.id)}

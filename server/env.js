@@ -1,6 +1,5 @@
 const path = require('path');
 const dotenv = require('dotenv');
-const { canonicalWarehouseVariantsJson } = require('./services/warehouseVariantMapping');
 
 const EXPECTED_PROJECT_IDS = Object.freeze({
   testing: 'univillage-testing-a640c',
@@ -57,6 +56,7 @@ if (!String(process.env.FIREBASE_STORAGE_BUCKET || '').trim()) {
 }
 
 if (process.env.WAREHOUSE_VARIANTS !== undefined) {
+  const { canonicalWarehouseVariantsJson } = require('./services/warehouseVariantMapping');
   process.env.WAREHOUSE_VARIANTS = canonicalWarehouseVariantsJson(process.env.WAREHOUSE_VARIANTS);
 }
 

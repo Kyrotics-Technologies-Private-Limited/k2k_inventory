@@ -225,7 +225,7 @@ async function movement(transaction, input, collection, newProcurement) {
       const original = await transaction.get(collection.doc(input.movementId));
       if (!original.exists) throw new StockError('Movement not found.', 404);
       const data = original.data();
-      if (['reversal', 'sale', 'saleReversal', 'opening'].includes(data.type)) {
+      if (['reversal', 'sale', 'saleReversal', 'opening', 'reserve', 'reserveRelease'].includes(data.type)) {
         throw new StockError('Use the order workflow for sales and a stock adjustment for opening-count corrections.');
       }
       const metadata = Object.fromEntries(
@@ -313,7 +313,8 @@ async function prepareChanges(transaction, deltas, metadata = {}) {
       : null);
     const isPackagedItem = isPackagedVariantBalanceId(item) && meta?.productId && meta?.variantId;
     const unit = isPipelineItem ? balances[item] : 'units';
-    if ((!isPipelineItem && !isPackagedItem) || !Number.isSafeInteger(delta) || !Number.isSafeInteger(after) || after < 0) {
+    const validUnit = !snapData || snapData.unit === undefined || snapData.unit === unit;
+    if ((!isPipelineItem && !isPackagedItem) || !validUnit || !Number.isSafeInteger(delta) || !Number.isSafeInteger(after) || after < 0) {
       throw new StockError(`Insufficient stock or quantity out of range for ${item}.`, 409);
     }
     return {
@@ -368,7 +369,7 @@ function parseIstDay(value, label) {
 }
 
 function matchesMovementPipeline(data, pipeline) {
-  if (data.type === 'sale' || data.type === 'saleReversal') return false;
+  if (['sale', 'saleReversal', 'reserve', 'reserveRelease'].includes(data.type)) return false;
   const changes = Array.isArray(data.changes) ? data.changes : [];
   if (data.type === 'receipt') return false;
   const allowed = pipelineItems[pipeline];

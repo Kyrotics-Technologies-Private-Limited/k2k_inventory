@@ -66,6 +66,7 @@ run_checks() {
     "cloudbuild.googleapis.com"
     "artifactregistry.googleapis.com"
     "firestore.googleapis.com"
+    "secretmanager.googleapis.com"
   )
   for api in "${required_apis[@]}"; do
     if ! gcloud services list --project="${EXPECTED_PROJECT}" --enabled --filter="name:${api}" --format="value(name)" | grep -q "${api}"; then
@@ -73,7 +74,7 @@ run_checks() {
       exit 1
     fi
   done
-  echo "[OK] Cloud Run, Cloud Build, Artifact Registry, and Firestore APIs are enabled."
+  echo "[OK] Cloud Run, Cloud Build, Artifact Registry, Firestore, and Secret Manager APIs are enabled."
 
   echo "[STEP 4/5] Verifying runtime service account..."
   if ! gcloud iam service-accounts describe "${SERVICE_ACCOUNT}" --project="${EXPECTED_PROJECT}" &>/dev/null; then
@@ -81,6 +82,17 @@ run_checks() {
     exit 1
   fi
   echo "[OK] Runtime service account verified: ${SERVICE_ACCOUNT}"
+
+  local required_secrets=("membership-coupon-encryption-key" "assisted-internal-secret")
+  for sec in "${required_secrets[@]}"; do
+    local sec_state
+    sec_state=$(gcloud secrets versions describe 1 --secret="${sec}" --project="${EXPECTED_PROJECT}" --format="value(state)" 2>/dev/null || echo "")
+    if [[ "${sec_state}" != "ENABLED" ]]; then
+      echo "[ERROR] Required Secret Manager secret '${sec}' (version 1) is missing or not ENABLED in ${EXPECTED_PROJECT}."
+      exit 1
+    fi
+  done
+  echo "[OK] Required testing Secret Manager secrets are ENABLED."
 
   echo "[STEP 5/5] Validating testing Cloud Run env and running backend test suite..."
   cd "${SCRIPT_DIR}"
@@ -119,6 +131,7 @@ run_deploy() {
     --cpu-boost \
     --cpu-throttling \
     --flags-file="$flags_file" \
+    --update-secrets="MEMBERSHIP_COUPON_ENCRYPTION_KEY=membership-coupon-encryption-key:1,ASSISTED_INTERNAL_SECRET=assisted-internal-secret:1" \
     --quiet
 
   local service_url

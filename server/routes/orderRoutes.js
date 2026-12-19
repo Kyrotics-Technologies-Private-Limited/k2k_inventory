@@ -21,6 +21,7 @@ const {
   adminNotifyAssistedPaymentLinkSms,
   adminCheckAssistedPaymentStatus,
   internalDeductAssistedPayment,
+  internalReleaseAssistedReservation,
 } = require('../controllers/orderController');
 
 const firebaseAuth = require('../middleware/firebaseAuth');
@@ -30,6 +31,7 @@ const { refreshTracking, generateShippingLabel } = require('../services/processi
 
 // Storefront -> Inventory internal backend integration (HMAC-SHA256 service auth, no Firebase user token).
 router.post('/internal/assisted/:orderId/deduct-payment', requireAssistedServiceAuth, internalDeductAssistedPayment);
+router.post('/internal/assisted/:orderId/release-reservation', requireAssistedServiceAuth, internalReleaseAssistedReservation);
 
 // Temporary label links are private, including error responses.
 router.post('/:orderId/shipping-label', (_req, res, next) => {

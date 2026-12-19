@@ -21,11 +21,13 @@ const {
   retryAssistedPaymentLink,
   getAssistedOrder,
   deductAssistedOrderOnVerifiedPayment,
+  releaseAssistedOrderReservation,
   quoteAssistedOrderPreview,
   notifyAssistedPaymentLinkSms,
   checkAssistedPaymentStatus,
   getAssistedCatalog,
 } = require('../services/assistedOrderService');
+const { createInventoryAssistedPackedStockService } = require('../services/assistedPackedStockService');
 const { documentId, requestId } = require('../routes/vendorHelpers');
 
 const OFFLINE_PAYMENT_METHODS = ['', 'Online', 'Offline', 'Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit', 'Card', 'Other'];
@@ -691,7 +693,7 @@ exports.adminUpdateOrderStatus = async (req, res) => {
         });
       }
       if (isAssistedOrder(preOrder) && preStatus === 'awaiting payment') {
-        if (preOrder.stockDeductionStatus !== 'pending' ||
+        if (!['pending', 'reserved', 'released'].includes(preOrder.stockDeductionStatus) ||
             String(preOrder.payment_status || '').toLowerCase() === 'paid' ||
             preOrder.razorpay_payment_id || preOrder.payment_id) {
           throw new StockError('Order payment state changed; refresh before cancelling.', 409);
@@ -752,7 +754,7 @@ exports.adminUpdateOrderStatus = async (req, res) => {
             throw new StockError('Only paid assisted orders with deducted stock can enter fulfillment.', 409);
           }
         } else if (previous === 'awaiting payment') {
-          if (order.stockDeductionStatus !== 'pending' ||
+          if (!['pending', 'reserved', 'released'].includes(order.stockDeductionStatus) ||
               String(order.payment_status || '').toLowerCase() === 'paid' ||
               order.razorpay_payment_id || order.payment_id ||
               order.restocked || order.stockDeduction) {
@@ -772,6 +774,22 @@ exports.adminUpdateOrderStatus = async (req, res) => {
             if (intent.status === 'paid' || intent.razorpayPaymentId) {
               throw new StockError('Payment was captured for this order; refresh before cancelling.', 409);
             }
+          }
+          if (order.stockDeductionStatus === 'reserved') {
+            const stockSvc = createInventoryAssistedPackedStockService();
+            const released = await stockSvc.releaseAssistedStockReservation(transaction, orderRef, {
+              intentId: intentId || null,
+              reason: 'admin_cancelled',
+              nextOrderStatus: 'Cancelled',
+              paymentLinkState: linkCancellation?.state || 'cancelled',
+              actorId: req.user?.uid || 'admin-cancel',
+            });
+            if (!released.ok) {
+              throw new StockError('Unable to release reserved packed stock for this order; refresh before cancelling.', 409);
+            }
+            return;
+          }
+          if (intentSnap?.exists) {
             transaction.update(intentRef, { status: 'cancelled', cancelledAt: getTimestamp(), updatedAt: getTimestamp() });
           }
           transaction.update(orderRef, {
@@ -862,14 +880,15 @@ exports.adminGetOrderById = async (req, res) => {
     const productReader = createRequestDocumentReader(db.collection('products'), ['name', 'images', 'image', 'imageUrl']);
     await productReader.prime(
       items
-        .filter(item => !(item.image || item.imageUrl) || !(item.name || item.productName))
-        .map(item => item.productId || item.product_id),
+        .filter(item => !(item.image || item.imageUrl) || !(item.name || item.productName || item.comboName))
+        .map(item => item.productId || item.product_id)
+        .filter(Boolean),
     );
     items = await Promise.all(
       items.map(async (item) => {
         const productId = item.productId || item.product_id;
         let image = item.image || item.imageUrl;
-        let name = item.name || item.productName;
+        let name = item.name || item.productName || item.comboName;
         let variantName = item.variant_name || item.variantName || item.weight;
 
         if (productId && (!image || !name)) {
@@ -964,7 +983,11 @@ exports.getOrGenerateInvoice = async (req, res) => {
     }
 
     const orderData = orderDoc.data();
-    if (isAssistedOrder(orderData) && orderData.stockDeductionStatus !== 'deducted') {
+    if (
+      isAssistedOrder(orderData) &&
+      (orderData.stockDeductionStatus !== 'deducted' ||
+        String(orderData.payment_status || '').trim().toLowerCase() !== 'paid')
+    ) {
       return res.status(409).json({ message: 'Invoices are unavailable until assisted payment and stock deduction are completed.' });
     }
     const status = String(orderData.status || '').toLowerCase();
@@ -1121,5 +1144,22 @@ exports.internalDeductAssistedPayment = async (req, res) => {
     return res.status(200).json(result);
   } catch (error) {
     return sendAssistedOrderError(res, error, 'Failed to deduct packed stock for assisted order.');
+  }
+};
+
+exports.internalReleaseAssistedReservation = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await releaseAssistedOrderReservation({
+      orderId: req.params.orderId,
+      intentId: body.intentId || null,
+      reason: body.reason || 'payment_link_expired',
+      paymentLinkState: body.paymentLinkState || null,
+      actorId: body.actorId || 'storefront-webhook',
+    });
+    return res.status(result.ok ? 200 : 409).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to release reserved packed stock for assisted order.');
   }
 };
