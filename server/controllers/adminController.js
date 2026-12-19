@@ -1,4 +1,4 @@
-const { account, verifiedPhones, customerDirectory } = require('../services/customerIdentity');
+const { account, verifiedPhones, customerDirectory, indianPhone } = require('../services/customerIdentity');
 const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const { summarizeUserMembership } = require('./membershipController');
 // server/controllers/adminController.js
@@ -388,5 +388,132 @@ exports.getCustomerWithOrders = async (req, res) => {
   } catch (error) {
     console.error('Error fetching customer details:', error);
     res.status(500).json({ error: 'Failed to fetch customer details', details: error.message });
+  }
+};
+
+function cleanAddressText(value, label, { required = true, min = 1, max = 160 } = {}) {
+  if (value !== undefined && value !== null && typeof value !== 'string') {
+    throw Object.assign(new Error(`Invalid delivery ${label}.`), { status: 400 });
+  }
+  const clean = typeof value === 'string' ? value.trim() : '';
+  if (required && !clean) {
+    throw Object.assign(new Error(`Delivery ${label} is required.`), { status: 400 });
+  }
+  if (clean && (clean.length < min || clean.length > max || /[\x00-\x1f\x7f]/.test(clean))) {
+    throw Object.assign(new Error(`Enter a valid delivery ${label}.`), { status: 400 });
+  }
+  return clean;
+}
+
+exports.getCustomerAddresses = async (req, res) => {
+  const { customerId } = req.params;
+  if (!documentId(customerId)) {
+    return res.status(400).json({ error: 'Invalid customer ID.' });
+  }
+  try {
+    const [userDoc, phones, authUser, addrSnap] = await Promise.all([
+      db.collection('users').doc(customerId).get(),
+      verifiedPhones(auth, [customerId]),
+      typeof auth.getUser === 'function' ? auth.getUser(customerId).catch(() => null) : Promise.resolve(null),
+      db.collection('addresses').where('userId', '==', customerId).get(),
+    ]);
+    if (!userDoc.exists) {
+      return res.status(404).json({ error: 'Customer profile not found.' });
+    }
+    const raw = userDoc.data() || {};
+    const identity = account(raw, phones.get(customerId));
+    const membership = summarizeUserMembership(customerId, raw, true);
+    const addresses = (addrSnap.docs || []).map(doc => ({ id: doc.id, ...doc.data() }));
+    return res.status(200).json({
+      customer: {
+        id: customerId,
+        uid: customerId,
+        name: identity.name,
+        phone: identity.phone,
+        email: authUser?.email || raw.email || null,
+        profileStatus: identity.profileStatus,
+        disabled: Boolean(authUser?.disabled || raw.disabled || raw.status === 'disabled' || raw.adminArchivedUnder),
+        membership,
+      },
+      addresses,
+    });
+  } catch (error) {
+    console.error('Error fetching customer addresses:', error);
+    return res.status(500).json({ error: 'Failed to load customer addresses.' });
+  }
+};
+
+exports.createCustomerAddress = async (req, res) => {
+  const { customerId } = req.params;
+  if (!documentId(customerId)) {
+    return res.status(400).json({ error: 'Invalid customer ID.' });
+  }
+  try {
+    const [userDoc, authUser] = await Promise.all([
+      db.collection('users').doc(customerId).get(),
+      typeof auth.getUser === 'function' ? auth.getUser(customerId).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (!userDoc.exists) {
+      return res.status(404).json({ error: 'Customer profile not found.' });
+    }
+    const rawUser = userDoc.data() || {};
+    if (authUser?.disabled || rawUser.disabled || rawUser.status === 'disabled' || rawUser.adminArchivedUnder) {
+      return res.status(409).json({ error: 'Customer account is disabled or archived.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const name = cleanAddressText(body.name, 'recipient name', { max: 120 });
+    const phone = indianPhone(body.phone ?? body.phoneNumber);
+    if (!phone) {
+      return res.status(400).json({ error: 'Enter a valid 10-digit Indian phone number for delivery.' });
+    }
+    const appartment = cleanAddressText(body.appartment ?? body.apartment ?? '', 'house/apartment details', {
+      required: false,
+      max: 120,
+    });
+    const addressLine = cleanAddressText(body.address ?? body.street, 'street address', { min: 3, max: 300 });
+    const landmark = cleanAddressText(body.landmark ?? '', 'landmark', {
+      required: false,
+      max: 160,
+    });
+    const city = cleanAddressText(body.city, 'city', { min: 2, max: 100 });
+    const state = cleanAddressText(body.state, 'state', { min: 2, max: 100 });
+    const country = cleanAddressText(body.country || 'India', 'country', { min: 2, max: 100 });
+    const rawPin = body.pincode ?? body.postal_code ?? body.postalCode;
+    const pincode = typeof rawPin === 'string' || typeof rawPin === 'number' ? String(rawPin).trim() : '';
+    if (!/^[1-9]\d{5}$/.test(pincode)) {
+      return res.status(400).json({ error: 'Enter a valid 6-digit Indian PIN code.' });
+    }
+
+    const addressData = {
+      userId: customerId,
+      name,
+      phone,
+      appartment,
+      address: addressLine,
+      street: addressLine,
+      landmark,
+      city,
+      state,
+      country,
+      pincode,
+      postal_code: pincode,
+      isDefault: false,
+      createdAt: FieldValue.serverTimestamp(),
+      createdByAdminId: req.user?.uid || null,
+    };
+
+    const ref = await db.collection('addresses').add(addressData);
+    return res.status(201).json({
+      id: ref.id,
+      ...addressData,
+      createdAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    if (error.status === 400) {
+      return res.status(400).json({ error: error.message });
+    }
+    console.error('Error creating customer address:', error);
+    return res.status(500).json({ error: 'Failed to save customer delivery address.' });
   }
 };

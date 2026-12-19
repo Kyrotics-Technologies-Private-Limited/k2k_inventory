@@ -30,7 +30,7 @@ interface InvoiceData {
   /** true when the item's GST rate was not recorded — figures need review */
   gstMissing: boolean;
   cgst: number;
-  sgst: number;
+  sgst: number;+
   igst: number;
   cessRate: number;
   invoiceValue: number;

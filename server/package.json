@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test tests/security.test.js tests/warehouseStockService.test.js tests/checkoutStockService.test.js tests/procurementPayments.test.js tests/vendorStatus.test.js tests/performance.test.js tests/offlineDistributors.test.js",
+    "test": "node --test tests/security.test.js tests/warehouseStockService.test.js tests/checkoutStockService.test.js tests/procurementPayments.test.js tests/vendorStatus.test.js tests/performance.test.js tests/offlineDistributors.test.js tests/assistedPackedStockService.test.js tests/assistedBlockers.test.js tests/assistedPhase2B.test.js tests/assistedPhase2C.test.js tests/assistedPhase3.test.js",
+    "test:assisted:emulator": "node --test --test-concurrency=1 tests/assistedPackedStock.emulator.test.js tests/assistedPhase2B.emulator.test.js tests/assistedPhase2C.emulator.test.js",
     "dev": "npm run dev:testing",
     "dev:testing": "npm run start:testing",
     "start:testing": "node --import \"data:text/javascript,process.env.APP_ENV='testing'\" index.js",

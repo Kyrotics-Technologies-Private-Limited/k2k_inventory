@@ -82,10 +82,11 @@ run_checks() {
   fi
   echo "[OK] Runtime service account verified: ${SERVICE_ACCOUNT}"
 
-  echo "[STEP 5/5] Running automated backend security test suite..."
+  echo "[STEP 5/5] Validating testing Cloud Run env and running backend test suite..."
   cd "${SCRIPT_DIR}"
+  node ./scripts/cloudRunEnv.js testing >/dev/null
   npm test
-  echo "[OK] All security unit and integration tests passed."
+  echo "[OK] Cloud Run environment config and all backend tests passed."
   echo ""
   echo ">>> ALL PRE-DEPLOYMENT CHECKS PASSED SUCCESSFULLY."
 }
@@ -100,6 +101,10 @@ run_deploy() {
   echo ""
 
   cd "${SCRIPT_DIR}"
+  local flags_file
+  flags_file=$(mktemp)
+  trap 'rm -f -- "$flags_file"' RETURN
+  node ./scripts/cloudRunEnv.js testing > "$flags_file"
 
   gcloud run deploy "${SERVICE_NAME}" \
     --source=. \
@@ -113,7 +118,7 @@ run_deploy() {
     --cpu=1 \
     --cpu-boost \
     --cpu-throttling \
-    --update-env-vars="NODE_ENV=production,APP_ENV=testing,FIREBASE_PROJECT_ID=${EXPECTED_PROJECT},FIREBASE_STORAGE_BUCKET=${EXPECTED_PROJECT}.firebasestorage.app,FRONTEND_URL=https://univillage-inventory-testing.web.app" \
+    --flags-file="$flags_file" \
     --quiet
 
   local service_url

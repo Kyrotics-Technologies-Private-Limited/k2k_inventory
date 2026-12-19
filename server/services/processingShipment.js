@@ -2,6 +2,7 @@ const axios = require('axios');
 const http = require('node:http');
 const https = require('node:https');
 const { serializeMilestones } = require('./orderMilestones');
+const { StockError } = require('./warehouseStockService');
 
 const keepAliveHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 20 });
 const keepAliveHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 20 });
@@ -9,6 +10,14 @@ const keepAliveHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 20 })
 // The storefront owns the courier credentials and commits the order status
 // alongside its AWB. Never forward a Firebase token to a caller-specified host.
 function storefrontOrigin() {
+  const configured = typeof process.env.STOREFRONT_API_URL === 'string' ? process.env.STOREFRONT_API_URL.trim() : '';
+  if (configured) {
+    const url = new URL(configured);
+    if (process.env.APP_ENV === 'production' && url.protocol !== 'https:') {
+      throw new StockError('Production STOREFRONT_API_URL must use HTTPS.', 503);
+    }
+    return url.origin;
+  }
   return process.env.APP_ENV === 'production'
     ? 'https://univillage-backend-hdnhw5l6lq-uc.a.run.app'
     : process.env.K_SERVICE
@@ -130,4 +139,271 @@ function bookingPending(order) {
   return ['pending', 'review'].includes(order.shipmentBooking?.state);
 }
 
-module.exports = { processOrder, bookingPending, refreshTracking, generateShippingLabel };
+const TERMINAL_LINK_STATES = new Set(['cancelled', 'canceled', 'expired', 'closed']);
+
+class StorefrontBridgeError extends StockError {
+  constructor(message, status = 503, code = 'storefront_bridge_error', extras = {}) {
+    super(message, status);
+    this.code = code;
+    Object.assign(this, extras);
+  }
+}
+
+function relayStorefrontError(error, fallbackStatus, fallbackCode, fallbackMessage) {
+  if (error instanceof StorefrontBridgeError) throw error;
+  if (error instanceof StockError) {
+    throw new StorefrontBridgeError(error.message, error.status, fallbackCode);
+  }
+  if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') {
+    throw new StorefrontBridgeError(
+      'Storefront payment service timed out. Check order status or retry safely.',
+      504,
+      'storefront_timeout',
+      { recoverable: true }
+    );
+  }
+  const status = error?.response?.status;
+  const body = error?.response?.data && typeof error.response.data === 'object' ? error.response.data : {};
+  const message = typeof body.message === 'string' && body.message ? body.message : fallbackMessage;
+  const code = typeof body.code === 'string' && body.code ? body.code : fallbackCode;
+
+  if (Number.isInteger(status) && status >= 400 && status <= 504) {
+    throw new StorefrontBridgeError(message, status, code, {
+      ...(body.orderId ? { orderId: body.orderId } : {}),
+      ...(body.intentId ? { intentId: body.intentId } : {}),
+      ...(body.providerLinkId ? { providerLinkId: body.providerLinkId } : {}),
+      ...(body.recoverable !== undefined ? { recoverable: body.recoverable } : {}),
+    });
+  }
+
+  throw new StorefrontBridgeError(fallbackMessage, fallbackStatus, fallbackCode);
+}
+
+/**
+ * Call the Storefront backend to calculate authoritative commercial pricing,
+ * verify customer identity/membership, validate delivery address ownership, and
+ * verify Shadowfax pincode serviceability.
+ */
+async function requestAssistedOrderQuote(payload, authorization) {
+  if (typeof authorization !== 'string' || !authorization.trim()) {
+    throw new StorefrontBridgeError('Authorization is required.', 401, 'unauthorized');
+  }
+  try {
+    const { data } = await axios.post(
+      `${storefrontOrigin()}/api/payments/admin/assisted-quote`,
+      payload,
+      {
+        headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        maxRedirects: 0,
+        timeout: 15000,
+        httpAgent: keepAliveHttpAgent,
+        httpsAgent: keepAliveHttpsAgent,
+      }
+    );
+    return data;
+  } catch (error) {
+    relayStorefrontError(
+      error,
+      503,
+      'assisted_quote_unavailable',
+      'Unable to obtain authoritative order quote from the Storefront service.'
+    );
+  }
+}
+
+/**
+ * Call the Storefront backend to create or safely recover a Razorpay Payment Link
+ * for an already-persisted Admin-Assisted order.
+ */
+async function generateAssistedPaymentLinkOnStorefront(
+  { orderId, expiresInSeconds, regenerateIfTerminal = false },
+  authorization
+) {
+  if (typeof orderId !== 'string' || !orderId || orderId.includes('/') || orderId === '.' || orderId === '..') {
+    throw new StorefrontBridgeError('Invalid order ID.', 400, 'invalid_order_id');
+  }
+  if (typeof authorization !== 'string' || !authorization.trim()) {
+    throw new StorefrontBridgeError('Authorization is required to generate a payment link.', 401, 'unauthorized');
+  }
+  try {
+    const { data } = await axios.post(
+      `${storefrontOrigin()}/api/payments/admin/assisted-links`,
+      { orderId, expiresInSeconds, regenerateIfTerminal },
+      {
+        headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        maxRedirects: 0,
+        timeout: 25000,
+        httpAgent: keepAliveHttpAgent,
+        httpsAgent: keepAliveHttpsAgent,
+      }
+    );
+    return data;
+  } catch (error) {
+    relayStorefrontError(
+      error,
+      503,
+      'payment_link_generation_failed',
+      'Unable to generate or confirm Razorpay Payment Link via Storefront service.'
+    );
+  }
+}
+
+/**
+ * Cancel an active Razorpay Payment Link through the Storefront backend before
+ * marking an unpaid assisted order cancelled in Firestore, preventing
+ * payment-after-cancellation conflicts.
+ */
+async function cancelAssistedPaymentLink(orderId, providerLinkId, authorization) {
+  if (typeof orderId !== 'string' || !orderId || orderId.includes('/') || orderId === '.' || orderId === '..') {
+    throw new StockError('Invalid order ID.', 400);
+  }
+  if (typeof providerLinkId !== 'string' || !/^plink_[A-Za-z0-9]+$/.test(providerLinkId)) {
+    throw new StockError('Invalid Razorpay payment link ID.', 400);
+  }
+  if (typeof authorization !== 'string' || !authorization.trim()) {
+    throw new StockError('Authorization is required to cancel an active payment link.', 401);
+  }
+
+  try {
+    const { data } = await axios.post(
+      `${storefrontOrigin()}/api/orders/${encodeURIComponent(orderId)}/cancel-payment-link`,
+      { providerLinkId },
+      {
+        headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        maxRedirects: 0,
+        timeout: 15000,
+        httpAgent: keepAliveHttpAgent,
+        httpsAgent: keepAliveHttpsAgent,
+      }
+    );
+    const state = String(data?.state || '').toLowerCase();
+    if (data?.cancelled !== true || !TERMINAL_LINK_STATES.has(state)) {
+      throw new StockError('Could not confirm payment-link cancellation. Order was not cancelled.', 503);
+    }
+    return { cancelled: true, state };
+  } catch (error) {
+    if (error instanceof StockError) throw error;
+    const status = error?.response?.status;
+    const message = error?.response?.data?.message;
+    if (status === 409) {
+      throw new StockError(
+        message || 'Payment link has already been paid or cannot be cancelled. Refresh order status first.',
+        409
+      );
+    }
+    if ([400, 401, 403, 404].includes(status) && message) {
+      throw new StockError(message, status);
+    }
+    throw new StockError(
+      'Could not cancel the Razorpay payment link. Order remains active so payment cannot occur after cancellation.',
+      503
+    );
+  }
+}
+
+async function checkPincodeServiceabilityOnStorefront(pincode) {
+  const cleanPin = typeof pincode === 'string' || typeof pincode === 'number' ? String(pincode).trim() : '';
+  if (!/^[1-9]\d{5}$/.test(cleanPin)) {
+    throw new StorefrontBridgeError('Enter a valid 6-digit Indian pincode.', 400, 'invalid_pincode');
+  }
+  try {
+    const { data } = await axios.get(
+      `${storefrontOrigin()}/api/logistics/serviceability`,
+      {
+        params: { pincode: cleanPin, service: 'customer_delivery' },
+        maxRedirects: 0,
+        timeout: 15000,
+        httpAgent: keepAliveHttpAgent,
+        httpsAgent: keepAliveHttpsAgent,
+      }
+    );
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    const entry = rows.find((row) => String(row?.pincode) === cleanPin) || rows[0];
+    return {
+      pincode: cleanPin,
+      serviceable: entry?.isServiceable === true,
+      services: Array.isArray(entry?.services) ? entry.services : [],
+    };
+  } catch (error) {
+    relayStorefrontError(
+      error,
+      503,
+      'serviceability_unavailable',
+      'Unable to verify delivery pincode serviceability right now.'
+    );
+  }
+}
+
+async function sendAssistedPaymentLinkSmsOnStorefront(orderId, authorization) {
+  if (typeof orderId !== 'string' || !orderId || orderId.includes('/') || orderId === '.' || orderId === '..') {
+    throw new StorefrontBridgeError('Invalid order ID.', 400, 'invalid_order_id');
+  }
+  if (typeof authorization !== 'string' || !authorization.trim()) {
+    throw new StorefrontBridgeError('Authorization is required.', 401, 'unauthorized');
+  }
+  try {
+    const { data } = await axios.post(
+      `${storefrontOrigin()}/api/payments/admin/assisted-links/${encodeURIComponent(orderId)}/notify-sms`,
+      {},
+      {
+        headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        maxRedirects: 0,
+        timeout: 15000,
+        httpAgent: keepAliveHttpAgent,
+        httpsAgent: keepAliveHttpsAgent,
+      }
+    );
+    return data;
+  } catch (error) {
+    relayStorefrontError(
+      error,
+      503,
+      'sms_notification_failed',
+      'Unable to trigger Razorpay payment link SMS notification.'
+    );
+  }
+}
+
+async function checkAssistedPaymentStatusOnStorefront(orderId, authorization) {
+  if (typeof orderId !== 'string' || !orderId || orderId.includes('/') || orderId === '.' || orderId === '..') {
+    throw new StorefrontBridgeError('Invalid order ID.', 400, 'invalid_order_id');
+  }
+  if (typeof authorization !== 'string' || !authorization.trim()) {
+    throw new StorefrontBridgeError('Authorization is required.', 401, 'unauthorized');
+  }
+  try {
+    const { data } = await axios.post(
+      `${storefrontOrigin()}/api/payments/admin/assisted-links/${encodeURIComponent(orderId)}/check-status`,
+      {},
+      {
+        headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        maxRedirects: 0,
+        timeout: 25000,
+        httpAgent: keepAliveHttpAgent,
+        httpsAgent: keepAliveHttpsAgent,
+      }
+    );
+    return data;
+  } catch (error) {
+    relayStorefrontError(
+      error,
+      503,
+      'payment_status_check_failed',
+      'Unable to check Razorpay payment status right now.'
+    );
+  }
+}
+
+module.exports = {
+  processOrder,
+  bookingPending,
+  refreshTracking,
+  generateShippingLabel,
+  cancelAssistedPaymentLink,
+  StorefrontBridgeError,
+  requestAssistedOrderQuote,
+  generateAssistedPaymentLinkOnStorefront,
+  checkPincodeServiceabilityOnStorefront,
+  sendAssistedPaymentLinkSmsOnStorefront,
+  checkAssistedPaymentStatusOnStorefront,
+};

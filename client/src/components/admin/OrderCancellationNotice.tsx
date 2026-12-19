@@ -5,13 +5,26 @@ export function OrderCancellationNotice({
   order,
   cancelledDateText,
 }: {
-  order: Pick<Order, "cancelledDate" | "warehouseRestockReviewRequired" | "restocked">;
+  order: Pick<
+    Order,
+    | "cancelledDate"
+    | "warehouseRestockReviewRequired"
+    | "restocked"
+    | "orderSource"
+    | "stockDeductionStatus"
+    | "paymentReconciliation"
+  >;
   cancelledDateText?: string;
 }) {
   const showRestockedBadge = Boolean(order.restocked && !order.warehouseRestockReviewRequired);
-  const message = order.warehouseRestockReviewRequired
-    ? "Check the physical stock returned for this pre-cutover order and reconcile it in Stock Management."
-    : order.restocked
+  const message =
+    order.orderSource === "admin_assisted" && order.paymentReconciliation?.required
+      ? `Late payment (${order.paymentReconciliation.paymentId || "captured"}) was detected after cancellation and flagged for manual reconciliation. No packed stock was deducted or restored.`
+      : order.orderSource === "admin_assisted" && order.stockDeductionStatus !== "deducted"
+      ? "Cancelled before payment deduction. Active payment link was cancelled and no packed stock was restored."
+      : order.warehouseRestockReviewRequired
+      ? "Check the physical stock returned for this pre-cutover order and reconcile it in Stock Management."
+      : order.restocked
       ? "Reserved items have been restocked to inventory."
       : "Verify stock in Stock Management.";
 

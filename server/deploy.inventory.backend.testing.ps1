@@ -80,15 +80,20 @@ function Run-Checks {
     }
     Write-Host "[OK] Runtime service account verified: $SERVICE_ACCOUNT" -ForegroundColor Green
 
-    Write-Host "[STEP 5/5] Running automated backend security test suite..." -ForegroundColor Yellow
+    Write-Host "[STEP 5/5] Validating testing Cloud Run env and running backend test suite..." -ForegroundColor Yellow
     Push-Location $ScriptDir
     try {
+        $null = node ./scripts/cloudRunEnv.js testing
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Cloud Run testing environment validation failed (check WAREHOUSE_VARIANTS)."
+            exit 1
+        }
         npm test
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Backend test suite failed with exit code $LASTEXITCODE."
             exit 1
         }
-        Write-Host "[OK] All security unit and integration tests passed." -ForegroundColor Green
+        Write-Host "[OK] Cloud Run environment config and all backend tests passed." -ForegroundColor Green
     }
     finally {
         Pop-Location
@@ -108,7 +113,14 @@ function Run-Deploy {
     Write-Host ""
 
     Push-Location $ScriptDir
+    $flagsFile = [IO.Path]::GetTempFileName()
     try {
+        $runtimeEnv = node ./scripts/cloudRunEnv.js testing | Out-String
+        if ($LASTEXITCODE -ne 0 -or -not $runtimeEnv) {
+            Write-Error "Failed to generate testing Cloud Run environment flags."
+            exit 1
+        }
+        [IO.File]::WriteAllText($flagsFile, $runtimeEnv)
         gcloud run deploy $SERVICE_NAME `
             --source=. `
             --region=$REGION `
@@ -121,7 +133,7 @@ function Run-Deploy {
             --cpu=1 `
             --cpu-boost `
             --cpu-throttling `
-            --update-env-vars="NODE_ENV=production,APP_ENV=testing,FIREBASE_PROJECT_ID=$EXPECTED_PROJECT,FIREBASE_STORAGE_BUCKET=$EXPECTED_PROJECT.firebasestorage.app,FRONTEND_URL=https://univillage-inventory-testing.web.app" `
+            "--flags-file=$flagsFile" `
             --quiet
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Cloud Run deployment failed with exit code $LASTEXITCODE."
@@ -129,6 +141,7 @@ function Run-Deploy {
         }
     }
     finally {
+        if (Test-Path -LiteralPath $flagsFile) { Remove-Item -LiteralPath $flagsFile -Force }
         Pop-Location
     }
 

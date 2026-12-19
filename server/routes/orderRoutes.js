@@ -12,11 +12,24 @@ const {
   adminUpdateOrderStatus,
   adminGetOrderById,
   getOrGenerateInvoice,
+  adminCreateAssistedOrder,
+  adminRetryAssistedPaymentLink,
+  adminGetAssistedOrderById,
+  adminGetAssistedCatalog,
+  adminCheckAssistedServiceability,
+  adminQuoteAssistedOrder,
+  adminNotifyAssistedPaymentLinkSms,
+  adminCheckAssistedPaymentStatus,
+  internalDeductAssistedPayment,
 } = require('../controllers/orderController');
 
 const firebaseAuth = require('../middleware/firebaseAuth');
 const requireAdmin = require('../middleware/requireAdmin');
+const { requireAssistedServiceAuth } = require('../services/assistedInternalAuth');
 const { refreshTracking, generateShippingLabel } = require('../services/processingShipment');
+
+// Storefront -> Inventory internal backend integration (HMAC-SHA256 service auth, no Firebase user token).
+router.post('/internal/assisted/:orderId/deduct-payment', requireAssistedServiceAuth, internalDeductAssistedPayment);
 
 // Temporary label links are private, including error responses.
 router.post('/:orderId/shipping-label', (_req, res, next) => {
@@ -31,6 +44,14 @@ router.use(firebaseAuth);
 router.get('/', requireAdmin, getAllOrdersForAdmin);
 router.post('/admin/offline', requireAdmin, adminCreateOfflineOrder);
 router.post('/admin/offline/:orderId/payments', requireAdmin, adminRecordOfflineOrderPayment);
+router.get('/admin/assisted/catalog', requireAdmin, adminGetAssistedCatalog);
+router.get('/admin/assisted/serviceability', requireAdmin, adminCheckAssistedServiceability);
+router.post('/admin/assisted/quote', requireAdmin, adminQuoteAssistedOrder);
+router.post('/admin/assisted', requireAdmin, adminCreateAssistedOrder);
+router.get('/admin/assisted/:orderId', requireAdmin, adminGetAssistedOrderById);
+router.post('/admin/assisted/:orderId/payment-link', requireAdmin, adminRetryAssistedPaymentLink);
+router.post('/admin/assisted/:orderId/notify-sms', requireAdmin, adminNotifyAssistedPaymentLinkSms);
+router.post('/admin/assisted/:orderId/check-payment', requireAdmin, adminCheckAssistedPaymentStatus);
 // Register the specific customer route before the parameterized admin route.
 router.get('/my-orders', getAllOrders);
 router.get('/:orderId/invoice', requireAdmin, getOrGenerateInvoice);

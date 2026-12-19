@@ -73,4 +73,4 @@ function customerDirectory(users, storedPhones) {
   }).map(user => ({ ...user, historicalProfileIds: history.get(user.id) || [] }));
 }
 
-module.exports = { account, ownerId, profilesForOrders, verifiedPhones, customerDirectory };
+module.exports = { account, ownerId, profilesForOrders, verifiedPhones, customerDirectory, indianPhone };

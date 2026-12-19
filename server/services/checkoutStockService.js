@@ -8,13 +8,13 @@ function lineQuantity(value) {
   return value;
 }
 
-function collectDemand(lines) {
+function collectDemand(lines, customMappings) {
   const warehouse = {};
   const metadata = {};
   for (const { productId, variantId, quantity } of lines) {
     if (!documentId(productId) || !documentId(variantId)) throw new StockError('Invalid product or variant.');
     const amount = lineQuantity(quantity);
-    const target = resolvePackagedStockTarget(productId, variantId);
+    const target = resolvePackagedStockTarget(productId, variantId, customMappings);
     warehouse[target.item] = lineQuantity((warehouse[target.item] ?? 0) + amount * target.bottles);
     if (target.productId && target.variantId) {
       metadata[target.item] = { productId: target.productId, variantId: target.variantId };
@@ -29,9 +29,19 @@ function variantKey(productId, variantId) {
 
 function comboComponents(combo, count) {
   if (!Array.isArray(combo.items) || !combo.items.length) throw new StockError('Combo has no components.', 409);
-  return combo.items.map(({ productId, variantId, quantity }) => ({
-    productId, variantId, quantity: lineQuantity(lineQuantity(quantity) * count),
-  }));
+  return combo.items.map(component => {
+    if (!component || typeof component !== 'object' || Array.isArray(component)) {
+      throw new StockError('Combo contains an invalid component.', 409);
+    }
+    if (component.comboId !== undefined || component.combo_id !== undefined || component.isCombo === true) {
+      throw new StockError('Nested combos are not supported.', 409);
+    }
+    return {
+      productId: component.productId,
+      variantId: component.variantId,
+      quantity: lineQuantity(lineQuantity(component.quantity) * count),
+    };
+  });
 }
 
 async function readVariants(transaction, lines) {
@@ -41,12 +51,17 @@ async function readVariants(transaction, lines) {
   return new Map(docs.map(doc => [doc.ref.path, doc]));
 }
 
-function writeInventory(transaction, orderRef, actorId, type, warehouse) {
+function writeInventory(transaction, orderRef, actorId, type, warehouse, extraDetails = {}) {
   if (!warehouse.length) return;
   const timestamp = FieldValue.serverTimestamp();
   writeChanges(transaction, warehouse, timestamp);
   transaction.create(db.collection('stockMovements').doc(`${type}-${orderRef.id}`), {
-    type, source: { orderId: orderRef.id }, details: {}, changes: warehouse, actorId, postedAt: timestamp,
+    type,
+    source: { orderId: orderRef.id },
+    details: { ...extraDetails },
+    changes: warehouse,
+    actorId,
+    postedAt: timestamp,
   });
 }
 
@@ -78,14 +93,22 @@ async function deductOrderStock(transaction, orderRef, items, actorId, options =
         price = Math.round(num * 100) / 100;
       }
       orderLines.push({
-        ...item, comboId, quantity, name, productName: name, price, unit_price: price,
+        ...item,
+        itemType: 'combo',
+        comboId,
+        quantity,
+        name,
+        productName: name,
+        price,
+        unit_price: price,
         ...(options.allowCustomPrice ? { effective_unit_price: price, catalog_price: catalogPrice, original_price: catalogPrice } : {}),
-        image: combo.images?.main ?? '', gstPercentage: combo.pricing?.gstPercentage ?? 0,
+        image: combo.images?.main ?? '',
+        gstPercentage: combo.pricing?.gstPercentage ?? 0,
         stockComponents: included,
       });
     } else {
       const line = { productId: item.productId ?? item.product_id, variantId: item.variantId ?? item.variant_id, quantity };
-      orderLines.push({ ...item, ...line });
+      orderLines.push({ ...item, itemType: 'product', ...line });
       components.push(line);
     }
   }
@@ -113,9 +136,14 @@ async function deductOrderStock(transaction, orderRef, items, actorId, options =
 }
 
 async function restoreOrderStock(transaction, orderRef, order, actorId) {
+  if (order?.restocked) return false;
+  if (order?.orderSource === 'admin_assisted' && order.stockDeductionStatus !== 'deducted') {
+    return false;
+  }
+
   // Historical orders placed before packaged-stock tracking have no stockDeduction snapshot.
-  if (!order.stockDeduction) {
-    const hasItems = Array.isArray(order.items) && order.items.some(
+  if (!order?.stockDeduction) {
+    const hasItems = Array.isArray(order?.items) && order.items.some(
       item => item.comboId || item.combo_id || item.isCombo || (item.productId && item.variantId),
     );
     return hasItems;
@@ -123,6 +151,19 @@ async function restoreOrderStock(transaction, orderRef, order, actorId) {
 
   const warehouseDeltas = { ...(order.stockDeduction.warehouse || {}) };
   const metadata = { ...(order.stockDeduction.metadata || {}) };
+
+  // Ensure non-warehouse assisted items carry variant metadata if snapshot recorded componentVariants.
+  if (Array.isArray(order.packedDemandSnapshot?.componentVariants)) {
+    for (const v of order.packedDemandSnapshot.componentVariants) {
+      if (!v?.stockItem || !Object.hasOwn(warehouseDeltas, v.stockItem)) continue;
+      if (!metadata[v.stockItem] && v.productId && v.variantId) {
+        const target = resolvePackagedStockTarget(v.productId, v.variantId);
+        if (target.productId && target.variantId) {
+          metadata[target.item] = { productId: target.productId, variantId: target.variantId };
+        }
+      }
+    }
+  }
 
   // Support pre-migration orders whose stockDeduction stored non-warehouse lines in variants[]
   if (Array.isArray(order.stockDeduction.variants) && order.stockDeduction.variants.length) {
@@ -157,4 +198,11 @@ async function getComboAvailability(combos) {
   });
 }
 
-module.exports = { deductOrderStock, restoreOrderStock, getComboAvailability };
+module.exports = {
+  collectDemand,
+  comboComponents,
+  writeInventory,
+  deductOrderStock,
+  restoreOrderStock,
+  getComboAvailability,
+};
