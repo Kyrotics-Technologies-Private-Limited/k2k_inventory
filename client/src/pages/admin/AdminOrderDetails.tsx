@@ -5,7 +5,7 @@ import { useParams, useNavigate, Link } from "react-router-dom";
 import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import { DeliveryTracking } from "../../components/admin/DeliveryTracking";
 import { OrderProgress } from "../../components/admin/OrderProgress";
-import { applyTracking, mergeRefreshedOrder } from "../../utils/shipment";
+import { mergeRefreshedOrder } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
 import {
@@ -840,9 +840,7 @@ const AdminOrderDetailsPage: React.FC = () => {
               </p>
             </div>
           ) : (
-            <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)} onUpdate={data => {
-              setOrder(prev => prev && applyTracking(prev, data));
-            }} />
+            <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)} />
           )}
         </div>
 

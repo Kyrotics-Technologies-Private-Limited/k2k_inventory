@@ -6,7 +6,7 @@ const admin = require('firebase-admin');
 const { generateInvoicePdf, formatInvoiceNumber } = require('../services/invoicePdf');
 const { availableOrderNumber } = require('../services/orderNumber');
 const { processOrder, bookingPending, refreshTracking, cancelAssistedPaymentLink, checkPincodeServiceabilityOnStorefront } = require('../services/processingShipment');
-const { isShadowfaxManaged, isCarrierStage, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
+const { isShadowfaxManaged, isCarrierStage, requiresShadowfaxForwardUpdates, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
 const { bucket, auth } = require('../firebase/firebase-config');
 const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
@@ -725,7 +725,7 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       const intentSnap = intentRef ? await transaction.get(intentRef) : null;
       const isOffline = order.orderChannel === 'offline';
       const managed = !isOffline && isShadowfaxManaged(order);
-      if (managed && isCarrierStage(nextStatus)) {
+      if (!isOffline && requiresShadowfaxForwardUpdates(order) && isCarrierStage(nextStatus)) {
         throw new StockError(SHADOWFAX_MANAGED_MESSAGE, 409);
       }
       if (previous === nextStatus) return;
