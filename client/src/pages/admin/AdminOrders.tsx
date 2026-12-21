@@ -22,7 +22,6 @@ import {
   isAssistedFulfillableOrder,
   isAssistedOnlineWorkflowOrder,
   isAssistedOrder,
-  isTestModeEnvironment,
 } from "../../utils/assistedOrder";
 
 function OrderAction({ label, orderId, children, className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
@@ -459,12 +458,6 @@ const AdminOrdersPage: React.FC = () => {
         }
         actions={
           <div className="flex flex-wrap items-center gap-2.5">
-            {activeTab === "assisted" && isTestModeEnvironment() && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                Test Mode
-              </span>
-            )}
             {activeTab === "offline" ? (
               <button
                 type="button"

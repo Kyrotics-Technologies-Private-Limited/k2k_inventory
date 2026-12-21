@@ -6,6 +6,7 @@ process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
 
 const { db } = require('../firebase/firebase-config');
 const { setVendorStatus } = require('../routes/vendorRoutes');
+const { partyFields } = require('../routes/vendorHelpers');
 const { createForVendor } = require('../routes/procurementRoutes');
 
 const records = new Map();
@@ -100,4 +101,88 @@ test('setVendorStatus disables and re-enables vendor and blocks procurements whi
     },
   });
   assert.equal(createdId, 'cccccccc-cccc-cccc-cccc-cccccccccccc');
+});
+
+test('partyFields allows optional PAN and Aadhaar for both Individual/Unregistered and Business vendors while validating format when provided', () => {
+  const individual = partyFields({
+    category: 'Individual/Unregistered',
+    name: 'Ramesh Kumar',
+    phone: '+91 98765 43210',
+    role: 'Farmer',
+    village: 'Rampur',
+    district: 'Nadia',
+    state: 'West Bengal',
+    pincode: '741101',
+    aadharNumber: '',
+    pan: '',
+  }, { entityLabel: 'vendor', roleLabel: 'supplier role', roles: ['Farmer', 'Aggregator', 'Local Supplier'] });
+  assert.equal(individual.pan, '');
+  assert.equal(individual.aadharNumber, '');
+
+  const business = partyFields({
+    category: 'Business',
+    name: 'Green Harvest Foods Pvt. Ltd.',
+    proprietorName: 'Sita Devi',
+    businessType: 'Private Limited Company',
+    contactName: 'Sita Devi',
+    phone: '+91 98765 43210',
+    village: 'Rampur',
+    district: 'Nadia',
+    state: 'West Bengal',
+    pincode: '741101',
+    gstRegistered: 'Not provided',
+  }, { entityLabel: 'vendor', roleLabel: 'supplier role', roles: ['Farmer', 'Aggregator', 'Local Supplier'] });
+  assert.equal(business.pan, '');
+  assert.equal(business.aadharNumber, '');
+
+  const withIds = partyFields({
+    category: 'Business',
+    name: 'Green Harvest Foods Pvt. Ltd.',
+    proprietorName: 'Sita Devi',
+    businessType: 'Private Limited Company',
+    contactName: 'Sita Devi',
+    phone: '+91 98765 43210',
+    village: 'Rampur',
+    district: 'Nadia',
+    state: 'West Bengal',
+    pincode: '741101',
+    aadharNumber: '123456789012',
+    gstRegistered: 'Not provided',
+    pan: 'abcde1234f',
+  }, { entityLabel: 'vendor', roleLabel: 'supplier role', roles: ['Farmer', 'Aggregator', 'Local Supplier'] });
+  assert.equal(withIds.pan, 'ABCDE1234F');
+  assert.equal(withIds.aadharNumber, '123456789012');
+
+  assert.throws(() => partyFields({
+    category: 'Individual/Unregistered',
+    name: 'Ramesh Kumar',
+    phone: '+91 98765 43210',
+    role: 'Farmer',
+    village: 'Rampur',
+    district: 'Nadia',
+    state: 'West Bengal',
+    pincode: '741101',
+    pan: 'INVALID',
+  }, { entityLabel: 'vendor', roleLabel: 'supplier role', roles: ['Farmer', 'Aggregator', 'Local Supplier'] }), {
+    message: 'Enter a valid PAN.',
+    status: 400,
+  });
+
+  assert.throws(() => partyFields({
+    category: 'Business',
+    name: 'Green Harvest Foods Pvt. Ltd.',
+    proprietorName: 'Sita Devi',
+    businessType: 'Private Limited Company',
+    contactName: 'Sita Devi',
+    phone: '+91 98765 43210',
+    village: 'Rampur',
+    district: 'Nadia',
+    state: 'West Bengal',
+    pincode: '741101',
+    gstRegistered: 'Not provided',
+    aadharNumber: '12345',
+  }, { entityLabel: 'vendor', roleLabel: 'supplier role', roles: ['Farmer', 'Aggregator', 'Local Supplier'] }), {
+    message: 'Enter a valid Aadhaar number.',
+    status: 400,
+  });
 });

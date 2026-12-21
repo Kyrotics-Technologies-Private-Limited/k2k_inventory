@@ -19,7 +19,6 @@ import {
   formatInr,
   formatIstDateTime,
   hasActivePaymentLink,
-  isTestModeEnvironment,
 } from "../../../utils/assistedOrder";
 
 interface BannerProps {
@@ -165,7 +164,6 @@ export function AssistedPaymentSection({
   onRetryOrRegenerateLink,
 }: PaymentSectionProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const testMode = isTestModeEnvironment();
   const state = deriveAssistedLifecycleState(order);
   const payBadge = deriveAssistedPaymentBadge(order);
   const shortUrl = order.paymentLink?.shortUrl || "";
@@ -202,7 +200,7 @@ export function AssistedPaymentSection({
         <div className="flex items-center justify-between gap-2">
           <span className="text-gray-500">Method</span>
           <span className="font-semibold text-gray-900">
-            Razorpay Payment Link {testMode ? "(Test Mode)" : "(Live Mode)"}
+            Razorpay Payment Link
           </span>
         </div>
 

@@ -1284,11 +1284,11 @@ function VendorForm({ vendor }: { vendor?: Vendor }) {
 
       <Section
         title="Tax and identity"
-        subtitle={business ? "Mandatory PAN, Aadhaar, and optional GST registration" : "Mandatory PAN and Aadhaar identity details"}
+        subtitle={business ? "Optional PAN, Aadhaar, and GST registration details" : "Optional PAN and Aadhaar identity details"}
         icon={<ShieldCheck className="h-4 w-4" />}
         accent="violet"
       >
-        <Field label="PAN *" hint="10 characters">
+        <Field label="PAN" hint="Optional · 10 characters">
           <input
             className={`${input} font-mono uppercase tracking-wider`}
             name="pan"
@@ -1298,10 +1298,9 @@ function VendorForm({ vendor }: { vendor?: Vendor }) {
             title="Enter a valid 10-character PAN (e.g., ABCDE1234F)"
             placeholder="ABCDE1234F"
             autoComplete="off"
-            required
           />
         </Field>
-        <Field label="Aadhaar number *" hint="12 digits">
+        <Field label="Aadhaar number" hint="Optional · 12 digits">
           <input
             className={`${input} font-mono tracking-wider`}
             name="aadharNumber"
@@ -1312,7 +1311,6 @@ function VendorForm({ vendor }: { vendor?: Vendor }) {
             title="Enter a 12-digit Aadhaar number"
             placeholder="123456789012"
             autoComplete="off"
-            required
           />
         </Field>
         {business && <>

@@ -39,7 +39,6 @@ import {
   calculateDraftSpecialDiscountAmount,
   formatInr,
   formatSavedAddressOptionLabel,
-  isTestModeEnvironment,
   pickDefaultSavedAddress,
   resolveAssistedComboUnitPrice,
   resolveAssistedVariantUnitPrice,
@@ -346,7 +345,6 @@ function AssistedPricingSummary({
 
 export default function CreateAssistedOrder() {
   const navigate = useNavigate();
-  const testMode = isTestModeEnvironment();
 
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -1136,12 +1134,6 @@ export default function CreateAssistedOrder() {
           </nav>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">Create Assisted Order</h1>
-            {testMode && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
-                <ShieldCheck className="h-3.5 w-3.5 text-amber-600" />
-                Razorpay Test Mode
-              </span>
-            )}
           </div>
         </div>
 
@@ -2142,11 +2134,6 @@ export default function CreateAssistedOrder() {
                         <div className="text-[11px] text-slate-500">Secure online payment through Razorpay.</div>
                       </div>
                     </div>
-                    {testMode && (
-                      <span className="shrink-0 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                        Test Mode
-                      </span>
-                    )}
                   </div>
                   <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs flex items-center justify-between">
                     <span className="text-slate-600">Payment Link Recipient</span>

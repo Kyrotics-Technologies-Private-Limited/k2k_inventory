@@ -13,14 +13,6 @@ export function isAssistedOrder(order?: Partial<Order> | null): boolean {
   return order?.orderSource === "admin_assisted";
 }
 
-export function isTestModeEnvironment(): boolean {
-  return Boolean(
-    import.meta.env.DEV ||
-      import.meta.env.MODE === "testing" ||
-      import.meta.env.VITE_FIREBASE_PROJECT_ID === "univillage-testing-a640c"
-  );
-}
-
 export function formatInr(amount: number | undefined | null): string {
   const num = Number(amount ?? 0);
   return `₹${(Number.isFinite(num) ? num : 0).toLocaleString("en-IN", {

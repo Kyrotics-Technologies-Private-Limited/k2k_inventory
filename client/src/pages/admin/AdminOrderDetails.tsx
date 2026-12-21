@@ -44,7 +44,7 @@ import {
   Layers,
 } from "lucide-react";
 import { AssistedLifecycleBanner, AssistedPaymentSection } from "../../components/admin/assisted/AssistedPaymentSection";
-import { isAssistedFulfillableOrder, isAssistedOrder, isTestModeEnvironment } from "../../utils/assistedOrder";
+import { isAssistedFulfillableOrder, isAssistedOrder } from "../../utils/assistedOrder";
 
 const ORDER_STATUSES: { status: OrderStatus; label: string; desc: string }[] = [
   { status: "placed", label: "Placed", desc: "Order has been received" },
@@ -514,12 +514,6 @@ const AdminOrderDetailsPage: React.FC = () => {
         backText="Back to Orders"
         actions={
           <div className="flex flex-wrap items-center gap-2.5">
-            {assistedOrder && isTestModeEnvironment() && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                Test Mode
-              </span>
-            )}
             <button
               onClick={() => copyToClipboard(order.orderNumber || order.id, "order-number")}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg bg-gray-100 text-gray-700 hover:bg-gray-200 transition cursor-pointer"

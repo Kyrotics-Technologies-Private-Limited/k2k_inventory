@@ -6,7 +6,6 @@ import {
   buildWhatsAppPaymentUrl,
   formatInr,
   formatIstDateTime,
-  isTestModeEnvironment,
 } from "../../../utils/assistedOrder";
 
 interface Props {
@@ -68,11 +67,6 @@ export function PaymentLinkSuccessModal({
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {isTestModeEnvironment() && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                  Test Mode
-                </span>
-              )}
               <button
                 type="button"
                 onClick={onClose}
@@ -146,9 +140,7 @@ export function PaymentLinkSuccessModal({
                 </button>
               </div>
               <p className="text-xs text-slate-500">
-                {isTestModeEnvironment()
-                  ? "Customer opens the official Razorpay Test Mode payment page (simulated success/failure scenarios available)."
-                  : "Customer opens the official Razorpay Live Mode payment page to complete payment."}
+                Customer opens the official Razorpay Live Mode payment page to complete payment.
               </p>
               <p className={`text-xs ${smsSent ? "text-emerald-700" : "text-slate-500"}`}>
                 {smsSent

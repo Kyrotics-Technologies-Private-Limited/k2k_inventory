@@ -168,8 +168,8 @@ function partyFields(body, { entityLabel = 'vendor', roleLabel = 'supplier role'
     district,
     state,
     pincode,
-    pan: field(typeof body.pan === 'string' ? body.pan.toUpperCase() : body.pan, 'PAN', { required: true, max: 10, pattern: /^[A-Z]{5}\d{4}[A-Z]$/ }),
-    aadharNumber: field(body.aadharNumber, 'Aadhaar number', { required: true, max: 12, pattern: /^\d{12}$/ }),
+    pan: field(typeof body.pan === 'string' ? body.pan.toUpperCase() : body.pan, 'PAN', { max: 10, pattern: /^[A-Z]{5}\d{4}[A-Z]$/ }),
+    aadharNumber: field(body.aadharNumber, 'Aadhaar number', { max: 12, pattern: /^\d{12}$/ }),
     gstRegistered,
     gstin: business && gstRegistered === 'Yes'
       ? field(typeof body.gstin === 'string' ? body.gstin.toUpperCase() : body.gstin, 'GSTIN', { required: true, pattern: /^\d{2}[A-Z0-9]{13}$/ })
