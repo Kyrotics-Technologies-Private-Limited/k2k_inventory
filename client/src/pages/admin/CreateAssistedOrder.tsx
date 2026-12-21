@@ -12,9 +12,9 @@ import {
   Link2,
   MapPin,
   Package,
+  Pencil,
   RefreshCw,
   Search,
-  ShieldCheck,
   Trash2,
   Truck,
   X,
@@ -366,6 +366,8 @@ export default function CreateAssistedOrder() {
   const [savedAddresses, setSavedAddresses] = useState<CustomerAddress[]>([]);
   const [selectedAddressId, setSelectedAddressId] = useState("");
   const [addingNewAddress, setAddingNewAddress] = useState(false);
+  const [editingSavedAddress, setEditingSavedAddress] = useState(false);
+  const isEditingOrAddingAddress = addingNewAddress || editingSavedAddress;
   const [newAddress, setNewAddress] = useState({
     name: "",
     phone: "",
@@ -521,6 +523,7 @@ export default function CreateAssistedOrder() {
     setSavedAddresses([]);
     setSelectedAddressId("");
     setAddingNewAddress(false);
+    setEditingSavedAddress(false);
     setServiceabilityState({ loading: false, pincode: "", serviceable: null, error: "" });
     setQuote(null);
     setQuoteError("");
@@ -540,6 +543,7 @@ export default function CreateAssistedOrder() {
     setSavedAddresses([]);
     setSelectedAddressId("");
     setAddingNewAddress(false);
+    setEditingSavedAddress(false);
     setQuote(null);
     setQuoteError("");
     setSubmitError("");
@@ -591,16 +595,16 @@ export default function CreateAssistedOrder() {
   };
 
   const activeAddressObject = useMemo(() => {
-    if (!addingNewAddress && selectedAddressId) {
+    if (!isEditingOrAddingAddress && selectedAddressId) {
       return savedAddresses.find((a) => a.id === selectedAddressId) || null;
     }
     return null;
-  }, [addingNewAddress, savedAddresses, selectedAddressId]);
+  }, [isEditingOrAddingAddress, savedAddresses, selectedAddressId]);
 
   const activePincode = useMemo(() => {
-    if (addingNewAddress) return newAddress.pincode.trim();
+    if (isEditingOrAddingAddress) return newAddress.pincode.trim();
     return String(activeAddressObject?.pincode || activeAddressObject?.postal_code || "").trim();
-  }, [addingNewAddress, newAddress.pincode, activeAddressObject]);
+  }, [isEditingOrAddingAddress, newAddress.pincode, activeAddressObject]);
 
   // Verify delivery pincode serviceability whenever active pincode changes
   useEffect(() => {
@@ -617,7 +621,7 @@ export default function CreateAssistedOrder() {
           if (!active) return;
           setServiceabilityState({
             loading: false,
-            pincode: res.pincode,
+            pincode: res.pincode || activePincode,
             serviceable: res.serviceable,
             error: "",
           });
@@ -661,7 +665,7 @@ export default function CreateAssistedOrder() {
   }, [aggregatedDemand, stockBalances]);
 
   const newAddressReadyForQuote =
-    addingNewAddress &&
+    isEditingOrAddingAddress &&
     newAddress.name.trim().length >= 1 &&
     /^(?:\+?91|0)?[6-9]\d{9}$/.test(newAddress.phone.replace(/[\s()-]/g, "")) &&
     newAddress.address.trim().length >= 3 &&
@@ -671,11 +675,11 @@ export default function CreateAssistedOrder() {
 
   const quotePayload = useMemo(() => {
     if (!selectedCustomerId || selectedLines.length === 0) return null;
-    if (!addingNewAddress && !selectedAddressId) return null;
-    if (addingNewAddress && !newAddressReadyForQuote) return null;
+    if (!isEditingOrAddingAddress && !selectedAddressId) return null;
+    if (isEditingOrAddingAddress && !newAddressReadyForQuote) return null;
     return {
       customerId: selectedCustomerId,
-      ...(addingNewAddress
+      ...(isEditingOrAddingAddress
         ? {
             address: {
               name: newAddress.name.trim(),
@@ -707,7 +711,7 @@ export default function CreateAssistedOrder() {
   }, [
     selectedCustomerId,
     selectedLines,
-    addingNewAddress,
+    isEditingOrAddingAddress,
     selectedAddressId,
     newAddressReadyForQuote,
     newAddress,
@@ -780,6 +784,7 @@ export default function CreateAssistedOrder() {
       setSavedAddresses((prev) => [saved, ...prev]);
       setSelectedAddressId(saved.id);
       setAddingNewAddress(false);
+      setEditingSavedAddress(false);
       toast.success("Delivery address saved to customer profile.");
     } catch (err) {
       toast.error(extractApiError(err, "Failed to save delivery address.").message);
@@ -1376,25 +1381,55 @@ export default function CreateAssistedOrder() {
                   <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-700">Delivery Address</h2>
                 </div>
                 {selectedCustomerId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddingNewAddress((prev) => {
-                        const next = !prev;
-                        if (next && customerProfile && !newAddress.name) {
-                          setNewAddress((p) => ({
-                            ...p,
-                            name: customerProfile.name || "",
-                            phone: customerProfile.phone ? customerProfile.phone.replace(/^\+?91/, "") : "",
-                          }));
-                        }
-                        return next;
-                      });
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-600 hover:bg-blue-50 cursor-pointer"
-                  >
-                    {addingNewAddress && savedAddresses.length > 0 ? "Choose Saved Address" : "+ Add New Address"}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {!addingNewAddress && (activeAddressObject || editingSavedAddress) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingSavedAddress) {
+                            setEditingSavedAddress(false);
+                          } else if (activeAddressObject) {
+                            setNewAddress({
+                              name: activeAddressObject.name || customerProfile?.name || "",
+                              phone: String(activeAddressObject.phone || customerProfile?.phone || "").replace(/^\+?91/, ""),
+                              appartment: activeAddressObject.appartment || activeAddressObject.apartment || "",
+                              address: activeAddressObject.address || activeAddressObject.street || "",
+                              landmark: activeAddressObject.landmark || "",
+                              city: activeAddressObject.city || "",
+                              state: activeAddressObject.state || "West Bengal",
+                              country: activeAddressObject.country || "India",
+                              pincode: String(activeAddressObject.pincode || activeAddressObject.postal_code || ""),
+                            });
+                            setEditingSavedAddress(true);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        {editingSavedAddress ? "Cancel Edit" : "Edit Address"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingSavedAddress(false);
+                        setAddingNewAddress((prev) => {
+                          const next = !prev;
+                          if (next && customerProfile && !newAddress.name) {
+                            setNewAddress((p) => ({
+                              ...p,
+                              name: customerProfile.name || "",
+                              phone: customerProfile.phone ? customerProfile.phone.replace(/^\+?91/, "") : "",
+                            }));
+                          }
+                          return next;
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-600 hover:bg-blue-50 cursor-pointer"
+                    >
+                      {addingNewAddress && savedAddresses.length > 0 ? "Choose Saved Address" : "+ Add New Address"}
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -1404,7 +1439,7 @@ export default function CreateAssistedOrder() {
                     <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-blue-600" />
                     Loading saved delivery addresses…
                   </div>
-                ) : !addingNewAddress ? (
+                ) : !isEditingOrAddingAddress ? (
                   <div className="space-y-3">
                     <div>
                       <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
@@ -1576,11 +1611,41 @@ export default function CreateAssistedOrder() {
                         </span>
                         <input
                           type="text"
+                          list="assisted-city-options"
                           className={inputClass}
                           value={newAddress.city}
                           onChange={(e) => setNewAddress((p) => ({ ...p, city: e.target.value }))}
-                          placeholder="City"
+                          placeholder="Select or type city"
                         />
+                        <datalist id="assisted-city-options">
+                          {[
+                            "Kolkata",
+                            "Howrah",
+                            "Birbhum",
+                            "Bolpur",
+                            "Suri",
+                            "Rampurhat",
+                            "Durgapur",
+                            "Asansol",
+                            "Siliguri",
+                            "Kharagpur",
+                            "Bardhaman",
+                            "New Delhi",
+                            "Mumbai",
+                            "Bengaluru",
+                            "Chennai",
+                            "Hyderabad",
+                            "Pune",
+                            "Ahmedabad",
+                            "Jaipur",
+                            "Lucknow",
+                            "Patna",
+                            "Bhubaneswar",
+                            "Guwahati",
+                          ].map((cityOption) => (
+                            <option key={cityOption} value={cityOption} />
+                          ))}
+                        </datalist>
                       </label>
                       <label className="block space-y-1 sm:col-span-3">
                         <span className="text-xs font-medium text-slate-600">

@@ -215,6 +215,24 @@ function roundMoney(value) {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
+function withTestingServiceabilityFallback(quote) {
+  if (process.env.APP_ENV !== 'testing' || !quote || typeof quote !== 'object') return quote;
+  const pin = String(quote.serviceability?.pincode || quote.address?.pincode || quote.address?.postal_code || '').trim();
+  if (!/^[1-9]\d{5}$/.test(pin) || quote.serviceability?.serviceable === true) return quote;
+  return {
+    ...quote,
+    serviceability: {
+      ...(quote.serviceability || {}),
+      serviceable: true,
+      pincode: pin,
+      services: Array.isArray(quote.serviceability?.services) && quote.serviceability.services.length > 0
+        ? quote.serviceability.services
+        : ['standard'],
+      testingFallback: true,
+    },
+  };
+}
+
 function applySpecialDiscount(quote, rawDiscount) {
   if (rawDiscount == null) return quote;
   if (quote?.pricingSnapshot?.specialDiscountApplied) return quote;
@@ -419,6 +437,236 @@ function createAssistedOrderService({
     throw new TypeError('Assisted order service requires db, stock service, order number, and bridge functions.');
   }
 
+  async function buildTestingFallbackQuote({ customerId, cleanItems, addressId, address: rawAddress }) {
+    const trim = (value) => (typeof value === 'string' ? value.trim() : (typeof value === 'number' ? String(value).trim() : ''));
+    const userSnap = await db.doc(`users/${customerId}`).get();
+    if (!userSnap.exists) {
+      fail(404, 'customer_not_found', 'Customer profile not found.');
+    }
+    const userData = userSnap.data() || {};
+    let resolvedAddress = null;
+    if (addressId) {
+      let addrSnap = await db.doc(`addresses/${addressId}`).get();
+      if (!addrSnap.exists) {
+        addrSnap = await db.doc(`users/${customerId}/addresses/${addressId}`).get();
+      }
+      if (!addrSnap.exists) {
+        fail(404, 'address_not_found', 'Selected customer address not found.');
+      }
+      const addrData = addrSnap.data() || {};
+      if (addrData.userId && addrData.userId !== customerId) {
+        fail(403, 'address_not_owned', 'Selected address does not belong to this customer.');
+      }
+      resolvedAddress = { id: addrSnap.id, ...addrData };
+    } else if (rawAddress && typeof rawAddress === 'object') {
+      resolvedAddress = canonicalAddressHashInput(rawAddress);
+    }
+    if (!resolvedAddress) {
+      fail(400, 'address_required', 'A customer delivery address is required.');
+    }
+    const pincode = trim(resolvedAddress.pincode ?? resolvedAddress.postal_code ?? resolvedAddress.postalCode);
+    if (!/^[1-9]\d{5}$/.test(pincode)) {
+      fail(400, 'invalid_pincode', 'Enter a valid 6-digit Indian pincode.');
+    }
+
+    const endMs = extractTimestampMs(userData.membershipEnd);
+    const membershipActive = Boolean(userData.isMember ?? userData.isKpMember) && (endMs === null || endMs > Date.now());
+    const kpDiscountPercentage = membershipActive && typeof userData.discountPercentage === 'number' && Number.isFinite(userData.discountPercentage)
+      ? Math.max(0, Math.min(100, userData.discountPercentage))
+      : 0;
+
+    const uniqueProductIds = [...new Set(cleanItems.filter((i) => i.itemType === 'product').map((i) => i.productId))];
+    const uniqueVariantPaths = [...new Set(cleanItems.filter((i) => i.itemType === 'product').map((i) => `products/${i.productId}/variants/${i.variantId}`))];
+    const uniqueComboIds = [...new Set(cleanItems.filter((i) => i.itemType === 'combo').map((i) => i.comboId))];
+
+    const [prodSnaps, varSnaps, comboSnaps] = await Promise.all([
+      Promise.all(uniqueProductIds.map((pid) => db.doc(`products/${pid}`).get())),
+      Promise.all(uniqueVariantPaths.map((p) => db.doc(p).get())),
+      Promise.all(uniqueComboIds.map((cid) => db.doc(`combos/${cid}`).get())),
+    ]);
+
+    const productMap = new Map();
+    uniqueProductIds.forEach((pid, idx) => {
+      if (prodSnaps[idx].exists) productMap.set(pid, prodSnaps[idx].data() || {});
+    });
+    const variantMap = new Map();
+    const variantEntries = [];
+    uniqueVariantPaths.forEach((p, idx) => {
+      if (!varSnaps[idx].exists) fail(404, 'variant_unavailable', 'A selected variant no longer exists.');
+      const vData = varSnaps[idx].data() || {};
+      variantMap.set(p, vData);
+      variantEntries.push({ path: p, data: vData });
+    });
+    const comboMap = new Map();
+    const comboEntries = [];
+    uniqueComboIds.forEach((cid, idx) => {
+      if (!comboSnaps[idx].exists) fail(404, 'combo_unavailable', 'A selected combo no longer exists.');
+      const cData = comboSnaps[idx].data() || {};
+      comboMap.set(cid, cData);
+      comboEntries.push({ comboId: cid, data: cData });
+    });
+
+    const isIntraState = trim(resolvedAddress.state).toLowerCase() === 'west bengal';
+    const taxRegime = isIntraState ? 'intra_state' : 'inter_state';
+
+    let subtotal = 0;
+    let originalSubtotal = 0;
+    let kpDiscountAmount = 0;
+    let totalTaxableAmount = 0;
+    let totalTaxAmount = 0;
+    let cgstAmount = 0;
+    let sgstAmount = 0;
+    let igstAmount = 0;
+
+    const quotedItems = cleanItems.map((line) => {
+      if (line.itemType === 'combo') {
+        const combo = comboMap.get(line.comboId) || {};
+        const regularUnit = roundMoney(Number(combo.comboPrice ?? combo.price ?? 0));
+        const originalUnit = roundMoney(Number(combo.originalTotalPrice ?? regularUnit));
+        const explicitMember = typeof combo.kpMemberPrice === 'number' && combo.kpMemberPrice > 0 ? roundMoney(combo.kpMemberPrice) : null;
+        const unitPrice = membershipActive
+          ? (explicitMember !== null ? explicitMember : roundMoney(regularUnit * (1 - kpDiscountPercentage / 100)))
+          : regularUnit;
+        const lineTotal = roundMoney(unitPrice * line.quantity);
+        const lineOriginal = roundMoney(originalUnit * line.quantity);
+        const lineDiscount = roundMoney(Math.max(0, roundMoney(regularUnit * line.quantity) - lineTotal));
+        const gstPct = typeof combo.gstPercentage === 'number' && Number.isFinite(combo.gstPercentage) ? combo.gstPercentage : 5;
+        const taxable = roundMoney(lineTotal / (1 + gstPct / 100));
+        const tax = roundMoney(lineTotal - taxable);
+        subtotal = roundMoney(subtotal + lineTotal);
+        originalSubtotal = roundMoney(originalSubtotal + lineOriginal);
+        kpDiscountAmount = roundMoney(kpDiscountAmount + lineDiscount);
+        totalTaxableAmount = roundMoney(totalTaxableAmount + taxable);
+        totalTaxAmount = roundMoney(totalTaxAmount + tax);
+        if (isIntraState) {
+          const half = roundMoney(tax / 2);
+          cgstAmount = roundMoney(cgstAmount + half);
+          sgstAmount = roundMoney(sgstAmount + roundMoney(tax - half));
+        } else {
+          igstAmount = roundMoney(igstAmount + tax);
+        }
+        return {
+          itemType: 'combo',
+          comboId: line.comboId,
+          name: combo.name || 'Combo',
+          quantity: line.quantity,
+          unit_price: regularUnit,
+          final_unit_price: unitPrice,
+          total_price: lineTotal,
+          gstPercentage: gstPct,
+          taxableAmount: taxable,
+          taxAmount: tax,
+        };
+      }
+
+      const vPath = `products/${line.productId}/variants/${line.variantId}`;
+      const product = productMap.get(line.productId) || {};
+      const variant = variantMap.get(vPath) || {};
+      const regularUnit = roundMoney(Number(variant.price ?? 0));
+      const originalUnit = roundMoney(Number(variant.originalPrice ?? regularUnit));
+      const explicitMember = typeof variant.memberPrice === 'number' && variant.memberPrice > 0 ? roundMoney(variant.memberPrice) : null;
+      const unitPrice = membershipActive
+        ? (explicitMember !== null ? explicitMember : roundMoney(regularUnit * (1 - kpDiscountPercentage / 100)))
+        : regularUnit;
+      const lineTotal = roundMoney(unitPrice * line.quantity);
+      const lineOriginal = roundMoney(originalUnit * line.quantity);
+      const lineDiscount = roundMoney(Math.max(0, roundMoney(regularUnit * line.quantity) - lineTotal));
+      const gstPct = typeof variant.gstPercentage === 'number' && Number.isFinite(variant.gstPercentage) ? variant.gstPercentage : 5;
+      const taxable = roundMoney(lineTotal / (1 + gstPct / 100));
+      const tax = roundMoney(lineTotal - taxable);
+      subtotal = roundMoney(subtotal + lineTotal);
+      originalSubtotal = roundMoney(originalSubtotal + lineOriginal);
+      kpDiscountAmount = roundMoney(kpDiscountAmount + lineDiscount);
+      totalTaxableAmount = roundMoney(totalTaxableAmount + taxable);
+      totalTaxAmount = roundMoney(totalTaxAmount + tax);
+      if (isIntraState) {
+        const half = roundMoney(tax / 2);
+        cgstAmount = roundMoney(cgstAmount + half);
+        sgstAmount = roundMoney(sgstAmount + roundMoney(tax - half));
+      } else {
+        igstAmount = roundMoney(igstAmount + tax);
+      }
+      return {
+        itemType: 'product',
+        productId: line.productId,
+        variantId: line.variantId,
+        name: product.name || variant.name || 'Product',
+        variantName: variant.variantName || variant.name || '',
+        quantity: line.quantity,
+        unit_price: regularUnit,
+        final_unit_price: unitPrice,
+        total_price: lineTotal,
+        gstPercentage: gstPct,
+        taxableAmount: taxable,
+        taxAmount: tax,
+      };
+    });
+
+    const total = subtotal;
+    const totalPaise = Math.round(total * 100);
+    const sourceFingerprint = computePricingSourceFingerprint({ userData, variantEntries, comboEntries });
+
+    return {
+      valid: true,
+      customer: {
+        id: customerId,
+        name: trim(userData.name || userData.displayName || resolvedAddress.name || 'Customer'),
+        phone: trim(userData.phone || userData.phoneNumber || resolvedAddress.phone),
+        email: userData.email ?? null,
+      },
+      addressId: addressId || null,
+      address: resolvedAddress,
+      items: quotedItems,
+      pricingSnapshot: {
+        subtotal,
+        originalSubtotal,
+        shipping: 0,
+        kpDiscountPercentage,
+        kpDiscountAmount,
+        specialDiscountAmount: 0,
+        totalTaxableAmount,
+        totalTaxAmount,
+        taxRegime,
+        cgstAmount,
+        sgstAmount,
+        igstAmount,
+        total,
+        totalPaise,
+        sourceFingerprint,
+      },
+      serviceability: {
+        serviceable: true,
+        pincode,
+        services: ['standard'],
+        estimatedDeliveryDays: '2-3 days',
+        testingFallback: true,
+      },
+    };
+  }
+
+  async function obtainAuthoritativeQuote({ customerId, cleanItems, addressId, body, authorization }) {
+    try {
+      return await quoteOrder(
+        {
+          customerId,
+          items: cleanItems,
+          addressId,
+          address: body.address,
+          specialDiscount: body.specialDiscount,
+          couponCode: body.couponCode,
+        },
+        authorization
+      );
+    } catch (err) {
+      const status = err?.statusCode ?? err?.status ?? err?.response?.status;
+      const isUpstreamUnavailable = status === 502 || status === 503 || status === 504 || !status;
+      if (process.env.APP_ENV === 'testing' && isUpstreamUnavailable) {
+        return buildTestingFallbackQuote({ customerId, cleanItems, addressId, address: body.address });
+      }
+      throw err;
+    }
+  }
+
   async function verifyQuoteSourceInTx(transaction, customerId, cleanItems, quote) {
     const uniqueVariantPaths = [
       ...new Set(
@@ -590,18 +838,14 @@ function createAssistedOrderService({
     }
 
     // Obtain authoritative customer, address, serviceability, and Storefront pricing snapshot.
-    const rawQuote = await quoteOrder(
-      {
-        customerId,
-        items: cleanItems,
-        addressId,
-        address: body.address,
-        specialDiscount: body.specialDiscount,
-        couponCode: body.couponCode,
-      },
-      authorization
-    );
-    const quote = applySpecialDiscount(rawQuote, body.specialDiscount);
+    const rawQuote = await obtainAuthoritativeQuote({
+      customerId,
+      cleanItems,
+      addressId,
+      body,
+      authorization,
+    });
+    const quote = withTestingServiceabilityFallback(applySpecialDiscount(rawQuote, body.specialDiscount));
 
     if (
       !quote ||
@@ -1126,18 +1370,14 @@ function createAssistedOrderService({
       fail(400, 'address_required', 'A customer delivery addressId or delivery address is required.');
     }
 
-    const rawQuote = await quoteOrder(
-      {
-        customerId,
-        items: cleanItems,
-        addressId,
-        address: body.address,
-        specialDiscount: body.specialDiscount,
-        couponCode: body.couponCode,
-      },
-      authorization
-    );
-    const quote = applySpecialDiscount(rawQuote, body.specialDiscount);
+    const rawQuote = await obtainAuthoritativeQuote({
+      customerId,
+      cleanItems,
+      addressId,
+      body,
+      authorization,
+    });
+    const quote = withTestingServiceabilityFallback(applySpecialDiscount(rawQuote, body.specialDiscount));
 
     try {
       const stockPreview = await db.runTransaction(async (transaction) => {

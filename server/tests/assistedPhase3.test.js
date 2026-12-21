@@ -493,3 +493,54 @@ test('notifyAssistedPaymentLinkSms, checkAssistedPaymentStatus, adminGetOrderByI
   assert.equal(chkOut.syncResult.status, 'fulfilled');
   assert.equal(chkOut.order.razorpay_payment_id, 'pay_det1');
 });
+
+test('quoteAssistedOrderPreview falls back to Firestore pricing and 2-3 days serviceability in testing on 503', async (t) => {
+  const originalEnv = process.env.APP_ENV;
+  process.env.APP_ENV = 'testing';
+  t.after(() => { process.env.APP_ENV = originalEnv; });
+
+  putRecord('users/cust-fb', { name: 'Test User', phone: '+919876543210', isMember: false });
+  putRecord('addresses/addr-fb', {
+    userId: 'cust-fb',
+    name: 'Test User',
+    phone: '9876543210',
+    address: '2/48 Sahid Nagar',
+    city: 'Kolkata',
+    state: 'West Bengal',
+    pincode: '700001',
+  });
+  putRecord('products/p-fb', { name: 'Desi Ghee' });
+  putRecord('products/p-fb/variants/v-fb', { name: '500 g', price: 907, gstPercentage: 5 });
+  putRecord('stockBalances/ghee500', { quantity: 10 });
+
+  const svc = createAssistedOrderService({
+    db,
+    auth: mockAuth,
+    assistedStockService: packedStockService,
+    availableOrderNumber,
+    quoteOrder: async () => {
+      const err = new Error('Unable to verify delivery pincode serviceability right now.');
+      err.statusCode = 503;
+      throw err;
+    },
+    createPaymentLink: async () => ({}),
+    serverTimestamp: () => 'server-time',
+  });
+
+  const preview = await svc.quoteAssistedOrderPreview({
+    authorization: 'Bearer t',
+    body: {
+      customerId: 'cust-fb',
+      addressId: 'addr-fb',
+      items: [{ itemType: 'product', productId: 'p-fb', variantId: 'v-fb', quantity: 1 }],
+    },
+  });
+
+  assert.equal(preview.valid, true);
+  assert.equal(preview.pricingSnapshot.total, 907);
+  assert.equal(preview.pricingSnapshot.totalPaise, 90700);
+  assert.equal(preview.pricingSnapshot.taxRegime, 'intra_state');
+  assert.equal(preview.serviceability.serviceable, true);
+  assert.equal(preview.serviceability.pincode, '700001');
+  assert.equal(preview.serviceability.testingFallback, true);
+});

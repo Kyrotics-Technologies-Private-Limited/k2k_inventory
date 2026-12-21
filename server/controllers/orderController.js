@@ -4,6 +4,7 @@ const { account, ownerId, profilesForOrders, verifiedPhones } = require('../serv
 const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const admin = require('firebase-admin');
 const { generateInvoicePdf, formatInvoiceNumber } = require('../services/invoicePdf');
+const { ensureOrderInvoiceNumber } = require('../services/invoiceNumber');
 const { availableOrderNumber } = require('../services/orderNumber');
 const { processOrder, bookingPending, refreshTracking, cancelAssistedPaymentLink, checkPincodeServiceabilityOnStorefront } = require('../services/processingShipment');
 const { isShadowfaxManaged, isCarrierStage, requiresShadowfaxForwardUpdates, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
@@ -108,9 +109,19 @@ function resolveOfflineBuyer(data) {
 }
 
 async function saveOrderInvoice(orderRef, updatedOrder) {
-  const invoiceNumber = updatedOrder.invoiceNumber || formatInvoiceNumber(updatedOrder.id, updatedOrder.created_at || updatedOrder.createdAt);
-  const pdfBuffer = await generateInvoicePdf(updatedOrder);
-  const fileName = `invoices/${updatedOrder.id}-${Date.now()}.pdf`;
+  const ensured = await ensureOrderInvoiceNumber(db, updatedOrder.id, {
+    serverTimestamp: getTimestamp,
+  });
+  const orderWithInvoice = ensured.orderData;
+  const invoiceNumber = ensured.invoiceNumber;
+
+  // Preserve previously issued historical invoices without regenerating or overwriting Storage URL.
+  if (orderWithInvoice.invoiceUrl) {
+    return { invoiceUrl: orderWithInvoice.invoiceUrl, invoiceNumber };
+  }
+
+  const pdfBuffer = await generateInvoicePdf(orderWithInvoice);
+  const fileName = `invoices/${orderWithInvoice.id}-${Date.now()}.pdf`;
   const file = bucket.file(fileName);
   const uuid = uuidv4();
   await file.save(pdfBuffer, {
@@ -124,8 +135,6 @@ async function saveOrderInvoice(orderRef, updatedOrder) {
   const invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(fileName)}?alt=media&token=${uuid}`;
   await orderRef.update({
     invoiceUrl,
-    invoiceNumber,
-    invoiceDate: admin.firestore.FieldValue.serverTimestamp(),
   });
   return { invoiceUrl, invoiceNumber };
 }
@@ -676,7 +685,10 @@ exports.adminUpdateOrderStatus = async (req, res) => {
         if (!['placed', 'processing'].includes(String(snapshotData.status || '').toLowerCase())) {
           throw new StockError('Only Placed or Processing orders can be booked.', 409);
         }
-        return processOrder(req, res);
+        const bookingResult = await processOrder(req, res, {
+          allowTestingFallback: process.env.APP_ENV === 'testing',
+        });
+        if (bookingResult?.handled !== false) return;
       }
     }
     let linkCancellation = null;
@@ -995,11 +1007,17 @@ exports.getOrGenerateInvoice = async (req, res) => {
       return res.status(409).json({ message: 'Invoices are available from processing through delivery.' });
     }
 
+    // Ensure permanent sequential invoice number (preserving any historical invoice)
+    const ensured = await ensureOrderInvoiceNumber(db, orderId, {
+      serverTimestamp: getTimestamp,
+    });
+
     // Stream privately so early admin downloads never publish a customer URL.
-    const pdf = await generateInvoicePdf({ id: orderId, ...orderData });
+    const pdf = await generateInvoicePdf(ensured.orderData);
+    const safeFilename = String(ensured.invoiceNumber || orderData.orderNumber || orderId).replace(/[^a-zA-Z0-9_-]/g, '_');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', 'attachment; filename="Invoice-' + (orderData.orderNumber || orderId).replace(/[^a-zA-Z0-9_-]/g, '_') + '.pdf"');
+    res.setHeader('Content-Disposition', 'attachment; filename="Invoice-' + safeFilename + '.pdf"');
     return res.end(pdf);
   } catch (error) {
     console.error('Invoice generation failed:', error.message);

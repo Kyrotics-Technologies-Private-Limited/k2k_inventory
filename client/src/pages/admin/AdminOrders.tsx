@@ -4,12 +4,13 @@ import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import type { Order } from "../../types/order";
 import { deliveryCityFor } from "../../utils/deliveryCity";
 import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
-import { trackingUrl } from "../../utils/shipment";
+import { awbOf, trackingUrl } from "../../utils/shipment";
+import { labelEligibility, labelGenerationError } from "../../utils/shippingLabel";
 import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { computeOfflineOrderPaymentSummary, offlinePaymentBadgeClasses } from "../../components/admin/RecordOfflinePaymentModal";
 import { FiTruck } from "react-icons/fi";
 import { toast } from "react-toastify";
-import { FiEye, FiSearch, FiCalendar, FiPrinter, FiEdit2, FiX, FiLoader, FiPlus } from "react-icons/fi";
+import { FiEye, FiSearch, FiCalendar, FiPrinter, FiDownload, FiLoader, FiPlus } from "react-icons/fi";
 import { auth } from "../../services/firebase/firebase";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -127,8 +128,6 @@ const AdminOrdersPage: React.FC = () => {
   const [endDate, setEndDate] = useState<Date | null>(null);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
-  const [selectedStatus, setSelectedStatus] = useState<Order['status'] | null>(null);
   const [revenueFilter, setRevenueFilter] = useState<boolean>(false);
   const [page, setPage] = useState(0);
   const [showAllOrders, setShowAllOrders] = useState(false);
@@ -205,11 +204,37 @@ const AdminOrdersPage: React.FC = () => {
     }
   };
 
-  const [deliveryCity, setDeliveryCity] = useState("");
-  const [savingStatus, setSavingStatus] = useState(false);
+  const [printingLabelId, setPrintingLabelId] = useState<string | null>(null);
+  const handlePrintShippingLabel = async (order: Order) => {
+    const awb = awbOf(order);
+    if (!awb || labelEligibility(order)) {
+      toast.error("Shipping label is not eligible for this order.");
+      return;
+    }
+    const popup = window.open("", "_blank");
+    if (popup) popup.opener = null;
+    setPrintingLabelId(order.id);
+    try {
+      const label = await orderApi.generateShippingLabel(order.id, awb);
+      if (popup && !popup.closed) {
+        popup.location.href = label.labelUrl;
+      } else {
+        window.open(label.labelUrl, "_blank", "noopener,noreferrer");
+      }
+    } catch (error: unknown) {
+      if (popup && !popup.closed) popup.close();
+      toast.error(labelGenerationError(error));
+    } finally {
+      setPrintingLabelId(null);
+    }
+  };
+
+  const [deliveryCities, setDeliveryCities] = useState<Record<string, string>>({});
+  const [savingStatusId, setSavingStatusId] = useState<string | null>(null);
   const handleStatusUpdate = async (
     orderId: string,
-    status: Order["status"]
+    status: Order["status"],
+    cityValue?: string
   ) => {
     const order = orders.find(item => item.id === orderId);
     if (!order || !canManuallySetStatus(order, status)) {
@@ -217,9 +242,9 @@ const AdminOrdersPage: React.FC = () => {
       return;
     }
     try {
-      setSavingStatus(true);
+      setSavingStatusId(orderId);
       const booking = await orderApi.updateOrderStatus(orderId, {
-        status, deliveryCity: status === "processing" ? deliveryCity.trim() : undefined,
+        status, deliveryCity: status === "processing" ? (cityValue ?? "").trim() : undefined,
       });
       await fetchOrders();
       
@@ -232,13 +257,11 @@ const AdminOrdersPage: React.FC = () => {
       } else {
         toast.success("Order status updated successfully");
       }
-      
-      setEditingOrderId(null);
     } catch (err: any) {
       console.error("Failed to update order status:", err);
       toast.error(err.response?.data?.message || err.message || "Failed to update order status");
     } finally {
-      setSavingStatus(false);
+      setSavingStatusId(null);
     }
   };
 
@@ -804,96 +827,103 @@ const AdminOrdersPage: React.FC = () => {
                 const fulfillable = isAssistedFulfillableOrder(order);
                 const invoiceReady = canDownloadInvoice(order.status, order);
 
-                const statusBadgeEl = editingOrderId === order.id ? (
-                  (() => {
-                    let availableStatuses: Order['status'][] = [];
-                    switch (order.status) {
-                      case "awaiting payment":
-                      case "payment review":
-                        availableStatuses = ["cancelled"];
-                        break;
-                      case "placed":
-                        availableStatuses = ["processing", "cancelled"];
-                        break;
-                      case "processing":
-                        availableStatuses = ["shipped", "cancelled"];
-                        break;
-                      case "shipped":
-                        availableStatuses = ["out for delivery", "delivered", "returned", "cancelled"];
-                        break;
-                      case "out for delivery":
-                        availableStatuses = ["delivered", "returned", "cancelled"];
-                        break;
-                      case "returning":
-                      case "return requested":
-                        availableStatuses = ["returned"];
-                        break;
-                      case "delivered":
-                      case "cancelled":
-                      case "returned":
-                        availableStatuses = [];
-                        break;
-                    }
-                    const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
-                    const currentValue = selectedStatus ?? order.status;
-                    const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
-                    const needsCity = !isOfflineOrder && order.status === "placed" && !order.address?.city?.trim()
-                      && !order.tracking_number && !order.logistics?.awb_number;
+                const statusColorClass =
+                  order.status === "cancelled"
+                    ? "bg-red-100 text-red-800"
+                    : order.status === "payment review"
+                    ? "bg-rose-100 text-rose-800"
+                    : order.status === "awaiting payment"
+                    ? "bg-amber-100 text-amber-800"
+                    : order.status === "delivered"
+                    ? "bg-green-100 text-green-800"
+                    : order.status === "returned"
+                    ? "bg-yellow-100 text-yellow-800"
+                    : order.status === "processing"
+                    ? "bg-purple-100 text-purple-800"
+                    : order.status === "shipped"
+                    ? "bg-indigo-100 text-indigo-800"
+                    : order.status === "out for delivery"
+                    ? "bg-sky-100 text-sky-800"
+                    : order.status === "returning" || order.status === "return requested"
+                    ? "bg-amber-100 text-amber-800"
+                    : "bg-gray-100 text-gray-800";
 
-                    return (
-                      <div className="flex flex-col gap-1">
-                        {needsCity && (
-                          <input aria-label="Delivery city for Shadowfax" placeholder="Delivery city"
-                            className="border rounded px-2 py-1 text-sm w-44" value={deliveryCity}
-                            maxLength={50} disabled={savingStatus} onChange={e => setDeliveryCity(e.target.value)} />
-                        )}
-                        <select
-                          disabled={savingStatus}
-                          value={currentValue}
-                          onChange={async (e) => {
-                            const newStatus = e.target.value as Order['status'];
-                            setSelectedStatus(newStatus);
-                            await handleStatusUpdate(order.id, newStatus);
-                            setSelectedStatus(null);
-                          }}
-                          className="border rounded px-2 py-1 text-sm"
-                          autoFocus
-                        >
-                          {options.map((s) => (
-                            <option key={s} value={s} disabled={!canManuallySetStatus(order, s) || (s === "processing" && needsCity && !deliveryCity.trim())}>
-                              {s === "processing" && order.status === "placed" && !isOfflineOrder ? "Processing · Book Shadowfax" : s.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
-                            </option>
-                          ))}
-                        </select>
-                        {needsCity && !deliveryCity.trim() && <span className="text-xs text-gray-500">Enter city to book pickup</span>}
-                        {isShadowfaxManaged(order) && <span className="max-w-52 whitespace-normal text-xs text-gray-500">{SHADOWFAX_MANAGED_MESSAGE}</span>}
-                      </div>
-                    );
-                  })()
+                const canEditStatus =
+                  order.status !== "delivered" &&
+                  order.status !== "cancelled" &&
+                  order.status !== "returned" &&
+                  (!assisted || fulfillable);
+
+                let availableStatuses: Order['status'][] = [];
+                if (canEditStatus) {
+                  switch (order.status) {
+                    case "awaiting payment":
+                    case "payment review":
+                      availableStatuses = ["cancelled"];
+                      break;
+                    case "placed":
+                      availableStatuses = ["processing", "cancelled"];
+                      break;
+                    case "processing":
+                      availableStatuses = ["shipped", "cancelled"];
+                      break;
+                    case "shipped":
+                      availableStatuses = ["out for delivery", "delivered", "returned", "cancelled"];
+                      break;
+                    case "out for delivery":
+                      availableStatuses = ["delivered", "returned", "cancelled"];
+                      break;
+                    case "returning":
+                    case "return requested":
+                      availableStatuses = ["returned"];
+                      break;
+                  }
+                }
+                const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
+                const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
+                const needsCity = !isOfflineOrder && order.status === "placed" && !order.address?.city?.trim()
+                  && !order.tracking_number && !order.logistics?.awb_number;
+                const rowCity = deliveryCities[order.id] ?? deliveryCityFor(order);
+                const isSavingRow = savingStatusId === order.id;
+
+                const statusBadgeEl = canEditStatus && options.length > 1 ? (
+                  <div className="flex flex-col gap-1">
+                    {needsCity && (
+                      <input
+                        aria-label={`Delivery city for order ${order.orderNumber || order.id}`}
+                        placeholder="Delivery city"
+                        className="border border-gray-300 rounded px-2 py-1 text-xs w-44 bg-white"
+                        value={rowCity}
+                        maxLength={50}
+                        disabled={savingStatusId !== null}
+                        onChange={e => setDeliveryCities(prev => ({ ...prev, [order.id]: e.target.value }))}
+                      />
+                    )}
+                    <select
+                      aria-label={`Status for order ${order.orderNumber || order.id}`}
+                      disabled={savingStatusId !== null}
+                      value={order.status}
+                      onChange={async (e) => {
+                        const newStatus = e.target.value as Order['status'];
+                        if (newStatus === order.status) return;
+                        await handleStatusUpdate(order.id, newStatus, rowCity);
+                      }}
+                      className={`rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-semibold cursor-pointer focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 ${statusColorClass}`}
+                    >
+                      {options.map((s) => (
+                        <option key={s} value={s} disabled={!canManuallySetStatus(order, s) || (s === "processing" && needsCity && !rowCity.trim())}>
+                          {isSavingRow && s === order.status
+                            ? "Updating..."
+                            : s === "processing" && order.status === "placed" && !isOfflineOrder
+                              ? "Processing · Book Shadowfax"
+                              : s.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
+                        </option>
+                      ))}
+                    </select>
+                    {needsCity && !rowCity.trim() && <span className="text-[11px] text-gray-500">Enter city to book pickup</span>}
+                  </div>
                 ) : (
-                  <span
-                    className={`px-2 py-1 inline-flex text-xs leading-5 font-semibold rounded-full ${
-                      order.status === "cancelled"
-                        ? "bg-red-100 text-red-800"
-                        : order.status === "payment review"
-                        ? "bg-rose-100 text-rose-800"
-                        : order.status === "awaiting payment"
-                        ? "bg-amber-100 text-amber-800"
-                        : order.status === "delivered"
-                        ? "bg-green-100 text-green-800"
-                        : order.status === "returned"
-                        ? "bg-yellow-100 text-yellow-800"
-                        : order.status === "processing"
-                        ? "bg-purple-100 text-purple-800"
-                        : order.status === "shipped"
-                        ? "bg-indigo-100 text-indigo-800"
-                        : order.status === "out for delivery"
-                        ? "bg-sky-100 text-sky-800"
-                        : order.status === "returning" || order.status === "return requested"
-                        ? "bg-amber-100 text-amber-800"
-                        : "bg-gray-100 text-gray-800"
-                    }`}
-                  >
+                  <span className={`px-2 py-1 inline-flex text-xs leading-5 font-semibold rounded-full ${statusColorClass}`}>
                     {order.status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
                   </span>
                 );
@@ -1020,25 +1050,26 @@ const AdminOrdersPage: React.FC = () => {
                           {printingId === order.id ? <FiLoader className="animate-spin" /> : <FiPrinter />}
                         </OrderAction>
                       )}
-                      {order.status !== "delivered" &&
-                        order.status !== "cancelled" &&
-                        order.status !== "returned" &&
-                        (!assisted || fulfillable) && (
-                          <OrderAction
-                            label={editingOrderId === order.id ? "Cancel Edit" : "Update Status"}
-                            disabled={savingStatus}
-                            orderId={order.orderNumber || order.id}
-                            onClick={() => {
-                              const editing = editingOrderId === order.id;
-                              setDeliveryCity(deliveryCityFor(order));
-                              setEditingOrderId(editing ? null : order.id);
-                              setSelectedStatus(editing ? null : order.status);
-                            }}
-                            className="text-blue-600 hover:bg-blue-50"
+                      {(() => {
+                        const awb = awbOf(order);
+                        const hasShadowfaxShipment = Boolean(awb) && (order.shipmentBooking?.state === "booked" || isShadowfaxManaged(order));
+                        if (!hasShadowfaxShipment) return null;
+                        const labelReason = labelEligibility(order);
+                        const isGenerating = printingLabelId === order.id;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => handlePrintShippingLabel(order)}
+                            disabled={Boolean(labelReason) || printingLabelId !== null}
+                            title={labelReason || "Download Shadowfax shipping label PDF"}
+                            aria-label={`Download shipping label for order ${order.orderNumber || order.id}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1.5 text-xs font-semibold text-purple-700 transition hover:bg-purple-100 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                           >
-                            {editingOrderId === order.id ? <FiX /> : <FiEdit2 />}
-                          </OrderAction>
-                        )}
+                            {isGenerating ? <FiLoader className="h-3.5 w-3.5 animate-spin" /> : <FiDownload className="h-3.5 w-3.5" />}
+                            {isGenerating ? "Generating…" : "Download Label"}
+                          </button>
+                        );
+                      })()}
                     </div>
                   </td>
                 </tr>

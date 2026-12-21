@@ -287,6 +287,45 @@ test('Processing delegates once to the storefront and never commits a status on 
   assert.equal(records.get('orders/internal').shippedDate, undefined);
 });
 
+test('Processing falls back to manual processing in testing when Storefront/Shadowfax is unavailable, but fails closed in production', async t => {
+  const axios = require('axios');
+  const originalEnv = process.env.APP_ENV;
+  t.after(() => { process.env.APP_ENV = originalEnv; });
+
+  const makeReq = (orderId) => ({
+    params: { orderId }, headers: { authorization: 'Bearer mock' },
+    body: { status: 'Processing', deliveryCity: 'Kolkata' },
+  });
+  const makeRes = () => ({
+    status(code) { this.code = code; return this; },
+    json(body) { this.body = body; return this; },
+  });
+
+  t.mock.method(axios, 'post', async () => {
+    throw { response: { status: 503, data: { message: 'Delivery availability check is temporarily unavailable.' } } };
+  });
+
+  process.env.APP_ENV = 'production';
+  records.set('orders/prod-outage', { status: 'Placed' });
+  const prodRes = makeRes();
+  await adminUpdateOrderStatus(makeReq('prod-outage'), prodRes);
+  assert.equal(prodRes.code, 503);
+  assert.equal(records.get('orders/prod-outage').status, 'Placed');
+
+  process.env.APP_ENV = 'testing';
+  records.set('orders/test-outage', { status: 'Placed' });
+  const testRes = makeRes();
+  await adminUpdateOrderStatus(makeReq('test-outage'), testRes);
+  assert.equal(testRes.code, 200);
+  assert.equal(records.get('orders/test-outage').status, 'Processing');
+  assert.ok(records.get('orders/test-outage').processingDate);
+
+  // Carrier stages remain blocked after processing fallback.
+  const shippedRes = makeRes();
+  await adminUpdateOrderStatus({ params: { orderId: 'test-outage' }, headers: {}, body: { status: 'Shipped' } }, shippedRes);
+  assert.equal(shippedRes.code, 409);
+});
+
 test('Shadowfax carrier stages are rejected atomically for every reliable ownership signal', async () => {
   const evidence = [
     { carrier: 'Shadowfax' },

@@ -44,6 +44,11 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "backend" ]; then
         echo "Production requires enabled version 1 of Secret Manager secret $COUPON_SECRET." >&2
         exit 1
     fi
+    ASSISTED_SECRET="assisted-internal-secret"
+    if ! SECRET_STATE="$(gcloud secrets versions describe 1 --secret "$ASSISTED_SECRET" --project "$PROJECT_ID" --format 'value(state)')" || [ "$SECRET_STATE" != "ENABLED" ]; then
+        echo "Production requires enabled version 1 of Secret Manager secret $ASSISTED_SECRET." >&2
+        exit 1
+    fi
     cd "$SCRIPT_DIR/server"
     flags_file=$(mktemp)
     trap 'rm -f -- "$flags_file"' RETURN
@@ -54,7 +59,7 @@ if [ "$TARGET" = "all" ] || [ "$TARGET" = "backend" ]; then
         --project "$PROJECT_ID" \
         --clear-base-image \
         --flags-file="$flags_file" \
-        --update-secrets "MEMBERSHIP_COUPON_ENCRYPTION_KEY=$COUPON_SECRET:1" \
+        --update-secrets "MEMBERSHIP_COUPON_ENCRYPTION_KEY=$COUPON_SECRET:1,ASSISTED_INTERNAL_SECRET=$ASSISTED_SECRET:1" \
         --quiet
 
     [[ "$BACKEND_URL" == "$(gcloud run services describe "$BACKEND_SERVICE" --region "$REGION" --project "$PROJECT_ID" --format 'value(status.url)')" ]]

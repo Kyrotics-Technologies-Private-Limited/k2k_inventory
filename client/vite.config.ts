@@ -11,7 +11,7 @@ export default defineConfig(({ command, mode, isPreview }) => {
     ? loadEnv(mode, fileURLToPath(new URL('../server/', import.meta.url)), 'PORT').PORT
     : undefined
   if (command === 'build' || (!isPreview && !process.env.VITEST)) {
-    validateClientEnv(mode, env)
+    validateClientEnv(mode, env, { requireRemoteBackendUrl: command === 'build' })
   }
 
   return {

@@ -49,7 +49,7 @@ async function refreshTracking(req, res) {
   }
 }
 
-async function processOrder(req, res) {
+async function processOrder(req, res, { allowTestingFallback = false } = {}) {
   const origin = storefrontOrigin();
   const id = encodeURIComponent(req.params.orderId);
   try {
@@ -65,15 +65,22 @@ async function processOrder(req, res) {
       }
     );
     if (!data?.awb) throw new Error('Missing AWB');
-    return res.json({ statusUpdated: 'processing', awb: data.awb, existing: data.existing });
+    res.json({ statusUpdated: 'processing', awb: data.awb, existing: data.existing });
+    return { handled: true };
   } catch (error) {
     const response = error.response;
-    if ([400, 403, 404, 409, 422, 503].includes(response?.status) && response.data?.message) {
-      return res.status(response.status).json({ message: response.data.message });
+    const isUpstreamUnavailable = !response || [502, 503, 504].includes(response.status);
+    if (allowTestingFallback && isUpstreamUnavailable) {
+      return { handled: false };
     }
-    return res.status(503).json({
+    if ([400, 403, 404, 409, 422, 503].includes(response?.status) && response.data?.message) {
+      res.status(response.status).json({ message: response.data.message });
+      return { handled: true };
+    }
+    res.status(503).json({
       message: 'Could not confirm shipment. Check the storefront service and Shadowfax 360 before retrying.',
     });
+    return { handled: true };
   }
 }
 
@@ -306,6 +313,7 @@ async function checkPincodeServiceabilityOnStorefront(pincode) {
   if (!/^[1-9]\d{5}$/.test(cleanPin)) {
     throw new StorefrontBridgeError('Enter a valid 6-digit Indian pincode.', 400, 'invalid_pincode');
   }
+  const isTesting = process.env.APP_ENV === 'testing';
   try {
     const { data } = await axios.get(
       `${storefrontOrigin()}/api/logistics/serviceability`,
@@ -319,12 +327,31 @@ async function checkPincodeServiceabilityOnStorefront(pincode) {
     );
     const rows = Array.isArray(data?.results) ? data.results : [];
     const entry = rows.find((row) => String(row?.pincode) === cleanPin) || rows[0];
+    if (isTesting && entry?.isServiceable !== true) {
+      return {
+        pincode: cleanPin,
+        serviceable: true,
+        services: ['standard'],
+        estimatedDeliveryDays: '2-3 days',
+        testingFallback: true,
+      };
+    }
     return {
       pincode: cleanPin,
       serviceable: entry?.isServiceable === true,
       services: Array.isArray(entry?.services) ? entry.services : [],
     };
   } catch (error) {
+    const status = error?.response?.status;
+    if (isTesting && (!error?.response || [500, 502, 503, 504].includes(status))) {
+      return {
+        pincode: cleanPin,
+        serviceable: true,
+        services: ['standard'],
+        estimatedDeliveryDays: '2-3 days',
+        testingFallback: true,
+      };
+    }
     relayStorefrontError(
       error,
       503,

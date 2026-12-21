@@ -38,10 +38,15 @@ if ($Target -in @('all', 'backend')) {
     if ($LASTEXITCODE -ne 0 -or $secretState -cne "ENABLED") {
         throw "Production requires enabled version 1 of Secret Manager secret $couponSecret."
     }
+    $assistedSecret = "assisted-internal-secret"
+    $assistedSecretState = & gcloud secrets versions describe 1 "--secret=$assistedSecret" "--project=$ProjectId" '--format=value(state)'
+    if ($LASTEXITCODE -ne 0 -or $assistedSecretState -cne "ENABLED") {
+        throw "Production requires enabled version 1 of Secret Manager secret $assistedSecret."
+    }
     $flagsFile = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllText($flagsFile, $runtimeConfig)
-        Invoke-CloudRun deploy $BackendServiceName @locationArgs "--source=$serverDir" '--clear-base-image' "--flags-file=$flagsFile" "--update-secrets=MEMBERSHIP_COUPON_ENCRYPTION_KEY=${couponSecret}:1" '--quiet'
+        Invoke-CloudRun deploy $BackendServiceName @locationArgs "--source=$serverDir" '--clear-base-image' "--flags-file=$flagsFile" "--update-secrets=MEMBERSHIP_COUPON_ENCRYPTION_KEY=${couponSecret}:1,ASSISTED_INTERNAL_SECRET=${assistedSecret}:1" '--quiet'
     }
     finally {
         if (Test-Path -LiteralPath $flagsFile) { Remove-Item -LiteralPath $flagsFile -Force }
