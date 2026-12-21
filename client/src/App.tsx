@@ -35,6 +35,7 @@ const DistributorDirectory = lazy(() => import("./pages/admin/AdminDistributors"
 const DistributorProfile = lazy(() => import("./pages/admin/AdminDistributors").then(m => ({ default: m.DistributorProfile })));
 const DistributorEditor = lazy(() => import("./pages/admin/AdminDistributors").then(m => ({ default: m.DistributorEditor })));
 const CreateOfflineOrder = lazy(() => import("./pages/admin/CreateOfflineOrder"));
+const CreateAssistedOrder = lazy(() => import("./pages/admin/CreateAssistedOrder"));
 
 function App() {
   return (
@@ -166,6 +167,12 @@ function App() {
             path="orders/new-offline"
             element={
               <CreateOfflineOrder />
+            }
+          />
+          <Route
+            path="orders/new-assisted"
+            element={
+              <CreateAssistedOrder />
             }
           />
           <Route

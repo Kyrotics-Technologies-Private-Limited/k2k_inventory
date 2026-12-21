@@ -1,0 +1,446 @@
+diff --git a/controllers/shippingLabelController.js b/controllers/shippingLabelController.js
+index 8934ebc..f1da6dd 100644
+--- a/controllers/shippingLabelController.js
++++ b/controllers/shippingLabelController.js
+@@ -1,5 +1,6 @@
+ const { awbOf, validAwb, normalizeShadowfaxStatus } = require('../services/shipmentEvents');
+ const { ShippingLabelError, isTrustedLabelUrl } = require('../services/shadowfaxService');
++const { expectedClientOrderId } = require('../services/shipmentIdentity');
+ 
+ const text = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+ const eligiblePickupTypes = new Set(['seller', 'marketplace', 'warehouse']);
+@@ -32,7 +33,7 @@ function eligibleAwb(order, orderId) {
+   // Older successfully booked orders may lack the booking marker. Their
+   // existing carrier/AWB must still be confirmed by an exact forward-track match.
+   if (order.shipmentBooking && order.shipmentBooking.state !== 'booked') throw ineligible();
+-  if (logistics.client_order_id && logistics.client_order_id !== orderId) throw ineligible();
++  if (!expectedClientOrderId(order, orderId)) throw ineligible();
+ 
+   const awb = awbOf(order);
+   if (!validAwb(awb) || [order.tracking_number, logistics.awb_number].some(value =>
+@@ -44,8 +45,9 @@ function eligibleAwb(order, orderId) {
+ 
+ function verifyTracking(tracking, order, orderId, awb) {
+   const details = tracking?.orderDetails;
+-  if (!details || details.awb_number !== awb || tracking.order_id !== orderId ||
+-      details.client_order_id !== orderId || tracking.tracking_number !== awb ||
++  const expectedId = expectedClientOrderId(order, orderId);
++  if (!expectedId || !details || details.awb_number !== awb || tracking.order_id !== expectedId ||
++      details.client_order_id !== expectedId || tracking.tracking_number !== awb ||
+       (order.logistics?.shadowfax_order_id != null && details.id != null &&
+         String(order.logistics.shadowfax_order_id) !== String(details.id))) {
+     throw new ShippingLabelError(502, 'INVALID_TRACKING_RESPONSE', 'Shadowfax did not confirm the shipment belongs to this order.');
+diff --git a/package.json b/package.json
+index 20aa233..8a5bed1 100644
+--- a/package.json
++++ b/package.json
+@@ -5,7 +5,7 @@
+   "main": "index.js",
+   "scripts": {
+     "start": "node index.js",
+-    "test": "node --test test/customerIdentity.test.js test/orderPricing.test.js test/pricingParity.test.js test/gstAlignment.test.js test/auditScript.test.js test/metaCapi.test.js test/outboxMonitoring.test.js test/membershipPhase1A.test.js test/shadowfaxForwardBooking.test.js test/shippingLabel.test.js",
++    "test": "node --test test/customerIdentity.test.js test/orderPricing.test.js test/pricingParity.test.js test/gstAlignment.test.js test/auditScript.test.js test/metaCapi.test.js test/outboxMonitoring.test.js test/membershipPhase1A.test.js test/shadowfaxForwardBooking.test.js test/shippingLabel.test.js test/shipmentIdentity.test.js",
+ 
+     "audit:gst": "node scripts/audit_gst_phase3.js",
+     "dev": "nodemon index.js",
+diff --git a/services/processShipment.js b/services/processShipment.js
+index 96117ec..74597d4 100644
+--- a/services/processShipment.js
++++ b/services/processShipment.js
+@@ -1,5 +1,6 @@
+ const { randomUUID } = require('node:crypto');
+ const { estimateUpdate } = require('./deliveryEstimateService');
++const { isOrderNumber, expectedClientOrderId } = require('./shipmentIdentity');
+ 
+ class BookingError extends Error {
+   constructor(message, status = 409) {
+@@ -35,9 +36,23 @@ async function processShipment({ db, ref, city, uid, prepare, send, timestamp })
+       throw new BookingError('Shadowfax booking requires a paid prepaid order.');
+     }
+     const deliveryCity = String(order.address?.city || city || '').trim();
+-    const payload = prepare({ ...order, id: doc.id, address: { ...order.address, city: deliveryCity } });
+-    tx.update(ref, { shipmentBooking: { state: 'pending', attempt, uid, startedAt: timestamp() } });
+-    return { payload, deliveryCity };
++    let clientOrderId = expectedClientOrderId(order, doc.id);
++    if (!clientOrderId) throw new BookingError(review);
++    // Only a genuinely new placed order can switch identifier schemes. An
++    // old rejected/processing attempt may already have sent the document ID.
++    if (status === 'placed' && !order.shipmentBooking && !order.logistics?.client_order_id && order.orderNumber != null) {
++      if (!isOrderNumber(order.orderNumber)) throw new BookingError('Invalid reserved order number. Verify the order before booking.');
++      const reservation = await tx.get(db.collection('orderNumbers').doc(order.orderNumber));
++      if (!reservation.exists || reservation.data().orderId !== doc.id) {
++        throw new BookingError('The order number reservation could not be verified. No shipment request was sent.');
++      }
++      clientOrderId = order.orderNumber;
++    }
++    const booking = { state: 'pending', attempt, uid, startedAt: timestamp(), clientOrderId };
++    const payload = prepare({ ...order, id: doc.id, shipmentBooking: booking, address: { ...order.address, city: deliveryCity } });
++    if (payload.order_details?.client_order_id !== clientOrderId) throw new BookingError(review);
++    tx.update(ref, { shipmentBooking: booking });
++    return { payload, deliveryCity, clientOrderId };
+   });
+   if (claim.awb) return { awb: claim.awb, existing: true };
+ 
+@@ -85,7 +100,7 @@ async function processShipment({ db, ref, city, uid, prepare, send, timestamp })
+   }
+   await db.runTransaction(async tx => {
+     const order = (await tx.get(ref)).data();
+-    if (order?.shipmentBooking?.attempt !== attempt) throw new BookingError(review);
++    if (order?.shipmentBooking?.attempt !== attempt || expectedClientOrderId(order, ref.id) !== claim.clientOrderId) throw new BookingError(review);
+     const existingAwb = order.logistics?.awb_number || order.tracking_number;
+     if (existingAwb && result.awb_number && existingAwb !== result.awb_number) {
+       throw new BookingError(review);
+@@ -102,7 +117,7 @@ async function processShipment({ db, ref, city, uid, prepare, send, timestamp })
+       'logistics.carrier': 'Shadowfax',
+       'logistics.awb_number': existingAwb || result.awb_number,
+       'logistics.shadowfax_order_id': order.logistics?.shadowfax_order_id || result.shadowfax_order_id,
+-      'logistics.client_order_id': order.logistics?.client_order_id || ref.id,
++      'logistics.client_order_id': claim.clientOrderId,
+       'logistics.status': order.logistics?.status || result.status || null,
+       'logistics.status_display': order.logistics?.status_display || result.status_display || null,
+       'logistics.customer_track_url': order.logistics?.customer_track_url || result.customer_track_url,
+diff --git a/services/shadowfaxService.js b/services/shadowfaxService.js
+index fe0f085..7036445 100644
+--- a/services/shadowfaxService.js
++++ b/services/shadowfaxService.js
+@@ -266,8 +266,11 @@ async function checkServiceability({ pincodes, service = 'customer_delivery', ti
+ // -----------------------------------------------------------------------------
+ 
+ const { BookingError } = require('./processShipment');
++const { expectedClientOrderId } = require('./shipmentIdentity');
+ 
+ function prepareForwardOrder(order) {
++  const clientOrderId = expectedClientOrderId(order, order.id);
++  if (!clientOrderId) throw new BookingError('Invalid or conflicting shipment identifier. Verify the order before booking.');
+   const production = process.env.APP_ENV === 'production';
+   const expected = production ? 'https://dale.shadowfax.in/api' : 'https://dale.staging.shadowfax.in/api';
+   if (getBaseUrl() !== expected || !getApiToken() ||
+@@ -327,7 +330,7 @@ function prepareForwardOrder(order) {
+   };
+   return {
+     order_details: {
+-      client_order_id: order.id, product_value: value, total_amount: Number(order.total_amount),
++      client_order_id: clientOrderId, product_value: value, total_amount: Number(order.total_amount),
+       payment_mode: 'prepaid', cod_amount: 0, order_service: 'Regular',
+       ...(order.package_weight_kg > 0 && { actual_weight: Number(order.package_weight_kg) }),
+       ...(order.eway_bill && { eway_bill: String(order.eway_bill) }),
+diff --git a/services/shipmentEvents.js b/services/shipmentEvents.js
+index 661a986..6c0eff9 100644
+--- a/services/shipmentEvents.js
++++ b/services/shipmentEvents.js
+@@ -2,6 +2,7 @@
+ // https://developer.shadowfax.in/docs/forward-logistics/callbacks
+ const { createHash } = require('node:crypto');
+ const { parseAbsoluteDate } = require('./deliveryEstimateService');
++const { isOrderNumber, expectedClientOrderId } = require('./shipmentIdentity');
+ 
+ const groups = {
+   Processing: ['new', 'booked', 'booking_confirmed', 'assigned_for_pickup',
+@@ -145,6 +146,19 @@ async function applyWebhook(db, payload, now) {
+   return db.runTransaction(async tx => {
+     if ((await tx.get(receipt)).exists) return { status: 'duplicate', eventKey: key };
+     let doc = id ? await tx.get(orders.doc(id)) : null;
++    // A UV number is not a document ID. Resolve it through the existing
++    // transactional uniqueness reservation, then require the pinned identity.
++    if (!doc?.exists && isOrderNumber(id)) {
++      const reservation = await tx.get(db.collection('orderNumbers').doc(id));
++      const reservedId = reservation.exists && reservation.data().orderId;
++      if (reservedId) {
++        if (!validId(reservedId)) return { status: 'rejected' };
++        doc = await tx.get(orders.doc(reservedId));
++        if (!doc.exists || doc.data().orderNumber !== id || expectedClientOrderId(doc.data(), doc.id) !== id) {
++          return { status: 'rejected' };
++        }
++      }
++    }
+     const canQueryAwb = Boolean(awb && typeof orders.where === 'function');
+     let awbMatches = null;
+     if (!doc?.exists && canQueryAwb) {
+@@ -155,11 +169,12 @@ async function applyWebhook(db, payload, now) {
+     if (!doc?.exists) return { status: 'unmatched' };
+     const order = doc.data();
+     const known = awbOf(order);
++    const clientOrderId = expectedClientOrderId(order, doc.id);
+     if (!known && canQueryAwb && !awbMatches) {
+       awbMatches = await tx.get(orders.where('logistics.awb_number', '==', awb).limit(2));
+       if (awbMatches.size > 1) return { status: 'rejected' };
+     }
+-    if ((id && id !== doc.id && id !== order.logistics?.client_order_id) ||
++    if (!clientOrderId || (id && id !== clientOrderId) ||
+         (awb && known && known !== awb) ||
+         (awb && awbMatches?.size === 1 && awbMatches.docs[0].id !== doc.id) ||
+         (!known && !['pending', 'review'].includes(order.shipmentBooking?.state))) {
+@@ -176,7 +191,7 @@ async function applyWebhook(db, payload, now) {
+       patch.tracking_number = awb;
+       patch.logistics.carrier = patch.logistics.carrier || 'Shadowfax';
+       patch.logistics.awb_number = awb;
+-      patch.logistics.client_order_id = patch.logistics.client_order_id || doc.id;
++      patch.logistics.client_order_id = clientOrderId;
+       const sfxId = payload.sfx_order_id || payload.shadowfax_order_id;
+       if (sfxId && !patch.logistics.shadowfax_order_id) patch.logistics.shadowfax_order_id = sfxId;
+       if (recognizedStage !== 'Cancelled') {
+diff --git a/services/shipmentIdentity.js b/services/shipmentIdentity.js
+new file mode 100644
+index 0000000..8e571cc
+--- /dev/null
++++ b/services/shipmentIdentity.js
+@@ -0,0 +1,19 @@
++const isOrderNumber = value => typeof value === 'string' && /^UV\d{9}$/.test(value);
++const validClientId = value => typeof value === 'string' && /^[^/\u0000-\u001f\u007f]{1,100}$/.test(value) && value !== '.' && value !== '..';
++
++// The submitted identifier is immutable. Existing shipments/attempts without
++// an explicit identifier were booked by Firestore ID in the previous flow.
++function expectedClientOrderId(order, docId) {
++  const saved = order.logistics?.client_order_id;
++  const pinned = order.shipmentBooking?.clientOrderId;
++  if ((saved != null && !validClientId(saved)) || (pinned != null && !validClientId(pinned)) ||
++      (saved != null && pinned != null && saved !== pinned)) return null;
++  const id = saved ?? pinned ?? docId;
++  if (!validClientId(id)) return null;
++  // The only non-document IDs generated by this integration are reserved UV
++  // numbers. Never accept a caller-supplied or arbitrary stored alias.
++  if (id !== docId && (!isOrderNumber(id) || id !== order.orderNumber)) return null;
++  return id;
++}
++
++module.exports = { isOrderNumber, expectedClientOrderId };
+diff --git a/services/shipmentTracking.js b/services/shipmentTracking.js
+index 19fa1e0..bcad328 100644
+--- a/services/shipmentTracking.js
++++ b/services/shipmentTracking.js
+@@ -2,6 +2,7 @@ const { awbOf, terminal, instant, changes } = require('./shipmentEvents');
+ const { estimateUpdate, orderWithEstimate, conditionalUpdate } = require('./deliveryEstimateService');
+ 
+ const { isStagingEnvironment } = require('./shadowfaxService');
++const { expectedClientOrderId } = require('./shipmentIdentity');
+ 
+ // Scope both AWB formats to the authenticated owner before contacting the carrier.
+ // An ownership mismatch and a missing shipment deliberately look identical.
+@@ -56,9 +57,12 @@ async function refresh(doc, track, timestamp) {
+   const awb = awbOf(order);
+   let data;
+   try {
++    const expectedId = expectedClientOrderId(order, doc.id);
++    if (!expectedId) throw new Error('Conflicting shipment identifier');
+     data = await track(awb);
+     if (!data || (data.orderDetails?.awb_number && data.orderDetails.awb_number !== awb)
+-        || (data.order_id && ![doc.id, order.logistics?.client_order_id].includes(data.order_id))) {
++        || (data.order_id && data.order_id !== expectedId)
++        || (data.orderDetails?.client_order_id && data.orderDetails.client_order_id !== expectedId)) {
+       throw new Error('Invalid tracking response');
+     }
+   } catch {
+diff --git a/test/shadowfaxForwardBooking.test.js b/test/shadowfaxForwardBooking.test.js
+index fb723dc..fa678e5 100644
+--- a/test/shadowfaxForwardBooking.test.js
++++ b/test/shadowfaxForwardBooking.test.js
+@@ -64,6 +64,16 @@ test('production sends the seller pickup and return model with the complete same
+   assert.equal(payload.order_details.client_order_id, order.id);
+ });
+ 
++test('a reserved and pinned UniVillage identifier changes only COID in the real forward payload', t => {
++  configure(t, true);
++  const original = prepareForwardOrder(order);
++  const number = 'UV123456789';
++  const revised = prepareForwardOrder({ ...order, orderNumber: number, shipmentBooking: { clientOrderId: number } });
++  assert.deepEqual(revised, { ...original, order_details: { ...original.order_details, client_order_id: number } });
++  assert.equal(prepareForwardOrder({ ...order, orderNumber: number }).order_details.client_order_id, order.id);
++  assert.throws(() => prepareForwardOrder({ ...order, orderNumber: number, shipmentBooking: { clientOrderId: 'UV987654321' } }), /identifier/);
++});
++
+ test('staging remains warehouse pickup with origin return and no production address', t => {
+   configure(t, false, { SHADOWFAX_WAREHOUSE_CONTACT_NAME: undefined });
+   const payload = prepareForwardOrder(order);
+diff --git a/test/shipmentIdentity.test.js b/test/shipmentIdentity.test.js
+new file mode 100644
+index 0000000..54fb671
+--- /dev/null
++++ b/test/shipmentIdentity.test.js
+@@ -0,0 +1,187 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const axios = require('axios');
++const { FakeFirestore } = require('./helpers/fakeFirestore');
++const { processShipment } = require('../services/processShipment');
++const { expectedClientOrderId } = require('../services/shipmentIdentity');
++const { applyWebhook } = require('../services/shipmentEvents');
++const { createTrackingHandler } = require('../services/shipmentTracking');
++const { createShippingLabelHandler } = require('../controllers/shippingLabelController');
++const service = require('../services/shadowfaxService');
++
++const ID = 'test-internal-document';
++const NUMBER = 'UV123456789';
++const AWB = 'TEST-AWB-0001';
++const now = () => new Date('2026-12-17T12:00:00Z');
++const placed = { userId: 'customer', status: 'Placed', orderNumber: NUMBER, payment_status: 'paid', payment_method: 'prepaid', address: { city: 'Kolkata' }, invoiceNumber: 'INV-123' };
++
++// Extend the shared in-memory double for the dotted field updates and AWB
++// query that the real Firestore booking and callback handlers use.
++class ShipmentFirestore extends FakeFirestore {
++  collection(path) {
++    const collection = super.collection(path);
++    if (path !== 'orders') return collection;
++    const originalDoc = collection.doc.bind(collection);
++    collection.doc = id => {
++      const ref = originalDoc(id);
++      const update = ref.update.bind(ref);
++      ref.update = async fields => {
++        const patch = {};
++        for (const [key, value] of Object.entries(fields)) {
++          const [parent, child] = key.split('.');
++          if (child) patch[parent] = { ...(patch[parent] || this.get(ref.path)?.[parent]), [child]: value };
++          else patch[key] = value;
++        }
++        return update(patch);
++      };
++      return ref;
++    };
++    collection.where = (field, operator, value) => ({ limit: count => ({ get: async () => {
++      assert.equal(operator, '==');
++      const docs = [];
++      for (const [key, data] of this.map.entries()) {
++        if (!key.startsWith('orders/')) continue;
++        const actual = field.split('.').reduce((object, part) => object?.[part], data);
++        if (actual === value) docs.push(await collection.doc(key.split('/')[1]).get());
++      }
++      return { size: Math.min(count, docs.length), docs: docs.slice(0, count) };
++    } }) });
++    return collection;
++  }
++}
++
++const seed = (order = placed, reservation = ID) => new ShipmentFirestore({
++  [`orders/${ID}`]: order, ...(reservation && { [`orderNumbers/${NUMBER}`]: { orderId: reservation } }),
++});
++const result = { awb_number: AWB, shadowfax_order_id: 42, status: 'new', customer_track_url: null };
++const prepare = order => ({ order_details: { client_order_id: expectedClientOrderId(order, order.id) } });
++const book = (db, send = async () => result) => processShipment({ db, ref: db.collection('orders').doc(ID), uid: 'admin', prepare, send, timestamp: now });
++const event = (id, type = 'picked', awb = AWB) => ({ order_id: id, awb_number: awb, type: 'FWD', event: type, event_timestamp: '2026-12-17T10:00:00Z' });
++
++test('new numbered booking pins the reserved COID before POST and never changes invoice or document references', async () => {
++  const db = seed();
++  let posts = 0;
++  const send = async payload => {
++    posts++;
++    assert.equal(payload.order_details.client_order_id, NUMBER);
++    assert.equal(db.get(`orders/${ID}`).shipmentBooking.clientOrderId, NUMBER);
++    assert.equal(db.get(`orders/${ID}`).shipmentBooking.state, 'pending');
++    return result;
++  };
++  assert.equal((await book(db, send)).awb, AWB);
++  const saved = db.get(`orders/${ID}`);
++  assert.equal(saved.logistics.client_order_id, NUMBER);
++  assert.equal(saved.shipmentBooking.clientOrderId, NUMBER);
++  assert.equal(saved.orderNumber, NUMBER);
++  assert.equal(saved.invoiceNumber, 'INV-123');
++  assert.equal(db.get(`orders/${NUMBER}`), undefined);
++  assert.deepEqual(await book(db, send), { awb: AWB, existing: true });
++  assert.equal(posts, 1);
++});
++
++test('missing or foreign reservation blocks the carrier request; historical order without number keeps document ID', async () => {
++  for (const reservation of [null, 'another-document']) {
++    const db = seed(placed, reservation);
++    await assert.rejects(book(db, async () => assert.fail('must not send')), /reservation/);
++    assert.equal(db.get(`orders/${ID}`).shipmentBooking, undefined);
++  }
++  const db = seed({ ...placed, orderNumber: undefined });
++  await book(db, async payload => { assert.equal(payload.order_details.client_order_id, ID); return result; });
++  assert.equal(db.get(`orders/${ID}`).logistics.client_order_id, ID);
++});
++
++test('rejected legacy attempt keeps document ID; rejected new attempt keeps pinned UV ID', async () => {
++  for (const [existing, expected] of [[{ state: 'rejected' }, ID], [undefined, NUMBER]]) {
++    const db = seed({ ...placed, shipmentBooking: existing });
++    const reject = Object.assign(new Error('rejected'), { rejected: true });
++    await assert.rejects(book(db, async payload => { assert.equal(payload.order_details.client_order_id, expected); throw reject; }), { status: 422 });
++    assert.equal(db.get(`orders/${ID}`).shipmentBooking.clientOrderId, expected);
++    await book(db, async payload => { assert.equal(payload.order_details.client_order_id, expected); return result; });
++    assert.equal(db.get(`orders/${ID}`).logistics.client_order_id, expected);
++  }
++});
++
++test('concurrent calls cannot send a second POST and a timeout recovers via the pinned UV callback', async () => {
++  const db = seed();
++  let entered, release;
++  const start = new Promise(resolve => { entered = resolve; });
++  const wait = new Promise(resolve => { release = resolve; });
++  const first = book(db, async () => { entered(); await wait; throw new Error('timeout'); });
++  await start;
++  await assert.rejects(book(db, async () => assert.fail('duplicate POST')), { status: 409 });
++  release();
++  await assert.rejects(first, { status: 409 });
++  assert.equal(db.get(`orders/${ID}`).shipmentBooking.state, 'review');
++  await assert.rejects(book(db, async () => assert.fail('review must not retry')), { status: 409 });
++  assert.equal((await applyWebhook(db, event(NUMBER), now)).status, 'ok');
++  assert.equal(db.get(`orders/${ID}`).logistics.client_order_id, NUMBER);
++  assert.equal(db.get(`orders/${ID}`).tracking_number, AWB);
++  assert.equal(db.get(`orders/${ID}`).status, 'Shipped');
++  assert.equal((await applyWebhook(db, event(NUMBER), now)).status, 'duplicate');
++});
++
++test('early UV callback before POST completion preserves pickup milestone and final identity', async () => {
++  const db = seed();
++  await book(db, async () => {
++    assert.equal((await applyWebhook(db, event(NUMBER), now)).status, 'ok');
++    return result;
++  });
++  const saved = db.get(`orders/${ID}`);
++  assert.equal(saved.status, 'Shipped');
++  assert.equal(saved.logistics.client_order_id, NUMBER);
++  assert.ok(saved.shippedDate);
++});
++
++test('legacy pending recovery accepts original ID, not the assigned order number; new booking rejects old ID and wrong AWB', async () => {
++  const legacy = seed({ ...placed, shipmentBooking: { state: 'review' } });
++  assert.equal((await applyWebhook(legacy, event(NUMBER), now)).status, 'rejected');
++  assert.equal((await applyWebhook(legacy, event(ID), now)).status, 'ok');
++  assert.equal(legacy.get(`orders/${ID}`).logistics.client_order_id, ID);
++  const db = seed();
++  await book(db);
++  assert.equal((await applyWebhook(db, event(ID), now)).status, 'rejected');
++  assert.equal((await applyWebhook(db, event(NUMBER, 'picked', 'WRONG-AWB'), now)).status, 'rejected');
++  assert.equal(db.get(`orders/${ID}`).status, 'Processing');
++});
++
++function trackResult(id) {
++  return { order_id: id, tracking_number: AWB, status_code: 'new', history: [],
++    orderDetails: { client_order_id: id, awb_number: AWB, id: 42 } };
++}
++const response = () => ({ status(code) { this.code = code; return this; }, set() {}, json(body) { this.body = body; return this; } });
++
++test('new and legacy labels verify exact submitted COID but still return internal order ID to Inventory', async () => {
++  for (const expected of [NUMBER, ID]) {
++    const db = seed({ ...placed, status: 'Processing', carrier: 'Shadowfax', tracking_number: AWB,
++      shipmentBooking: { state: 'booked', clientOrderId: expected }, logistics: { carrier: 'Shadowfax', awb_number: AWB, client_order_id: expected, status: 'new', shadowfax_order_id: 42 } });
++    let carrierId = expected;
++    let generates = 0;
++    const label = createShippingLabelHandler({ db, isAuthorizedAdmin: async () => true, track: async () => trackResult(carrierId),
++      generate: async awb => { generates++; assert.equal(awb, AWB); return 'https://storage.googleapis.com/mock/label.pdf'; } });
++    const req = { user: { uid: 'admin' }, params: { orderId: ID }, body: {} };
++    const ok = await label(req, response());
++    assert.equal(ok.code, 200); assert.equal(ok.body.orderId, ID); assert.equal(ok.body.awb, AWB);
++    carrierId = expected === ID ? NUMBER : ID;
++    assert.equal((await label(req, response())).code, 502);
++    assert.equal(generates, 1);
++  }
++});
++
++test('tracking keeps public/internal API identity separate and rejects wrong carrier COID', async () => {
++  const db = seed(); await book(db);
++  const req = { method: 'GET', user: { uid: 'customer' }, params: { orderId: ID } };
++  const handler = createTrackingHandler({ db, timestamp: now, track: async () => trackResult(NUMBER) });
++  const ok = await handler(req, response());
++  assert.equal(ok.body.order_id, ID); assert.equal(ok.body.orderNumber, NUMBER); assert.equal(ok.body.refresh, 'ok');
++  const wrong = createTrackingHandler({ db, timestamp: now, track: async () => trackResult(ID) });
++  assert.equal((await wrong(req, response())).body.refresh, 'failed');
++});
++
++test('cancellation still sends only the existing AWB, not the new COID', async t => {
++  const originalToken = process.env.SHADOWFAX_API_TOKEN;
++  process.env.SHADOWFAX_API_TOKEN = 'mock-token-never-sent';
++  t.after(() => { if (originalToken === undefined) delete process.env.SHADOWFAX_API_TOKEN; else process.env.SHADOWFAX_API_TOKEN = originalToken; });
++  t.mock.method(axios, 'create', () => ({ interceptors: { request: { use() {} }, response: { use() {} } },
++    post: async (path, payload) => { assert.equal(path, '/v3/clients/orders/cancel/'); assert.equal(payload.request_id, AWB); return { data: { message: 'Success' } }; } }));
++  await service.cancelForwardOrder(AWB);
++});

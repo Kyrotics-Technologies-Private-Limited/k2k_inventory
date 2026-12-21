@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, Copy, ExternalLink, RefreshCw, Truck } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Copy, ExternalLink, Truck } from "lucide-react";
 import { toast } from "react-toastify";
-import type { Order, Shipment, TrackingInfo } from "../../types/order";
-import { orderApi } from "../../services/api/orderApi";
-import { acceptsTrackingScan, awbOf, parseDeliveryDate, SHADOWFAX_TRACKING_PORTAL, shipmentView } from "../../utils/shipment";
+import type { Order, Shipment } from "../../types/order";
+import { SHADOWFAX_TRACKING_PORTAL, shipmentView } from "../../utils/shipment";
 import { ShippingLabelPanel } from "./ShippingLabelPanel";
 
 export function ShipmentSummary({ order, history = false }: {
@@ -29,85 +28,22 @@ export function ShipmentSummary({ order, history = false }: {
   );
 }
 
-const notices: Record<TrackingInfo["refresh"], string> = {
-  failed: "Shadowfax is unavailable. Showing saved tracking information.",
-  cooldown: "",
-  stale: "The carrier returned an older update. Showing the latest saved details.",
-  superseded: "A newer shipment update was saved and is shown here.",
-  skipped: "",
-  ok: "",
-};
-
-export function DeliveryTracking({ order, onUpdate, showShippingLabel = true }: {
-  order: Order; onUpdate: (data: TrackingInfo) => void; showShippingLabel?: boolean;
+export function DeliveryTracking({ order, showShippingLabel = true }: {
+  order: Order; showShippingLabel?: boolean;
 }) {
-  const [info, setInfo] = useState<TrackingInfo>();
-  const [loading, setLoading] = useState(false);
-  const [cooling, setCooling] = useState(false);
-  const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
-  const busy = useRef(false);
-  const mounted = useRef(false);
-  const orderAwb = awbOf(order);
-  const activeInfo = info && info.order_id === order.id && (!orderAwb || info.tracking_number === orderAwb)
-    ? info
-    : undefined;
-  const view = shipmentView(order, activeInfo);
+  const view = shipmentView(order);
 
   useEffect(() => {
-    mounted.current = true;
     if (window.location.hash === "#delivery-tracking") {
       document.getElementById("delivery-tracking")?.scrollIntoView({ block: "start" });
     }
-    return () => { mounted.current = false; };
   }, []);
-  useEffect(() => {
-    if (!cooling) return;
-    const timer = window.setTimeout(() => {
-      busy.current = false;
-      setCooling(false);
-    }, 30000);
-    return () => window.clearTimeout(timer);
-  }, [cooling]);
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2000);
     return () => window.clearTimeout(timer);
   }, [copied]);
-
-  const refresh = async () => {
-    if (busy.current || !view.awb || view.terminal) return;
-    busy.current = true;
-    setLoading(true);
-    setNotice("");
-    try {
-      const data = await orderApi.refreshTracking(order.id);
-      if (!mounted.current) return;
-      if (data.tracking_number !== view.awb) {
-        throw new Error("Shipment changed");
-      }
-      setNotice(notices[data.refresh]);
-      if (acceptsTrackingScan(order, activeInfo, data)) {
-        const prevEdd = activeInfo?.estimated_delivery_date;
-        const incomingEddValid = parseDeliveryDate(data.estimated_delivery_date) || parseDeliveryDate(data.logistics?.estimated_delivery_date);
-        setInfo(
-          !incomingEddValid && prevEdd && parseDeliveryDate(prevEdd)
-            ? { ...data, estimated_delivery_date: prevEdd }
-            : data
-        );
-      }
-      // Even a failed/stale carrier lookup can contain newly persisted dates
-      // from a late webhook. The parent merges them without regressing status.
-      onUpdate(data);
-    } catch {
-      if (mounted.current) setNotice("Unable to refresh tracking. Previous shipment details are still shown.");
-    } finally {
-      if (mounted.current) {
-        setLoading(false);
-        setCooling(true);
-      }
-    }
-  };
 
   const copy = async () => {
     try {
@@ -159,12 +95,6 @@ export function DeliveryTracking({ order, onUpdate, showShippingLabel = true }: 
             className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 sm:flex-none">
             Track Order <ExternalLink size={15} aria-hidden />
           </a>}
-          {!view.terminal && <button type="button" onClick={refresh} disabled={loading || cooling}
-            aria-label="Refresh Tracking" title={cooling ? "Refresh available after 30 seconds" : "Refresh tracking"}
-            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-gray-200 px-3 text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50">
-            <RefreshCw size={15} aria-hidden className={loading ? "animate-spin" : ""} />
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>}
         </div>
         {view.url && import.meta.env.MODE !== "production" ? (
           <p className="mt-2 text-xs text-gray-500">Shadowfax staging: test AWBs are not available on the live tracker.</p>
@@ -172,8 +102,7 @@ export function DeliveryTracking({ order, onUpdate, showShippingLabel = true }: 
           <p className="mt-2 text-xs text-gray-500">Copy the AWB to track on Shadowfax.</p>
         ) : null}
       </div>}
-      {notice && <p role="status" className="mt-2 text-xs text-gray-600">{notice}</p>}
-      {showShippingLabel && <ShippingLabelPanel order={order} tracking={activeInfo} />}
+      {showShippingLabel && <ShippingLabelPanel order={order} />}
     </section>
   );
 }

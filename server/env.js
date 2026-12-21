@@ -9,11 +9,11 @@ const EXPECTED_PROJECT_IDS = Object.freeze({
 function fail(message) {
   throw new Error(`[env] ${message}`);
 }
- 
+
 const isTestProcess = Boolean(process.env.NODE_TEST_CONTEXT) ||
   /\.test\.[cm]?js$/.test(require.main?.filename || '');
 const presetWarehouseVariants = isTestProcess ? process.env.WAREHOUSE_VARIANTS : undefined;
- 
+
 const requestedAppEnv = process.env.APP_ENV;
  
 if (!requestedAppEnv) {
@@ -30,11 +30,11 @@ const loaded = dotenv.config({ path: envFilePath, override: true });
 if (loaded.error && loaded.error.code !== 'ENOENT') {
   fail(`Failed to load .env.${requestedAppEnv}.`);
 }
- 
+
 if (isTestProcess && presetWarehouseVariants !== undefined) {
   process.env.WAREHOUSE_VARIANTS = presetWarehouseVariants;
 }
- 
+
 const appEnv = process.env.APP_ENV;
  
 if (appEnv !== requestedAppEnv) {
@@ -54,12 +54,14 @@ if (projectId !== EXPECTED_PROJECT_IDS[appEnv]) {
 if (!String(process.env.FIREBASE_STORAGE_BUCKET || '').trim()) {
   process.env.FIREBASE_STORAGE_BUCKET = `${projectId}.firebasestorage.app`;
 }
- 
+
+
 if (process.env.WAREHOUSE_VARIANTS !== undefined) {
   const { canonicalWarehouseVariantsJson } = require('./services/warehouseVariantMapping');
   process.env.WAREHOUSE_VARIANTS = canonicalWarehouseVariantsJson(process.env.WAREHOUSE_VARIANTS);
 }
- 
+
+
 const hasPrivateKey = Boolean(String(process.env.FIREBASE_PRIVATE_KEY || '').trim());
 const hasClientEmail = Boolean(String(process.env.FIREBASE_CLIENT_EMAIL || '').trim());
  

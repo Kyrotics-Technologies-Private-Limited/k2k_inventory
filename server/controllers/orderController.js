@@ -1,10 +1,12 @@
+
+
 const { account, ownerId, profilesForOrders, verifiedPhones } = require('../services/customerIdentity');
 const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const admin = require('firebase-admin');
 const { generateInvoicePdf, formatInvoiceNumber } = require('../services/invoicePdf');
 const { availableOrderNumber } = require('../services/orderNumber');
-const { processOrder, bookingPending, refreshTracking } = require('../services/processingShipment');
-const { isShadowfaxManaged, isCarrierStage, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
+const { processOrder, bookingPending, refreshTracking, cancelAssistedPaymentLink, checkPincodeServiceabilityOnStorefront } = require('../services/processingShipment');
+const { isShadowfaxManaged, isCarrierStage, requiresShadowfaxForwardUpdates, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
 const { bucket, auth } = require('../firebase/firebase-config');
 const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
@@ -13,10 +15,35 @@ const usersCollection = db.collection('users');
 const distributorsCollection = db.collection('distributors');
 const { deductOrderStock, restoreOrderStock } = require('../services/checkoutStockService');
 const { StockError } = require('../services/warehouseStockService');
+const {
+  AssistedOrderError,
+  createAssistedOrder,
+  retryAssistedPaymentLink,
+  getAssistedOrder,
+  deductAssistedOrderOnVerifiedPayment,
+  releaseAssistedOrderReservation,
+  quoteAssistedOrderPreview,
+  notifyAssistedPaymentLinkSms,
+  checkAssistedPaymentStatus,
+  getAssistedCatalog,
+} = require('../services/assistedOrderService');
+const { createInventoryAssistedPackedStockService } = require('../services/assistedPackedStockService');
 const { documentId, requestId } = require('../routes/vendorHelpers');
 
 const OFFLINE_PAYMENT_METHODS = ['', 'Online', 'Offline', 'Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit', 'Card', 'Other'];
 const OFFLINE_PAYMENT_STATUSES = ['Pending', 'Partial', 'Paid'];
+const TERMINAL_PAYMENT_LINK_STATES = new Set(['cancelled', 'canceled', 'expired', 'closed']);
+
+function isAssistedOrder(order) {
+  return order?.orderSource === 'admin_assisted';
+}
+
+function isAssistedFulfillable(order) {
+  return isAssistedOrder(order) &&
+    order.stockDeductionStatus === 'deducted' &&
+    String(order.payment_status || '').toLowerCase() === 'paid' &&
+    Boolean(order.razorpay_payment_id || order.payment_id || order.payment?.transaction_id);
+}
 
 function parseIsoDate(value, label, required = false) {
   if (value != null && typeof value !== 'string') {
@@ -203,6 +230,12 @@ exports.cancelOrder = async (req, res) => {
       const order = doc.data();
       const status = order.status?.toLowerCase();
       if (status === 'cancelled') return;
+      if (isAssistedOrder(order) && (['awaiting payment', 'payment review'].includes(status) || order.stockDeductionStatus !== 'deducted')) {
+        throw new StockError('Contact support to cancel an assisted or unpaid order.', 409);
+      }
+      if (['awaiting payment', 'payment review'].includes(status)) {
+        throw new StockError('Unpaid or payment-review orders cannot be cancelled without support.', 409);
+      }
       if (hasActiveShipment(order) || (order.payment_id || order.transaction_id || String(order.payment_status || '').toLowerCase() === 'paid')) {
         throw new StockError('Contact support to cancel an active shipment.', 409);
       }
@@ -511,7 +544,7 @@ exports.adminRecordOfflineOrderPayment = async (req, res) => {
       if (!snapshot.exists) throw new StockError('Order not found.', 404);
       const data = snapshot.data();
 
-      if (data.orderChannel !== 'offline' && !data.distributorId) {
+      if (isAssistedOrder(data) || (data.orderChannel !== 'offline' && !data.distributorId)) {
         throw new StockError('Manual payments can only be recorded for offline bulk orders.', 400);
       }
       const orderStatus = String(data.status || '').toLowerCase();
@@ -605,6 +638,7 @@ exports.getAllOrdersForAdmin = async (req, res) => {
         userId,
         username: customerName,
         customerName,
+        ...(isAssistedOrder(data) ? { customerPhone: data.customerPhone || data.address?.phone || null } : {}),
         ...serializeMilestones(data),
         created_at: serializeDate(data.createdAt ?? data.created_at),
         updated_at: toISO(data.updatedAt),
@@ -635,11 +669,46 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       const snapshot = await orderRef.get();
       if (!snapshot.exists) throw new StockError('Order not found', 404);
       const snapshotData = snapshot.data();
+      if (isAssistedOrder(snapshotData) && !isAssistedFulfillable(snapshotData)) {
+        throw new StockError('Only paid assisted orders with deducted stock can enter fulfillment.', 409);
+      }
       if (snapshotData.orderChannel !== 'offline') {
         if (!['placed', 'processing'].includes(String(snapshotData.status || '').toLowerCase())) {
           throw new StockError('Only Placed or Processing orders can be booked.', 409);
         }
         return processOrder(req, res);
+      }
+    }
+    let linkCancellation = null;
+    if (nextStatus === 'cancelled') {
+      const preSnap = await orderRef.get();
+      if (!preSnap.exists) throw new StockError('Order not found', 404);
+      const preOrder = preSnap.data();
+      const preStatus = String(preOrder.status || '').toLowerCase();
+      if (preStatus === 'cancelled') {
+        return res.status(200).json({
+          message: 'Order status updated successfully',
+          statusUpdated: status,
+          timestampField: 'cancelledDate',
+        });
+      }
+      if (isAssistedOrder(preOrder) && preStatus === 'awaiting payment') {
+        if (!['pending', 'reserved', 'released'].includes(preOrder.stockDeductionStatus) ||
+            String(preOrder.payment_status || '').toLowerCase() === 'paid' ||
+            preOrder.razorpay_payment_id || preOrder.payment_id) {
+          throw new StockError('Order payment state changed; refresh before cancelling.', 409);
+        }
+        const providerLinkId = preOrder.paymentLink?.providerLinkId;
+        const linkState = String(preOrder.paymentLink?.state || '').toLowerCase();
+        const genStatus = String(preOrder.paymentLink?.generationStatus || '').toLowerCase();
+        if (!providerLinkId && ['ambiguous', 'pending_persistence', 'generating'].includes(genStatus)) {
+          throw new StockError('Confirm or recover the pending Razorpay payment link before cancelling this order.', 409);
+        }
+        if (providerLinkId && !TERMINAL_PAYMENT_LINK_STATES.has(linkState)) {
+          linkCancellation = await cancelAssistedPaymentLink(orderId, providerLinkId, req.headers?.authorization);
+        } else if (linkState) {
+          linkCancellation = { cancelled: true, state: linkState };
+        }
       }
     }
     const timestampField = nextStatus === 'out for delivery' ? 'outForDeliveryDate' : `${nextStatus}Date`;
@@ -648,9 +717,15 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       if (!orderDoc.exists) throw new StockError('Order not found', 404);
       const order = orderDoc.data();
       const previous = order.status?.toLowerCase();
+      const assisted = isAssistedOrder(order);
+      const intentId = assisted && nextStatus === 'cancelled' && previous === 'awaiting payment'
+        ? order.paymentLink?.intentId
+        : null;
+      const intentRef = intentId ? db.collection('paymentIntents').doc(intentId) : null;
+      const intentSnap = intentRef ? await transaction.get(intentRef) : null;
       const isOffline = order.orderChannel === 'offline';
       const managed = !isOffline && isShadowfaxManaged(order);
-      if (managed && isCarrierStage(nextStatus)) {
+      if (!isOffline && requiresShadowfaxForwardUpdates(order) && isCarrierStage(nextStatus)) {
         throw new StockError(SHADOWFAX_MANAGED_MESSAGE, 409);
       }
       if (previous === nextStatus) return;
@@ -668,6 +743,76 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       const restock = finalStatuses.includes(nextStatus);
       if (finalStatuses.includes(previous) || previous === 'lost') {
         throw new StockError('A cancelled or returned order cannot be reopened.', 409);
+      }
+
+      if (['awaiting payment', 'payment review'].includes(previous) && nextStatus !== 'cancelled') {
+        throw new StockError('Unpaid or Payment Review orders cannot enter fulfillment.', 409);
+      }
+      if (assisted) {
+        if (nextStatus !== 'cancelled') {
+          if (!isAssistedFulfillable(order)) {
+            throw new StockError('Only paid assisted orders with deducted stock can enter fulfillment.', 409);
+          }
+        } else if (previous === 'awaiting payment') {
+          if (!['pending', 'reserved', 'released'].includes(order.stockDeductionStatus) ||
+              String(order.payment_status || '').toLowerCase() === 'paid' ||
+              order.razorpay_payment_id || order.payment_id ||
+              order.restocked || order.stockDeduction) {
+            throw new StockError('Order payment state changed; refresh before cancelling.', 409);
+          }
+          const activeLinkId = order.paymentLink?.providerLinkId;
+          const activeLinkState = String(order.paymentLink?.state || '').toLowerCase();
+          const activeGenStatus = String(order.paymentLink?.generationStatus || '').toLowerCase();
+          if (!activeLinkId && ['ambiguous', 'pending_persistence', 'generating'].includes(activeGenStatus)) {
+            throw new StockError('Confirm or recover the pending Razorpay payment link before cancelling this order.', 409);
+          }
+          if (activeLinkId && !TERMINAL_PAYMENT_LINK_STATES.has(activeLinkState) && !linkCancellation?.cancelled) {
+            throw new StockError('Order payment link state changed; retry cancellation.', 409);
+          }
+          if (intentSnap?.exists) {
+            const intent = intentSnap.data();
+            if (intent.status === 'paid' || intent.razorpayPaymentId) {
+              throw new StockError('Payment was captured for this order; refresh before cancelling.', 409);
+            }
+          }
+          if (order.stockDeductionStatus === 'reserved') {
+            const stockSvc = createInventoryAssistedPackedStockService();
+            const released = await stockSvc.releaseAssistedStockReservation(transaction, orderRef, {
+              intentId: intentId || null,
+              reason: 'admin_cancelled',
+              nextOrderStatus: 'Cancelled',
+              paymentLinkState: linkCancellation?.state || 'cancelled',
+              actorId: req.user?.uid || 'admin-cancel',
+            });
+            if (!released.ok) {
+              throw new StockError('Unable to release reserved packed stock for this order; refresh before cancelling.', 409);
+            }
+            return;
+          }
+          if (intentSnap?.exists) {
+            transaction.update(intentRef, { status: 'cancelled', cancelledAt: getTimestamp(), updatedAt: getTimestamp() });
+          }
+          transaction.update(orderRef, {
+            status: 'Cancelled',
+            stockDeductionStatus: 'cancelled',
+            cancelledDate: getTimestamp(),
+            updatedAt: getTimestamp(),
+            ...(order.paymentLink ? { paymentLink: { ...order.paymentLink, state: linkCancellation?.state || 'cancelled' } } : {}),
+          });
+          return;
+        } else if (previous === 'payment review') {
+          if (order.restocked || order.stockDeduction) {
+            throw new StockError('Payment review order has unexpected stock deduction metadata.', 409);
+          }
+          transaction.update(orderRef, {
+            status: 'Cancelled',
+            cancelledDate: getTimestamp(),
+            updatedAt: getTimestamp(),
+          });
+          return;
+        } else if (order.stockDeductionStatus !== 'deducted') {
+          throw new StockError('Order cannot restore stock because packed stock was never deducted.', 409);
+        }
       }
 
       const update = { status, updatedAt: getTimestamp(), [timestampField]: getTimestamp() };
@@ -717,28 +862,33 @@ exports.adminGetOrderById = async (req, res) => {
 
     const userId = ownerId(orderData);
     const isOffline = orderData.orderChannel === 'offline' || Boolean(orderData.distributorId);
-    const [userSnap, phones] = isOffline
-      ? [null, new Map()]
+    const assisted = isAssistedOrder(orderData);
+    const intentId = assisted ? orderData.paymentLink?.intentId : null;
+    const [userSnap, phones, intentSnap] = isOffline
+      ? [null, new Map(), null]
       : await Promise.all([
           userId ? usersCollection.doc(userId).get() : Promise.resolve(null),
           userId ? verifiedPhones(auth, [userId]) : Promise.resolve(new Map()),
+          intentId ? db.collection('paymentIntents').doc(intentId).get() : Promise.resolve(null),
         ]);
     const profile = userSnap?.data();
     const customer = isOffline ? resolveOfflineBuyer(orderData) : account(profile, phones.get(userId));
+    const intentData = intentSnap?.exists ? intentSnap.data() : null;
 
     // Enrich items with original product images and details if missing
     let items = Array.isArray(orderData.items) ? orderData.items : [];
     const productReader = createRequestDocumentReader(db.collection('products'), ['name', 'images', 'image', 'imageUrl']);
     await productReader.prime(
       items
-        .filter(item => !(item.image || item.imageUrl) || !(item.name || item.productName))
-        .map(item => item.productId || item.product_id),
+        .filter(item => !(item.image || item.imageUrl) || !(item.name || item.productName || item.comboName))
+        .map(item => item.productId || item.product_id)
+        .filter(Boolean),
     );
     items = await Promise.all(
       items.map(async (item) => {
         const productId = item.productId || item.product_id;
         let image = item.image || item.imageUrl;
-        let name = item.name || item.productName;
+        let name = item.name || item.productName || item.comboName;
         let variantName = item.variant_name || item.variantName || item.weight;
 
         if (productId && (!image || !name)) {
@@ -772,14 +922,39 @@ exports.adminGetOrderById = async (req, res) => {
       })
     );
 
+    const isPaidAssisted = assisted && (
+      String(orderData.payment_status || '').toLowerCase() === 'paid' ||
+      Boolean(orderData.razorpay_payment_id || orderData.payment_id || intentData?.razorpayPaymentId)
+    );
+    const assistedPaymentFields = assisted ? {
+      razorpay_payment_id: orderData.razorpay_payment_id || orderData.payment_id || intentData?.razorpayPaymentId || null,
+      paymentCompletedAt: isPaidAssisted
+        ? toISO(orderData.paidAt || intentData?.paidAt || orderData.placedDate || orderData.updatedAt)
+        : null,
+      paymentLink: {
+        ...(orderData.paymentLink || {}),
+        intentId: orderData.paymentLink?.intentId || intentSnap?.id || null,
+        referenceId: orderData.paymentLink?.referenceId || intentData?.referenceId || null,
+        providerLinkId: orderData.paymentLink?.providerLinkId || intentData?.providerLinkId || null,
+        shortUrl: orderData.paymentLink?.shortUrl || intentData?.shortUrl || null,
+        expireBy: orderData.paymentLink?.expireBy ?? intentData?.expireBy ?? null,
+        state: orderData.paymentLink?.state || intentData?.linkState || 'pending_generation',
+        generationStatus: orderData.paymentLink?.generationStatus || intentData?.linkGeneration?.status || 'pending',
+        attemptCount: orderData.paymentLink?.attemptCount ?? intentData?.linkGeneration?.attemptCount ?? 0,
+        lastError: orderData.paymentLink?.lastError || intentData?.linkGeneration?.lastError || null,
+      },
+      paymentReconciliation: orderData.paymentReconciliation || null,
+    } : {};
+
     const order = {
       id: doc.id,
       ...orderData,
+      ...assistedPaymentFields,
       userId,
       username: customer.name,
       customerName: customer.name,
       customerEmail: isOffline ? customer.email : (profile?.email || null),
-      customerPhone: customer.phone,
+      customerPhone: customer.phone || orderData.customerPhone || null,
       profileStatus: customer.profileStatus,
       items,
       ...serializeMilestones(orderData),
@@ -808,6 +983,13 @@ exports.getOrGenerateInvoice = async (req, res) => {
     }
 
     const orderData = orderDoc.data();
+    if (
+      isAssistedOrder(orderData) &&
+      (orderData.stockDeductionStatus !== 'deducted' ||
+        String(orderData.payment_status || '').trim().toLowerCase() !== 'paid')
+    ) {
+      return res.status(409).json({ message: 'Invoices are unavailable until assisted payment and stock deduction are completed.' });
+    }
     const status = String(orderData.status || '').toLowerCase();
     if (!['processing', 'shipped', 'out for delivery', 'delivered'].includes(status)) {
       return res.status(409).json({ message: 'Invoices are available from processing through delivery.' });
@@ -822,5 +1004,162 @@ exports.getOrGenerateInvoice = async (req, res) => {
   } catch (error) {
     console.error('Invoice generation failed:', error.message);
     return res.status(500).json({ message: 'Failed to generate invoice' });
+  }
+};
+
+function sendAssistedOrderError(res, error, fallbackMessage) {
+  if (error instanceof AssistedOrderError) {
+    return res.status(error.status).json({
+      code: error.code,
+      message: error.message,
+      ...(error.shortages ? { shortages: error.shortages } : {}),
+      ...(error.orderId ? { orderId: error.orderId } : {}),
+      ...(error.orderNumber ? { orderNumber: error.orderNumber } : {}),
+      ...(error.intentId ? { intentId: error.intentId } : {}),
+      ...(error.orderId ? { orderStatus: error.orderStatus || 'Awaiting Payment' } : {}),
+      ...(error.paymentLink ? { paymentLink: error.paymentLink } : {}),
+      ...(error.recoverable !== undefined ? { recoverable: error.recoverable } : {}),
+    });
+  }
+  if (error instanceof StockError) {
+    return res.status(error.status).json({ message: error.message });
+  }
+  console.error('[assistedOrder] error:', error.code || error.message);
+  return res.status(500).json({ message: fallbackMessage });
+}
+
+exports.adminCreateAssistedOrder = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await createAssistedOrder({
+      adminUid: req.user?.uid,
+      authorization: req.headers?.authorization,
+      body: req.body || {},
+    });
+    return res.status(result.deduplicated ? 200 : 201).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to create Admin-Assisted order.');
+  }
+};
+
+exports.adminRetryAssistedPaymentLink = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await retryAssistedPaymentLink({
+      orderId: req.params.orderId,
+      adminUid: req.user?.uid,
+      authorization: req.headers?.authorization,
+      body: req.body || {},
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to generate or recover payment link.');
+  }
+};
+
+exports.adminGetAssistedOrderById = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await getAssistedOrder({ orderId: req.params.orderId });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to fetch Admin-Assisted order details.');
+  }
+};
+
+exports.adminGetAssistedCatalog = async (_req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await getAssistedCatalog();
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to load catalog packed-stock availability.');
+  }
+};
+
+exports.adminCheckAssistedServiceability = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await checkPincodeServiceabilityOnStorefront(req.query?.pincode);
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to check delivery pincode serviceability.');
+  }
+};
+
+exports.adminQuoteAssistedOrder = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await quoteAssistedOrderPreview({
+      authorization: req.headers?.authorization,
+      body: req.body || {},
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to calculate assisted order quote.');
+  }
+};
+
+exports.adminNotifyAssistedPaymentLinkSms = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await notifyAssistedPaymentLinkSms({
+      orderId: req.params.orderId,
+      authorization: req.headers?.authorization,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to send payment link via SMS.');
+  }
+};
+
+exports.adminCheckAssistedPaymentStatus = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await checkAssistedPaymentStatus({
+      orderId: req.params.orderId,
+      authorization: req.headers?.authorization,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to check payment link status.');
+  }
+};
+
+exports.internalDeductAssistedPayment = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await deductAssistedOrderOnVerifiedPayment({
+      orderId: req.params.orderId,
+      intentId: body.intentId,
+      providerLinkId: body.providerLinkId,
+      payment: body.payment,
+      captureVerified: body.captureVerified === true,
+      actorId: body.actorId || 'storefront-webhook',
+    });
+    if (result.code === 'payment_not_verified') {
+      return res.status(422).json(result);
+    }
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to deduct packed stock for assisted order.');
+  }
+};
+
+exports.internalReleaseAssistedReservation = async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await releaseAssistedOrderReservation({
+      orderId: req.params.orderId,
+      intentId: body.intentId || null,
+      reason: body.reason || 'payment_link_expired',
+      paymentLinkState: body.paymentLinkState || null,
+      actorId: body.actorId || 'storefront-webhook',
+    });
+    return res.status(result.ok ? 200 : 409).json(result);
+  } catch (error) {
+    return sendAssistedOrderError(res, error, 'Failed to release reserved packed stock for assisted order.');
   }
 };

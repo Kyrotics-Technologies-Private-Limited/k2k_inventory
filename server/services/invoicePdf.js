@@ -236,9 +236,16 @@ function resolveInvoiceLinePricing(item, { memberMode, kpPct }) {
   const effectiveUnitPrice = typeof item.effective_unit_price === 'number' && Number.isFinite(item.effective_unit_price) && item.effective_unit_price >= 0
     ? item.effective_unit_price : fallbackPrice;
 
-  const lineTotal = round2(effectiveUnitPrice * qty);
+  const hasEffectiveLine =
+    typeof item.effective_line_value === 'number' &&
+    Number.isFinite(item.effective_line_value) &&
+    item.effective_line_value >= 0;
+  const lineTotal = hasEffectiveLine ? round2(item.effective_line_value) : round2(effectiveUnitPrice * qty);
+  const origLineTotal = round2(originalPrice * qty);
   const discountPercent =
-    originalPrice > effectiveUnitPrice && originalPrice > 0
+    origLineTotal > lineTotal && origLineTotal > 0
+      ? ((origLineTotal - lineTotal) / origLineTotal) * 100
+      : originalPrice > effectiveUnitPrice && originalPrice > 0
       ? ((originalPrice - effectiveUnitPrice) / originalPrice) * 100
       : 0;
 
@@ -795,4 +802,11 @@ async function generateInvoicePdf(order) {
   });
 }
 
-module.exports = { generateInvoicePdf, formatInvoiceNumber, recordedRevenueLines };
+module.exports = {
+  generateInvoicePdf,
+  formatInvoiceNumber,
+  recordedRevenueLines,
+  prepareLineItems,
+  computeInvoiceTotals,
+  resolveInvoiceLinePricing,
+};

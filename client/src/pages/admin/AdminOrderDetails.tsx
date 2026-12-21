@@ -5,7 +5,7 @@ import { useParams, useNavigate, Link } from "react-router-dom";
 import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import { DeliveryTracking } from "../../components/admin/DeliveryTracking";
 import { OrderProgress } from "../../components/admin/OrderProgress";
-import { applyTracking, mergeRefreshedOrder } from "../../utils/shipment";
+import { mergeRefreshedOrder } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
 import {
@@ -41,7 +41,10 @@ import {
   Edit3,
   X,
   AlertCircle,
+  Layers,
 } from "lucide-react";
+import { AssistedLifecycleBanner, AssistedPaymentSection } from "../../components/admin/assisted/AssistedPaymentSection";
+import { isAssistedFulfillableOrder, isAssistedOrder, isTestModeEnvironment } from "../../utils/assistedOrder";
 
 const ORDER_STATUSES: { status: OrderStatus; label: string; desc: string }[] = [
   { status: "placed", label: "Placed", desc: "Order has been received" },
@@ -100,8 +103,12 @@ const AdminOrderDetailsPage: React.FC = () => {
   const [imageZoomUrl, setImageZoomUrl] = useState<string | null>(null);
   const [imageZoomTitle, setImageZoomTitle] = useState<string>("");
 
-  const invoiceAvailable = canDownloadInvoice(order?.status);
+  const invoiceAvailable = canDownloadInvoice(order?.status, order);
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
+  const [retryingAssistedLink, setRetryingAssistedLink] = useState(false);
+  const [sendingAssistedSms, setSendingAssistedSms] = useState(false);
+  const [checkingAssistedStatus, setCheckingAssistedStatus] = useState(false);
+  const [cancellingUnpaidAssisted, setCancellingUnpaidAssisted] = useState(false);
 
   const handleDownloadInvoice = async () => {
     if (!order) return;
@@ -281,7 +288,11 @@ const AdminOrderDetailsPage: React.FC = () => {
         );
         toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
       } else if (newStatus === "cancelled") {
-        toast.success("Order cancelled. Inventory has been restocked.");
+        toast.success(
+          isAssistedOrder(order) && order.stockDeductionStatus !== "deducted"
+            ? "Order cancelled cleanly. Payment link cancelled with zero stock restoration."
+            : "Order cancelled. Inventory has been restocked."
+        );
         // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
       } else {
         toast.success(`Order status updated to ${newStatus}`);
@@ -300,10 +311,91 @@ const AdminOrderDetailsPage: React.FC = () => {
   // Calculation helpers
   const financialSummary = useMemo(() => orderPricing(order), [order]);
   const isOfflineOrder = Boolean(order && (order.orderChannel === "offline" || order.distributorId));
+  const assistedOrder = isAssistedOrder(order);
+  const assistedFulfillable = isAssistedFulfillableOrder(order);
   const offlinePayment = useMemo(() => computeOfflineOrderPaymentSummary(order), [order]);
+
+  const handleRetryOrRegenerateAssistedLink = async (regenerateIfTerminal: boolean) => {
+    if (!currentOrderId) return;
+    setRetryingAssistedLink(true);
+    try {
+      await orderApi.retryAssistedPaymentLink(currentOrderId, { regenerateIfTerminal });
+      toast.success(regenerateIfTerminal ? "Generated fresh Razorpay Payment Link." : "Recovered Razorpay Payment Link.");
+      await fetchOrderDetails(currentOrderId, { silent: true });
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.message || "Failed to generate payment link.");
+    } finally {
+      setRetryingAssistedLink(false);
+    }
+  };
+
+  const handleSendAssistedSms = async () => {
+    if (!currentOrderId) return;
+    setSendingAssistedSms(true);
+    try {
+      await orderApi.sendAssistedPaymentLinkSms(currentOrderId);
+      toast.success(`Payment link sent via SMS to ${order?.customerPhone || "customer"}.`);
+      await fetchOrderDetails(currentOrderId, { silent: true });
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.message || "Failed to send SMS.");
+    } finally {
+      setSendingAssistedSms(false);
+    }
+  };
+
+  const handleCheckAssistedPaymentStatus = async () => {
+    if (!currentOrderId) return;
+    setCheckingAssistedStatus(true);
+    try {
+      const res = await orderApi.checkAssistedPaymentStatus(currentOrderId);
+      const syncStatus = res?.syncResult?.status;
+      if (syncStatus === "fulfilled") {
+        toast.success("Payment verified & packed stock deducted! Order moved to Placed.");
+      } else if (syncStatus === "stock_review") {
+        toast.warning("Payment received, but insufficient packed stock moved order to Payment Review.");
+      } else if (syncStatus === "terminal") {
+        toast.info(`Payment link is ${res.syncResult.linkState || "expired"}.`);
+      } else if (syncStatus === "reconciliation_required" || syncStatus === "incident") {
+        toast.error("Payment event requires manual reconciliation. Details updated below.");
+      } else {
+        toast.info("Checked Razorpay: payment still pending.");
+      }
+      await fetchOrderDetails(currentOrderId, { silent: true });
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.message || "Failed to check Razorpay payment status.");
+    } finally {
+      setCheckingAssistedStatus(false);
+    }
+  };
+
+  const handleCancelUnpaidAssistedOrder = async () => {
+    if (!currentOrderId) return;
+    setCancellingUnpaidAssisted(true);
+    try {
+      await orderApi.updateOrderStatus(currentOrderId, { status: "cancelled" });
+      toast.success("Unpaid order cancelled & active Payment Link closed cleanly.");
+      await fetchOrderDetails(currentOrderId, { silent: true });
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.message || "Failed to cancel unpaid order.");
+    } finally {
+      setCancellingUnpaidAssisted(false);
+    }
+  };
 
   const getStatusBadge = (status: OrderStatus) => {
     switch (status) {
+      case "awaiting payment":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+            <Clock className="w-3.5 h-3.5" /> Awaiting Payment
+          </span>
+        );
+      case "payment review":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-300">
+            <AlertCircle className="w-3.5 h-3.5" /> Payment Review
+          </span>
+        );
       case "placed":
         return (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200">
@@ -412,12 +504,22 @@ const AdminOrderDetailsPage: React.FC = () => {
       <PageHeader
         title={`Order #${order.orderNumber || order.id}`}
         description={`Placed on ${formatFullDate(order.created_at || (order as any).createdAt)}${
-          order.orderChannel === "offline" || order.distributorId ? " · Distributor Order" : ""
+          order.orderChannel === "offline" || order.distributorId
+            ? " · Distributor Order"
+            : assistedOrder
+            ? " · Admin Assisted Order"
+            : ""
         }`}
-        onBack={() => navigate("/admin/orders")}
+        onBack={() => navigate(assistedOrder ? "/admin/orders?tab=assisted" : "/admin/orders")}
         backText="Back to Orders"
         actions={
           <div className="flex flex-wrap items-center gap-2.5">
+            {assistedOrder && isTestModeEnvironment() && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                Test Mode
+              </span>
+            )}
             <button
               onClick={() => copyToClipboard(order.orderNumber || order.id, "order-number")}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg bg-gray-100 text-gray-700 hover:bg-gray-200 transition cursor-pointer"
@@ -428,12 +530,13 @@ const AdminOrderDetailsPage: React.FC = () => {
             </button>
 
             <button
+              disabled={assistedOrder && !assistedFulfillable && !["awaiting payment", "payment review"].includes(order.status)}
               onClick={() => {
                 setNewStatus(canManuallySetStatus(order, order.status) ? order.status : null);
                 setDeliveryCity(deliveryCityFor(order));
                 setIsStatusModalOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 shadow-sm transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 shadow-sm transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Edit3 className="w-4 h-4" />
               <span>Update Status</span>
@@ -441,6 +544,16 @@ const AdminOrderDetailsPage: React.FC = () => {
           </div>
         }
       />
+
+      {assistedOrder && (
+        <AssistedLifecycleBanner
+          order={order}
+          retryingLink={retryingAssistedLink}
+          cancellingUnpaid={cancellingUnpaidAssisted}
+          onRetryOrRegenerateLink={handleRetryOrRegenerateAssistedLink}
+          onCancelUnpaidOrder={handleCancelUnpaidAssistedOrder}
+        />
+      )}
 
       {/* Cancelled / Returned Notice */}
       {order.status === "cancelled" && (
@@ -546,8 +659,17 @@ const AdminOrderDetailsPage: React.FC = () => {
                         <div className="flex-1 min-w-0 space-y-2">
                           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
                             <div>
-                              <div className="flex items-center gap-1.5">
-                                {pId ? (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {item.itemType === "combo" || item.comboId ? (
+                                  <>
+                                    <h4 className="font-bold text-gray-900 text-base sm:text-lg">
+                                      {item.name || item.comboName || "Combo Bundle"}
+                                    </h4>
+                                    <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                                      <Layers className="w-3 h-3" /> Combo
+                                    </span>
+                                  </>
+                                ) : pId ? (
                                   <Link
                                     to={`/admin/products/${pId}`}
                                     className="font-bold text-gray-900 hover:text-blue-600 transition-colors text-base sm:text-lg flex items-center gap-1 group"
@@ -564,7 +686,14 @@ const AdminOrderDetailsPage: React.FC = () => {
 
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-xs sm:text-sm text-gray-600">
                                 <span>
-                                  Variant: <span className="font-medium text-gray-900">{item.variant_name || item.weight || "Standard"}</span>
+                                  {item.itemType === "combo" || item.comboId ? "Bundle:" : "Variant:"}{" "}
+                                  <span className="font-medium text-gray-900">
+                                    {item.itemType === "combo" || item.comboId
+                                      ? (item.componentsSnapshot || [])
+                                          .map((c) => `${c.quantity}× ${c.productName || c.productId} ${c.variantName || c.variantId}`)
+                                          .join(" + ") || "Combo Package"
+                                      : item.variant_name || item.weight || "Standard"}
+                                  </span>
                                 </span>
                                 <span className="text-gray-300">•</span>
                                 <span>
@@ -697,9 +826,22 @@ const AdminOrderDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)} onUpdate={data => {
-            setOrder(prev => prev && applyTracking(prev, data));
-          }} />
+          {assistedOrder && !assistedFulfillable ? (
+            <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base sm:text-lg font-bold text-gray-900 flex items-center gap-2">
+                  <Truck className="w-5 h-5 text-gray-400" />
+                  <span>Delivery Tracking &amp; Shadowfax</span>
+                </h3>
+                <span className="rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-semibold text-gray-600">Locked</span>
+              </div>
+              <p className="text-xs text-gray-500">
+                Shadowfax booking, shipping label printing, and tracking unlock automatically once Razorpay verifies payment and packed stock is deducted.
+              </p>
+            </div>
+          ) : (
+            <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)} />
+          )}
         </div>
 
         {/* Right Column (Order Summary, Payment & Actions) - 5 cols on large screens */}
@@ -795,6 +937,17 @@ const AdminOrderDetailsPage: React.FC = () => {
             )}
 
             {/* Payment Information Section */}
+            {assistedOrder ? (
+              <AssistedPaymentSection
+                order={order}
+                sendingSms={sendingAssistedSms}
+                checkingStatus={checkingAssistedStatus}
+                retryingLink={retryingAssistedLink}
+                onSendSms={handleSendAssistedSms}
+                onCheckStatus={handleCheckAssistedPaymentStatus}
+                onRetryOrRegenerateLink={handleRetryOrRegenerateAssistedLink}
+              />
+            ) : (
             <div className="pt-4 border-t border-gray-100 space-y-3 text-sm">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="font-bold text-gray-900 text-sm flex items-center gap-2">
@@ -933,6 +1086,7 @@ const AdminOrderDetailsPage: React.FC = () => {
                 </div>
               )}
             </div>
+            )}
 
             {/* Main Action: Download Invoice Button */}
             <div className="pt-2">
@@ -1139,7 +1293,9 @@ const AdminOrderDetailsPage: React.FC = () => {
                 <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   <span>
-                    Cancelling this order will automatically restore stock for all {financialSummary.totalUnits} items back to inventory.
+                    {assistedOrder && order.stockDeductionStatus !== "deducted"
+                      ? "Cancelling this unpaid order cancels the Razorpay Payment Link cleanly and does not restore packed stock."
+                      : `Cancelling this order will automatically restore stock for all ${financialSummary.totalUnits} items back to inventory.`}
                   </span>
                 </div>
               )}

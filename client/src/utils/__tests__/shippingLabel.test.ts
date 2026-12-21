@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeliveryTracking } from "../../components/admin/DeliveryTracking";
 import { ShippingLabelPanel } from "../../components/admin/ShippingLabelPanel";
+import { OrderShippingLabelAction } from "../../components/admin/OrderShippingLabelAction";
 import { orderApi } from "../../services/api/orderApi";
 import type { Order, TrackingInfo } from "../../types/order";
 import { fetchShippingLabelPdf, isTrustedLabelUrl, labelEligibility, labelGenerationError, parseShippingLabel, shippingLabelFilename } from "../shippingLabel";
@@ -49,7 +50,7 @@ describe("Shipping label eligibility", () => {
     expect(labelEligibility(booked, { ...tracking, order_id: "other" })).toBeNull();
   });
   it("renders generation only as enabled for eligible orders and preserves the existing tracking/EDD section", () => {
-    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked, onUpdate: vi.fn() }));
+    const html = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked }));
     expect(html).toContain("Generate Shipping Label");
     expect(html).toContain("Track Order");
     expect(html).toContain("Expected Delivery Date");
@@ -57,9 +58,19 @@ describe("Shipping label eligibility", () => {
     const ineligible = renderToStaticMarkup(createElement(ShippingLabelPanel, { order: { ...booked, status: "shipped" } }));
     expect(ineligible).toContain('disabled=""');
     expect(ineligible).toContain("Available after processing and before courier pickup.");
-    const transition = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked, onUpdate: vi.fn(), showShippingLabel: false }));
+    const transition = renderToStaticMarkup(createElement(DeliveryTracking, { order: booked, showShippingLabel: false }));
     expect(transition).not.toContain("Generate Shipping Label");
     expect(transition).toContain("Track Order");
+  });
+  it("renders a separate labeled print button for eligible orders and no action for ineligible shipments", () => {
+    const html = renderToStaticMarkup(createElement(OrderShippingLabelAction, { order: booked }));
+    expect(html).toContain("Print Shipping Label</button>");
+    expect(html).toContain(`aria-label="Print Shipping Label for order ${booked.id}"`);
+    expect(html).not.toContain('disabled=""');
+    expect(renderToStaticMarkup(createElement(OrderShippingLabelAction, { order: booked, disabled: true }))).toContain('disabled=""');
+    expect(renderToStaticMarkup(createElement(OrderShippingLabelAction, { order: { ...booked, status: "shipped" } }))).toBe("");
+    expect(renderToStaticMarkup(createElement(OrderShippingLabelAction, { order: { ...booked, shipmentBooking: { state: "pending" } } }))).toBe("");
+    expect(api.post).not.toHaveBeenCalled();
   });
 });
 

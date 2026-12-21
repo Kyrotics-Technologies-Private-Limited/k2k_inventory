@@ -1,13 +1,26 @@
 import { ShoppingCart, Package, Truck, MapPin, CheckCircle2 } from "lucide-react";
 import type { Order } from "../../types/order";
 import { orderProgress } from "../../utils/orderProgress";
+import { shipmentView } from "../../utils/shipment";
 
 const icons = [ShoppingCart, Package, Truck, MapPin, CheckCircle2];
 
 export function OrderProgress({ order }: { order: Order }) {
   const progress = orderProgress(order);
+  const delivery = shipmentView(order);
   return (
     <section aria-label="Order progress" className="bg-white rounded-2xl border border-gray-200 p-3 sm:p-6 shadow-sm">
+      {delivery.deliveryValue && (
+        <div className="mb-4 flex items-center gap-2 sm:mb-6" aria-label={delivery.expectedLabel || "Delivery date"}>
+          <Truck className="size-5 shrink-0 text-emerald-700" aria-hidden />
+          <div className="min-w-0">
+            <p className="text-xs text-gray-500">{delivery.expectedLabel}</p>
+            <p className={`text-sm font-semibold break-words ${delivery.expectedPending ? "text-gray-600" : "text-emerald-700"}`}>
+              {delivery.deliveryValue}
+            </p>
+          </div>
+        </div>
+      )}
       <div className="relative">
         <div className="absolute top-6 inset-x-[10%] -translate-y-1/2 hidden sm:block"
           role="progressbar" aria-label="Order progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress.percent}>

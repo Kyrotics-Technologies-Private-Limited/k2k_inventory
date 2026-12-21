@@ -93,7 +93,13 @@ app.get("/api/test", (req, res) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => console.log(`Server running on port ${PORT}`));
+  app.listen(PORT, '0.0.0.0', (err) => {
+    if (err) {
+      console.error(`Failed to start server on port ${PORT}:`, err.message);
+      process.exit(1);
+    }
+    console.log(`Server running on port ${PORT}`);
+  });
 }
 
 module.exports = app;

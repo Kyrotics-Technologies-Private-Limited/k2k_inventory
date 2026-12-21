@@ -31,13 +31,21 @@ $backendUrl = Get-ServiceUrl $BackendServiceName
 $frontendUrl = Get-ServiceUrl $FrontendServiceName
 if ($Target -in @('all', 'backend')) {
     $serverDir = Join-Path $PSScriptRoot 'server'
-    $runtimeConfig = "NODE_ENV=production,APP_ENV=production,FIREBASE_PROJECT_ID=$ProjectId,FIREBASE_STORAGE_BUCKET=$ProjectId.firebasestorage.app,FRONTEND_URL=$frontendUrl"
+    $runtimeConfig = & node (Join-Path $serverDir 'scripts/cloudRunEnv.js') production --frontend-url $frontendUrl
+    if ($LASTEXITCODE -ne 0 -or -not $runtimeConfig) { throw 'Invalid production backend environment (ensure WAREHOUSE_VARIANTS is configured).' }
     $couponSecret = "membership-coupon-encryption-key"
     $secretState = & gcloud secrets versions describe 1 "--secret=$couponSecret" "--project=$ProjectId" '--format=value(state)'
     if ($LASTEXITCODE -ne 0 -or $secretState -cne "ENABLED") {
         throw "Production requires enabled version 1 of Secret Manager secret $couponSecret."
     }
-    Invoke-CloudRun deploy $BackendServiceName @locationArgs "--source=$serverDir" '--clear-base-image' "--update-env-vars=$runtimeConfig" "--update-secrets=MEMBERSHIP_COUPON_ENCRYPTION_KEY=${couponSecret}:1" '--quiet'
+    $flagsFile = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($flagsFile, $runtimeConfig)
+        Invoke-CloudRun deploy $BackendServiceName @locationArgs "--source=$serverDir" '--clear-base-image' "--flags-file=$flagsFile" "--update-secrets=MEMBERSHIP_COUPON_ENCRYPTION_KEY=${couponSecret}:1" '--quiet'
+    }
+    finally {
+        if (Test-Path -LiteralPath $flagsFile) { Remove-Item -LiteralPath $flagsFile -Force }
+    }
     if ((Get-ServiceUrl $BackendServiceName) -cne $backendUrl) { throw 'The backend URL changed.' }
     Write-Host "Backend URL $backendUrl"
 }
