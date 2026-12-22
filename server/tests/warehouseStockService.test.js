@@ -112,27 +112,29 @@ test('balances report 910 grams per litre for both ghee and mustard oil bulk sto
 test('mustard oil production defaults to 910 grams per litre and accepts operationId without lotId', async () => {
   records.set('stockBalances/mustardSeed', { quantity: 50000 });
   const result = await postMovement({
-    type: 'production', operationId: 'op-prod-1', producedAt: '2026-12-14T08:00+05:30',
+    type: 'production', operationId: 'op-prod-1', productionDate: '2026-12-14',
     seedGrams: 50000, oilGrams: 9100, cakeGrams: 38000,
   }, 'admin');
   assert.equal(records.get('stockBalances/mustardOilBulk').quantity, 10000);
   assert.equal(records.get(`stockMovements/${result.id}`).source, null);
   assert.equal((await postMovement({
-    type: 'production', operationId: 'op-prod-1', producedAt: '2026-12-14T08:00+05:30',
+    type: 'production', operationId: 'op-prod-1', productionDate: '2026-12-14',
     seedGrams: 50000, oilGrams: 9100, cakeGrams: 38000,
   }, 'admin')).replayed, true);
 });
 
-test('a production lot records actual time and yields and reverses only once', async () => {
+test('a production lot records the date only and yields and reverses only once', async () => {
   records.set('stockBalances/mustardSeed', { quantity: 50000 });
   const lot = {
-    type: 'production', lotId: 'lot-1', producedAt: '2026-12-10T08:00:00+05:30',
+    type: 'production', lotId: 'lot-1', productionDate: '2026-12-10',
     seedGrams: 50000, oilGrams: 14000, cakeGrams: 34000,
     conversion: { method: 'factor', millilitresPerKg: 1100 },
   };
   const { id } = await postMovement(lot, 'admin');
   const movement = records.get(`stockMovements/${id}`);
-  assert.equal(movement.details.producedAt.toDate().toISOString(), '2026-12-10T02:30:00.000Z');
+  assert.equal(movement.details.productionDate, '2026-12-10');
+  assert.equal(movement.details.producedAt.toDate().toISOString(), '2026-12-09T18:30:00.000Z');
+  assert.ok(movement.postedAt);
   assert.equal(movement.details.oilGrams, 14000);
   assert.equal(records.get('stockBalances/mustardSeed').quantity, 0);
   assert.equal(records.get('stockBalances/mustardOilBulk').quantity, 15400);
@@ -147,8 +149,21 @@ test('a production lot records actual time and yields and reverses only once', a
   assert.equal(records.get('stockBalances/mustardOilCake').quantity, 0);
 });
 
+test('production rejects invalid date-only values and normalizes legacy timestamps to the IST calendar date', async () => {
+  records.set('stockBalances/mustardSeed', { quantity: 50000 });
+  const lot = { type: 'production', operationId: 'date-validation', seedGrams: 1000, oilGrams: 100, cakeGrams: 800 };
+  for (const productionDate of ['2026-02-30', '2026-12-10T08:00+05:30', '']) {
+    await assert.rejects(postMovement({ ...lot, productionDate }, 'admin'), { status: 400 });
+  }
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 50000);
+  const { id } = await postMovement({ ...lot, producedAt: '2026-12-09T21:00:00Z' }, 'admin');
+  const details = records.get(`stockMovements/${id}`).details;
+  assert.equal(details.productionDate, '2026-12-10');
+  assert.equal(details.producedAt.toDate().toISOString(), '2026-12-09T18:30:00.000Z');
+});
+
 test('mustard seed receipt, production, and packing update the oil pipeline', async () => {
-  const item = { product: 'Black Mustard Seeds', quantity: 50, unit: 'kg' };
+  const item = { product: 'Black Mustard Seeds', quantity: 30, unit: 'kg' };
   const record = { vendorId: 'vendor', items: [item] };
   const material = automaticReceiptMaterial(item);
   assert.equal(material, 'mustardSeed');
@@ -160,6 +175,10 @@ test('mustard seed receipt, production, and packing update the oil pipeline', as
     transaction.create(db.collection('procurements').doc(input.procurementId), record);
   });
   assert.equal((await postMovement(input, 'admin')).replayed, true);
+  const yellow = { product: 'Yellow Mustard Seed', quantity: 20, unit: 'kg' };
+  assert.equal(automaticReceiptMaterial(yellow), material);
+  await postMovement({ type: 'receipt', material, procurementId: 'yellow-mustard-seed' }, 'admin', undefined, { items: [yellow] });
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 50000);
   const lot = {
     type: 'production', lotId: 'oil-packing-lot', producedAt: '2026-12-10T00:10+05:30',
     seedGrams: 40000, oilGrams: 13000, cakeGrams: 25000,
@@ -177,7 +196,7 @@ test('mustard seed receipt, production, and packing update the oil pipeline', as
   assert.equal(records.get('stockBalances/mustardOilCake').quantity, 25000);
 });
 
-test('production date history queries the complete IST day by actual production time', async t => {
+test('production date history queries the complete IST day for new and historical lots', async t => {
   const filters = [];
   const orders = [];
   const query = {
@@ -306,7 +325,7 @@ test('getMovements supports IST postedAt date range, pipeline filtering, and cur
   );
 });
 
-test('oilCakeSale reduces mustardOilCake balance, records rate/date/total, and blocks overselling', async () => {
+test('oilCakeSale reduces mustardOilCake balance, records buyer and payment status, and blocks overselling', async () => {
   records.set('stockBalances/mustardOilCake', { quantity: 50000 });
 
   const sale = await postMovement({
@@ -316,7 +335,8 @@ test('oilCakeSale reduces mustardOilCake balance, records rate/date/total, and b
     cakeGrams: 12500,
     pricePerKg: 32.5,
     totalPrice: 406.25,
-    notes: 'Local dairy buyer',
+    buyerName: '  Local dairy buyer  ',
+    paymentStatus: 'Paid',
   }, 'admin');
 
   assert.equal(sale.replayed, false);
@@ -327,7 +347,8 @@ test('oilCakeSale reduces mustardOilCake balance, records rate/date/total, and b
   assert.equal(movement.details.cakeGrams, 12500);
   assert.equal(movement.details.pricePerKg, 32.5);
   assert.equal(movement.details.totalPrice, 406.25);
-  assert.equal(movement.details.notes, 'Local dairy buyer');
+  assert.equal(movement.details.buyerName, 'Local dairy buyer');
+  assert.equal(movement.details.paymentStatus, 'Paid');
 
   const replay = await postMovement({
     type: 'oilCakeSale',
@@ -336,7 +357,8 @@ test('oilCakeSale reduces mustardOilCake balance, records rate/date/total, and b
     cakeGrams: 12500,
     pricePerKg: 32.5,
     totalPrice: 406.25,
-    notes: 'Local dairy buyer',
+    buyerName: '  Local dairy buyer  ',
+    paymentStatus: 'Paid',
   }, 'admin');
   assert.equal(replay.replayed, true);
   assert.equal(records.get('stockBalances/mustardOilCake').quantity, 37500);
@@ -347,8 +369,24 @@ test('oilCakeSale reduces mustardOilCake balance, records rate/date/total, and b
     saleDate: '2026-12-18',
     cakeGrams: 40000,
     pricePerKg: 30,
+    buyerName: 'Second buyer',
+    paymentStatus: 'Non Paid',
   }, 'admin'), { status: 409 });
   assert.equal(records.get('stockBalances/mustardOilCake').quantity, 37500);
+});
+
+test('oil cake sale requires a buyer and valid payment status, and unpaid sales deduct stock normally', async () => {
+  records.set('stockBalances/mustardOilCake', { quantity: 50000 });
+  const sale = { type: 'oilCakeSale', operationId: 'unpaid-cake-sale', saleDate: '2026-12-18', cakeGrams: 10000, pricePerKg: 30, buyerName: 'Buyer', paymentStatus: 'Non Paid' };
+  for (const changes of [{ buyerName: '' }, { buyerName: '   ' }, { buyerName: undefined }, { paymentStatus: 'Pending' }, { paymentStatus: undefined }]) {
+    await assert.rejects(postMovement({ ...sale, ...changes }, 'admin'), { status: 400 });
+  }
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 50000);
+  const { id } = await postMovement(sale, 'admin');
+  const details = records.get(`stockMovements/${id}`).details;
+  assert.equal(details.paymentStatus, 'Non Paid');
+  assert.equal(details.buyerName, 'Buyer');
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 40000);
 });
 
 test('getOilCakeSales filters by saleDate range, paginates, and exports all matching rows', async t => {

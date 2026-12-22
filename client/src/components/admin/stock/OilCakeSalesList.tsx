@@ -126,7 +126,9 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
         "Quantity (kg)": Number(((entry.details.cakeGrams ?? 0) / 1000).toFixed(3)),
         "Price per kg (INR)": entry.details.pricePerKg ?? 0,
         "Total Price (INR)": entry.details.totalPrice ?? 0,
-        "Buyer / Notes": entry.details.notes || "",
+        "Buyer Name": entry.details.buyerName || "",
+        "Payment Status": entry.details.paymentStatus || "Not recorded",
+        "Previous Buyer / Notes": entry.details.notes || "",
       }));
       const [XLSX, { saveAs }] = await Promise.all([import("xlsx"), import("file-saver")]);
       const worksheet = XLSX.utils.json_to_sheet(rows);
@@ -245,7 +247,8 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
                 <th scope="col" className="px-5 py-3">Quantity</th>
                 <th scope="col" className="px-5 py-3">Rate / kg</th>
                 <th scope="col" className="px-5 py-3">Total price</th>
-                <th scope="col" className="px-5 py-3">Buyer / Notes</th>
+                <th scope="col" className="px-5 py-3">Buyer Name</th>
+                <th scope="col" className="px-5 py-3">Payment Status</th>
                 <th scope="col" className="px-5 py-3">Recorded (IST)</th>
               </tr>
             </thead>
@@ -265,7 +268,12 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
                     ₹{currencyFormat.format(entry.details.totalPrice ?? 0)}
                   </td>
                   <td className="px-5 py-3.5 text-slate-600">
-                    {entry.details.notes || "—"}
+                    {entry.details.buyerName || (entry.details.notes ? <span title="Previous buyer or notes field">{entry.details.notes}</span> : "-")}
+                  </td>
+                  <td className="whitespace-nowrap px-5 py-3.5">
+                    <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${entry.details.paymentStatus === "Paid" ? "bg-emerald-100 text-emerald-800" : entry.details.paymentStatus === "Non Paid" ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-500"}`}>
+                      {entry.details.paymentStatus || "Not recorded"}
+                    </span>
                   </td>
                   <td className="whitespace-nowrap px-5 py-3.5 text-xs text-slate-500">
                     {formatPostedAt(entry.postedAt)}

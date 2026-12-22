@@ -1,6 +1,6 @@
 const express = require('express');
 const { db, FieldValue } = require('../firebase/firebase-config');
-const { automaticReceiptMaterial, postMovement, StockError } = require('../services/warehouseStockService');
+const { automaticReceiptMaterial, postMovement, correctProcurementReceipt, StockError } = require('../services/warehouseStockService');
 const {
   documentId,
   requestId,
@@ -188,6 +188,60 @@ async function listForVendor(vendorId) {
     .sort((a, b) => String(b.receivedDate || '').localeCompare(String(a.receivedDate || '')));
 }
 
+async function updateProcurement(procurementId, body, actorId) {
+  if (!documentId.test(procurementId)) throw new RequestError('Procurement not found.', 404);
+  const vendorId = field(body.vendorId, 'Vendor', { required: true, pattern: documentId });
+  const file = attachment(body.attachment);
+  return db.runTransaction(async transaction => {
+    const ref = procurementsCol().doc(procurementId);
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists) throw new RequestError('Procurement not found.', 404);
+    const previous = snapshot.data();
+    const revision = previous.revision ?? 0;
+    if (body.revision !== revision) throw new RequestError('This procurement has changed. Reopen the edit form and try again.', 409);
+    if (previous.totalCost == null || previous.items?.length > 1) throw new RequestError('Legacy or multi-item receipts cannot be edited with the single-item procurement form.', 409);
+    const vendorSnapshot = await transaction.get(vendorsCol().doc(vendorId));
+    if (!vendorSnapshot.exists) throw new RequestError('Vendor not found.', 404);
+    const vendor = vendorSnapshot.data();
+    if (vendor.disabled && vendorId !== previous.vendorId) throw new RequestError('Select an active vendor.');
+    const baseline = resolvePaymentsBaseline(previous);
+    const hasInstallments = baseline.payments.some(payment => !payment.isInitial && payment.id !== 'initial');
+    // The initial payment historically shares the procurement invoice. Keep its
+    // original evidence when an invoice is replaced after installments exist.
+    const initialAttachmentRef = hasInstallments && file && previous.attachment && baseline.payments.some(payment => payment.id === 'initial' && payment.attachmentName)
+      ? ref.collection('paymentAttachments').doc('initial') : null;
+    const initialAttachmentSnapshot = initialAttachmentRef ? await transaction.get(initialAttachmentRef) : null;
+    const fields = procurementFields(hasInstallments ? { ...body, paymentStatus: 'Pending', paymentMode: '', transactionId: '' } : body);
+    const nextAttachment = file || previous.attachment || null;
+    const attachmentName = file?.name || previous.attachmentName || nextAttachment?.name || '';
+    let payments;
+    if (hasInstallments) {
+      if (fields.totalCost < baseline.currentPaid) throw new RequestError('Total cost cannot be less than the recorded payments.');
+      payments = baseline.payments;
+      fields.paidAmount = baseline.currentPaid;
+      fields.balanceDue = round2(fields.totalCost - baseline.currentPaid);
+      fields.paymentStatus = fields.balanceDue === 0 ? 'Paid' : fields.paidAmount > 0 ? 'Partial' : 'Pending';
+      fields.paymentMode = previous.paymentMode || '';
+      fields.transactionId = previous.transactionId || '';
+    } else {
+      const initial = baseline.payments[0];
+      payments = initialPayments(fields, attachmentName, initial?.recordedBy || actorId);
+      if (initial && payments.length) payments[0] = { ...initial, ...payments[0], recordedAt: initial.recordedAt || payments[0].recordedAt };
+    }
+    const record = { ...fields, vendorId, vendorName: vendor.name || '', vendorCategory: vendor.category || '', attachment: nextAttachment, attachmentName, payments };
+    let stock;
+    try {
+      stock = await correctProcurementReceipt(transaction, procurementId, previous, record, actorId, revision + 1);
+    } catch (error) {
+      if (error instanceof StockError) throw new RequestError(error.message, error.status);
+      throw error;
+    }
+    if (initialAttachmentRef && !initialAttachmentSnapshot.exists) transaction.create(initialAttachmentRef, previous.attachment);
+    transaction.update(ref, { ...record, ...stock, revision: revision + 1, updatedBy: actorId, updatedAt: FieldValue.serverTimestamp() });
+    return { id: procurementId };
+  });
+}
+
 async function getAttachmentForVendor(vendorId, procurementId) {
   if (!documentId.test(procurementId)) throw new RequestError('Procurement not found.', 404);
   const record = await getRecord(procurementsCol().doc(procurementId), 'Procurement not found.');
@@ -260,6 +314,7 @@ async function recordPayment(procurementId, body, actorId) {
       transactionId,
       updatedBy: actorId,
       updatedAt: FieldValue.serverTimestamp(),
+      revision: (data.revision ?? 0) + 1,
     });
 
     if (file) {
@@ -292,6 +347,8 @@ async function getPaymentAttachment(procurementId, paymentId) {
   }
   const docRef = procurementsCol().doc(procurementId);
   if (paymentId === 'initial') {
+    const archived = await docRef.collection('paymentAttachments').doc('initial').get();
+    if (archived.exists) return archived.data();
     const record = await getRecord(docRef, 'Procurement not found.');
     return record.attachment;
   }
@@ -391,6 +448,10 @@ router.get('/:procurementId/attachment', route(async (req, res) => {
   sendAttachment(res, file);
 }));
 
+router.put('/:procurementId', route(async (req, res) => {
+  res.json(await updateProcurement(req.params.procurementId, req.body || {}, req.user.uid));
+}));
+
 router.post('/:procurementId/payments', route(async (req, res) => {
   const result = await recordPayment(req.params.procurementId, req.body || {}, req.user.uid);
   res.status(result.replayed ? 200 : 201).json(result);
@@ -406,4 +467,5 @@ module.exports.createForVendor = createForVendor;
 module.exports.listForVendor = listForVendor;
 module.exports.getAttachmentForVendor = getAttachmentForVendor;
 module.exports.recordPayment = recordPayment;
+module.exports.updateProcurement = updateProcurement;
 module.exports.getPaymentAttachment = getPaymentAttachment;

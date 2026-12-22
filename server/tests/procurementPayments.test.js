@@ -9,6 +9,7 @@ const {
   createForVendor,
   recordPayment,
   getPaymentAttachment,
+  updateProcurement,
 } = require('../routes/procurementRoutes');
 
 const records = new Map();
@@ -41,6 +42,7 @@ db.runTransaction = async callback => {
   const writes = new Map();
   const result = await callback({
     get: async ref => ({ id: ref.id, exists: records.has(ref.key), data: () => records.get(ref.key) }),
+    getAll: async (...refs) => refs.map(ref => ({ id: ref.id, exists: records.has(ref.key), data: () => records.get(ref.key) })),
     set: (ref, data) => writes.set(ref.key, data),
     create: (ref, data) => {
       assert.equal(records.has(ref.key), false);
@@ -65,6 +67,74 @@ const samplePngBase64 = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
   0x00, 0x00, 0x00, 0x0d,
 ]).toString('base64');
+
+test('black and yellow mustard seed procurements retain their names and share one stock balance', async () => {
+  records.set(`vendors/${vendorId}`, { name: 'Supplier', category: 'Business' });
+  const body = { vendorId, receivedDate: '2026-12-10', unit: 'kg', gstMode: 'GST Not Applicable', paymentStatus: 'Pending', paymentMode: '' };
+  const black = { ...body, requestId: req1, product: 'Black Mustard Seed', quantity: 30, ratePerUnit: 50 };
+  const yellow = { ...body, requestId: req2, product: 'Yellow Mustard Seed', quantity: 20, ratePerUnit: 60 };
+  await createForVendor(vendorId, { user: { uid: 'admin' }, body: black });
+  await createForVendor(vendorId, { user: { uid: 'admin' }, body: yellow });
+  await createForVendor(vendorId, { user: { uid: 'admin' }, body: yellow });
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 50000);
+  assert.deepEqual([...records.keys()].filter(key => key.startsWith('stockBalances/')), ['stockBalances/mustardSeed']);
+  assert.equal(records.get(`procurements/${req1}`).product, 'Black Mustard Seed');
+  assert.equal(records.get(`procurements/${req2}`).product, 'Yellow Mustard Seed');
+  assert.equal(records.get(`procurements/${req2}`).totalCost, 1200);
+  await updateProcurement(req2, { ...yellow, revision: 0, product: 'Black Mustard Seed' }, 'admin');
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 50000);
+  await updateProcurement(req2, { ...yellow, revision: 1, quantity: 25 }, 'admin');
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 55000);
+  await assert.rejects(createForVendor(vendorId, { user: { uid: 'admin' }, body: { ...yellow, requestId: req3, unit: 'pieces' } }), { status: 400 });
+});
+
+test('edit updates procurement without changing its creator and adjusts stock only by the difference', async () => {
+  records.set(`vendors/${vendorId}`, { name: 'Supplier', category: 'Business' });
+  const body = { vendorId, requestId: req1, receivedDate: '2026-12-10', product: 'Mustard Seed', quantity: 10, unit: 'kg', ratePerUnit: 50, gstMode: 'GST Not Applicable', paymentStatus: 'Pending', paymentMode: '' };
+  await createForVendor(vendorId, { user: { uid: 'original-admin' }, body });
+  const key = `procurements/${req1}`;
+  const createdAt = records.get(key).createdAt;
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 10000);
+  await updateProcurement(req1, { ...body, revision: 0, quantity: 12, createdBy: 'forged-admin', reference: 'corrected' }, 'editing-admin');
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 12000);
+  assert.equal(records.get(key).createdBy, 'original-admin');
+  assert.equal(records.get(key).createdAt, createdAt);
+  assert.equal(records.get(key).updatedBy, 'editing-admin');
+  assert.equal(records.get(key).totalCost, 600);
+  await assert.rejects(updateProcurement(req1, { ...body, revision: 0 }, 'editing-admin'), { status: 409 });
+  await updateProcurement(req1, { ...body, revision: 1, quantity: 8 }, 'editing-admin');
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 8000);
+  records.set('stockBalances/mustardSeed', { unit: 'g', quantity: 1000 });
+  await assert.rejects(updateProcurement(req1, { ...body, revision: 2, quantity: 2 }, 'editing-admin'), { status: 409 });
+  assert.equal(records.get(key).quantity, 8);
+  assert.equal(records.get('stockBalances/mustardSeed').quantity, 1000);
+});
+
+test('edit preserves installments and rejects a stale revision or total below recorded payments', async () => {
+  records.set(`vendors/${vendorId}`, { name: 'Supplier', category: 'Business' });
+  const body = { vendorId, requestId: req1, receivedDate: '2026-12-10', product: 'Glass Jar', quantity: 10, unit: 'pieces', ratePerUnit: 50, gstMode: 'GST Not Applicable', paymentStatus: 'Pending', paymentMode: '' };
+  await createForVendor(vendorId, { user: { uid: 'original-admin' }, body });
+  await recordPayment(req1, { requestId: req2, paidDate: '2026-12-11', amount: 200, paymentMode: 'Offline' }, 'payment-admin');
+  const key = `procurements/${req1}`;
+  const payments = records.get(key).payments;
+  await assert.rejects(updateProcurement(req1, { ...body, revision: 0 }, 'editing-admin'), { status: 409 });
+  await assert.rejects(updateProcurement(req1, { ...body, revision: 1, quantity: 2 }, 'editing-admin'), { status: 400 });
+  await updateProcurement(req1, { ...body, revision: 1, quantity: 12, paymentStatus: 'Paid' }, 'editing-admin');
+  assert.deepEqual(records.get(key).payments, payments);
+  assert.equal(records.get(key).paidAmount, 200);
+  assert.equal(records.get(key).balanceDue, 400);
+  assert.equal(records.get(key).paymentStatus, 'Partial');
+});
+
+test('replacing the procurement invoice preserves the initial installment evidence', async () => {
+  records.set(`vendors/${vendorId}`, { name: 'Supplier', category: 'Business' });
+  const body = { vendorId, requestId: req1, receivedDate: '2026-12-10', product: 'Glass Jar', quantity: 10, unit: 'pieces', ratePerUnit: 50, gstMode: 'GST Not Applicable', paymentStatus: 'Partial', paidAmount: 100, paymentMode: 'Offline', attachment: { name: 'original.png', base64: samplePngBase64 } };
+  await createForVendor(vendorId, { user: { uid: 'original-admin' }, body });
+  await recordPayment(req1, { requestId: req2, paidDate: '2026-12-11', amount: 100, paymentMode: 'Offline' }, 'payment-admin');
+  await updateProcurement(req1, { ...body, revision: 1, attachment: { name: 'replacement.png', base64: samplePngBase64 } }, 'editing-admin');
+  assert.equal(records.get(`procurements/${req1}`).attachmentName, 'replacement.png');
+  assert.equal((await getPaymentAttachment(req1, 'initial')).name, 'original.png');
+});
 
 test('createForVendor initializes payments ledger and settles Pending -> Partial -> Paid', async () => {
   records.set(`vendors/${vendorId}`, { name: 'Kisan Agro', category: 'Business' });

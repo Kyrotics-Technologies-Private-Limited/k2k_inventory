@@ -101,6 +101,7 @@ export interface ProcurementPayment {
 
 export interface VendorReceipt {
   id: string;
+  revision?: number;
   vendorId?: string;
   vendorName?: string;
   vendorCategory?: VendorSummary["category"];

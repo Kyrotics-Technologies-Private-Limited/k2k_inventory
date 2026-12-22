@@ -24,7 +24,7 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
 }) {
   const [open, setOpen] = useState(false);
   const operationId = useRef<string | null>(null);
-  const [productionTime, setProductionTime] = useState("");
+  const [productionDate, setProductionDate] = useState("");
   const [mass, setMass] = useState({ seed: "", oil: "", cake: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -37,7 +37,7 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
   const validMass = [seedGrams, oilGrams, cakeGrams].every(Number.isSafeInteger)
     && seedGrams > 0 && oilGrams >= 0 && cakeGrams >= 0;
   const validVolume = Number.isSafeInteger(millilitres) && (oilGrams === 0 ? millilitres === 0 : millilitres > 0);
-  const canPost = productionTime !== "" && validMass && validVolume && seedGrams <= seedAvailable;
+  const canPost = productionDate !== "" && validMass && validVolume && seedGrams <= seedAvailable;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -49,14 +49,14 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
       operationId.current ??= crypto.randomUUID();
       const { replayed } = await postOilProduction({
         operationId: operationId.current,
-        producedAt: `${productionTime}+05:30`,
+        productionDate,
         seedGrams,
         oilGrams,
         cakeGrams,
       });
       operationId.current = null;
       setNotice(replayed ? "Production lot was already posted." : "Production lot posted.");
-      setProductionTime("");
+      setProductionDate("");
       setMass({ seed: "", oil: "", cake: "" });
       onPosted();
     } catch (error) {
@@ -115,9 +115,9 @@ export default function OilProductionForm({ seedAvailable, gramsPerLitre, refres
         }}>
           <div className="max-w-sm">
             <label className="block space-y-1.5 text-sm font-medium text-slate-700">
-              <span>Production date and time (IST)</span>
-              <input required type="datetime-local" value={productionTime} className={fieldClass}
-                onChange={event => setProductionTime(event.target.value)} />
+              <span>Production date</span>
+              <input required type="date" value={productionDate} className={fieldClass}
+                onChange={event => setProductionDate(event.target.value)} />
             </label>
           </div>
           <div className="grid gap-4 sm:grid-cols-3">

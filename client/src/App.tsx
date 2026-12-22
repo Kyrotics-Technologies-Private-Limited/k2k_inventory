@@ -148,6 +148,7 @@ function App() {
           <Route path="procurements" element={<ProcurementDirectory />} />
           <Route path="procurements/new" element={<ProcurementEditor />} />
           <Route path="procurements/:procurementId" element={<ProcurementDetails />} />
+          <Route path="procurements/:procurementId/edit" element={<ProcurementEditor />} />
           <Route path="stock-management" element={<StockManagement />} />
 
           {/* Distributors */}

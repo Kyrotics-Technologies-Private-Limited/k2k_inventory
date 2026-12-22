@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ShoppingBag, X } from "lucide-react";
 import { postOilCakeSale, stockError } from "../../../services/api/stockApi";
+import type { OilCakePaymentStatus } from "../../../services/api/stockApi";
 
 const numberFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 3 });
 const currencyFormat = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -33,7 +34,8 @@ export default function OilCakeSaleForm({
   const [pricePerKg, setPricePerKg] = useState("");
   const [totalPrice, setTotalPrice] = useState("");
   const [totalEditedManually, setTotalEditedManually] = useState(false);
-  const [notes, setNotes] = useState("");
+  const [buyerName, setBuyerName] = useState("");
+  const [paymentStatus, setPaymentStatus] = useState<OilCakePaymentStatus | "">("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -44,7 +46,7 @@ export default function OilCakeSaleForm({
   const validRate = Number.isFinite(parsedRate) && parsedRate >= 0;
   const parsedTotal = totalPrice.trim() === "" ? NaN : Number(totalPrice);
   const validTotal = Number.isFinite(parsedTotal) && parsedTotal >= 0;
-  const canPost = saleDate !== "" && validWeight && validRate && validTotal && cakeGrams <= cakeAvailable;
+  const canPost = saleDate !== "" && buyerName.trim() !== "" && paymentStatus !== "" && validWeight && validRate && validTotal && cakeGrams <= cakeAvailable;
 
   function recomputeTotal(nextKg: string, nextRate: string, manualOverride = totalEditedManually) {
     if (manualOverride) return;
@@ -59,7 +61,7 @@ export default function OilCakeSaleForm({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canPost || refreshing || busy) return;
+    if (!canPost || !paymentStatus || refreshing || busy) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -71,7 +73,8 @@ export default function OilCakeSaleForm({
         cakeGrams,
         pricePerKg: Math.round(parsedRate * 100) / 100,
         totalPrice: Math.round(parsedTotal * 100) / 100,
-        ...(notes.trim() ? { notes: notes.trim() } : {}),
+        buyerName: buyerName.trim(),
+        paymentStatus,
       });
       operationId.current = null;
       setNotice(replayed ? "Oil cake sale was already recorded." : "Oil cake sale recorded.");
@@ -79,7 +82,8 @@ export default function OilCakeSaleForm({
       setPricePerKg("");
       setTotalPrice("");
       setTotalEditedManually(false);
-      setNotes("");
+      setBuyerName("");
+      setPaymentStatus("");
       onPosted();
     } catch (err) {
       setError(stockError(err, "Unable to record oil cake sale. Retry with the same values to check the submission."));
@@ -205,17 +209,27 @@ export default function OilCakeSaleForm({
             </label>
           </div>
 
-          <div className="max-w-lg">
+          <div className="grid gap-4 sm:grid-cols-2">
             <label className="block space-y-1.5 text-sm font-medium text-slate-700">
-              <span>Buyer / Notes (optional)</span>
+              <span>Buyer Name</span>
               <input
+                required
                 type="text"
                 maxLength={500}
-                placeholder="e.g. Sold to local dairy farm"
-                value={notes}
-                onChange={event => setNotes(event.target.value)}
+                placeholder="Enter buyer name"
+                value={buyerName}
+                onChange={event => setBuyerName(event.target.value)}
                 className={fieldClass}
               />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+              <span>Payment Status</span>
+              <select required className={fieldClass} value={paymentStatus}
+                onChange={event => setPaymentStatus(event.target.value as OilCakePaymentStatus | "")}>
+                <option value="" disabled>Select payment status</option>
+                <option value="Paid">Paid</option>
+                <option value="Non Paid">Non Paid</option>
+              </select>
             </label>
           </div>
 

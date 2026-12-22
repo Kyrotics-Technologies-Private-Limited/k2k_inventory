@@ -33,6 +33,7 @@ function isGheeLine(item) {
 
 function automaticReceiptMaterial(item) {
   if (isGheeLine(item)) return 'ghee';
+  // Black, yellow and historical untyped mustard seed receipts share one physical stock balance.
   if (item?.unit === 'kg' && /\bmustard[\s-]+seeds?\s*$/i.test(item.product ?? '')) return 'mustardSeed';
   return null;
 }
@@ -102,12 +103,15 @@ function production(input) {
   const seedGrams = quantity(input.seedGrams, 'Seed grams');
   const oilGrams = quantity(input.oilGrams, 'Oil grams', 0);
   const cakeGrams = quantity(input.cakeGrams, 'Oil cake grams', 0);
-  const date = new Date(input.producedAt);
-  if (typeof input.producedAt !== 'string' ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(input.producedAt) ||
-      !Number.isFinite(date.getTime())) {
-    throw new StockError('Provide an ISO production date and time with a time zone.');
+  let productionDate = input.productionDate ?? input.producedAt;
+  // Older clients can still submit a timestamp during rollout. Keep only its IST calendar date.
+  if (input.productionDate == null && typeof productionDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(productionDate)) {
+    const legacyDate = new Date(productionDate);
+    if (!Number.isFinite(legacyDate.getTime())) throw new StockError('Invalid production date.');
+    productionDate = new Date(legacyDate.getTime() + 330 * 60_000).toISOString().slice(0, 10);
   }
+  const { start } = parseIstDay(productionDate, 'Production date');
   const converted = conversion(oilGrams, input.conversion ?? standardConversion('mustardOilBulk'), oilGrams === 0 ? 0 : 1);
   if (oilGrams === 0 && converted.millilitres !== 0) {
     throw new StockError('Zero oil yield must convert to zero mL.');
@@ -115,7 +119,9 @@ function production(input) {
   return {
     ...(input.lotId ? { source: { lotId: input.lotId } } : {}),
     details: {
-      producedAt: admin.firestore.Timestamp.fromDate(date),
+      productionDate,
+      // Midnight is a date-only query key; it is not an actual production time.
+      producedAt: admin.firestore.Timestamp.fromDate(start),
       seedGrams,
       oilGrams,
       cakeGrams,
@@ -166,16 +172,20 @@ function oilCakeSale(input) {
   const totalPrice = input.totalPrice !== undefined && input.totalPrice !== null && input.totalPrice !== ''
     ? moneyAmount(input.totalPrice, 'Total price')
     : computedTotal;
-  const notes = typeof input.notes === 'string' && input.notes.trim()
-    ? reason(input.notes)
-    : undefined;
+  if (typeof input.buyerName !== 'string' || !input.buyerName.trim() || input.buyerName.length > 500) {
+    throw new StockError('Enter a buyer name of up to 500 characters.');
+  }
+  if (!['Paid', 'Non Paid'].includes(input.paymentStatus)) {
+    throw new StockError('Select Paid or Non Paid for the payment status.');
+  }
   return {
     details: {
       saleDate: input.saleDate,
       cakeGrams,
       pricePerKg,
       totalPrice,
-      ...(notes ? { notes } : {}),
+      buyerName: input.buyerName.trim(),
+      paymentStatus: input.paymentStatus,
     },
     deltas: { mustardOilCake: -cakeGrams },
   };
@@ -225,8 +235,12 @@ async function movement(transaction, input, collection, newProcurement) {
       const original = await transaction.get(collection.doc(input.movementId));
       if (!original.exists) throw new StockError('Movement not found.', 404);
       const data = original.data();
-      if (['reversal', 'sale', 'saleReversal', 'opening', 'reserve', 'reserveRelease'].includes(data.type)) {
+      if (data.source?.procurementCorrection || ['reversal', 'sale', 'saleReversal', 'opening', 'reserve', 'reserveRelease'].includes(data.type)) {
         throw new StockError('Use the order workflow for sales and a stock adjustment for opening-count corrections.');
+      }
+      if (data.type === 'receipt' && data.source?.procurementId) {
+        const procurement = await transaction.get(db.collection('procurements').doc(data.source.procurementId));
+        if (procurement.data()?.receiptStockDeltas) throw new StockError('Correct this receipt from the procurement edit form.', 409);
       }
       const metadata = Object.fromEntries(
         data.changes
@@ -295,6 +309,48 @@ async function postMovement(input, actorId, transaction, newProcurement) {
     return { id: movementRef.id, replayed: false, changes };
   };
   return transaction ? post(transaction) : db.runTransaction(post);
+}
+
+// Keep original receipt movements immutable; post only the net correction in the same transaction.
+async function correctProcurementReceipt(transaction, procurementId, previous, next, actorId, revision) {
+  const oldItem = previous.items?.[0] || previous;
+  const newItem = next.items[0];
+  const oldMaterial = automaticReceiptMaterial(oldItem);
+  const newMaterial = automaticReceiptMaterial(newItem);
+  if (oldItem.product === newItem.product && oldItem.unit === newItem.unit && oldItem.quantity === newItem.quantity) return {};
+  // Changing the seed variety label alone must not post another receipt or adjustment.
+  if (oldMaterial === 'mustardSeed' && newMaterial === oldMaterial && oldItem.quantity === newItem.quantity) return {};
+
+  const collection = db.collection('stockMovements');
+  const originalRef = collection.doc(hash(['receipt', procurementId, 0]));
+  const original = await transaction.get(originalRef);
+  if (!original.exists) {
+    if (oldMaterial) throw new StockError('Original stock receipt is missing. Reconcile warehouse stock before changing this quantity or material.', 409);
+    if (newMaterial) await postMovement({ type: 'receipt', material: newMaterial, procurementId }, actorId, transaction, next);
+    return {};
+  }
+  const reversed = await transaction.get(collection.doc(hash(['reversal', originalRef.id])));
+  if (reversed.exists) throw new StockError('This stock receipt was reversed. Reconcile it before editing the quantity or material.', 409);
+  const originalData = original.data();
+  if (!oldMaterial && !previous.receiptStockDeltas) throw new StockError('This receipt has a manual stock posting. Reconcile it before changing the item or quantity.', 409);
+  if (!previous.receiptStockDeltas && originalData.details?.conversion &&
+      (originalData.details.conversion.method !== 'factor' || originalData.details.conversion.millilitresPerKg !== standardConversion('gheeBulk').millilitresPerKg)) {
+    throw new StockError('This receipt used a custom conversion. Reconcile stock before changing quantity or material.', 409);
+  }
+  const before = previous.receiptStockDeltas || Object.fromEntries(originalData.changes.map(change => [change.item, change.delta]));
+  const after = newMaterial ? (await receipt(transaction, { procurementId, line: 0, material: newMaterial }, next)).deltas : {};
+  const deltas = Object.fromEntries([...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .map(item => [item, (after[item] || 0) - (before[item] || 0)]));
+  const changes = await prepareChanges(transaction, deltas);
+  if (changes.length) {
+    const timestamp = FieldValue.serverTimestamp();
+    writeChanges(transaction, changes, timestamp);
+    transaction.create(collection.doc(hash(['procurementCorrection', procurementId, revision])), {
+      type: 'adjustment', source: { procurementId, procurementCorrection: true },
+      details: { reason: 'Procurement receipt correction', before, after }, changes, actorId, postedAt: timestamp,
+    });
+  }
+  return { receiptStockDeltas: after };
 }
 
 async function prepareChanges(transaction, deltas, metadata = {}) {
@@ -514,6 +570,7 @@ module.exports = {
   getMovements,
   getOilCakeSales,
   postMovement,
+  correctProcurementReceipt,
   prepareChanges,
   writeChanges,
 };

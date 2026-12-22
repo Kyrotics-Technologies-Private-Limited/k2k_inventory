@@ -18,13 +18,13 @@ All endpoints use existing admin authentication. The warehouse balances and move
 | Endpoint | Contract |
 |---|---|
 | `GET /api/admin/stock/balances` | Returns all eight warehouse balances, including zero quantities before the first posting. |
-| `GET /api/admin/stock/movements` | Returns newest postings first. With `productionDate=YYYY-MM-DD`, returns lots by actual production time for that IST day. Pass `nextCursor` as `after` with the same filter to load the next page. |
+| `GET /api/admin/stock/movements` | Returns newest postings first. With `productionDate=YYYY-MM-DD`, returns lots recorded for that IST calendar day. Pass `nextCursor` as `after` with the same filter to load the next page. |
 | `POST /api/admin/stock/movements` | Creates a posting and returns its stock changes. Identical retries return the original changes. A conflicting posting or insufficient balance returns HTTP 409. |
 
 | Posting type | Required fields besides `type` |
 |---|---|
 | `receipt` | `procurementId`, `material` (`ghee` or `mustardSeed`), optional zero-based `line` (defaults to 0), and `conversion` for ghee. The kg quantity comes from the procurement line. |
-| `production` | `lotId`, `producedAt` (ISO timestamp with offset), `seedGrams`, `oilGrams`, `cakeGrams`, and `conversion`. |
+| `production` | `lotId` or `operationId`, `productionDate` (YYYY-MM-DD), `seedGrams`, `oilGrams`, `cakeGrams`, and `conversion`. |
 | `packing` | `operationId` and `counts` keyed by `ghee100`, `ghee250`, `ghee500`, or `mustardOil1L`. Post ghee and oil packing runs separately. |
 | `adjustment` | `operationId`, balance `item`, signed integer `delta` in the item's unit, and `reason`. |
 | `reversal` | Original `movementId` and `reason`. |
@@ -78,14 +78,14 @@ flowchart LR
 | Action | Admin input or source | Stock change |
 |---|---|---|
 | Receive mustard seed | Vendor receipt and received kg | Add kg to seed stock |
-| Record production lot | Lot ID, production date and time, seed used in kg, actual oil yield in kg, actual oil cake yield in kg, and converted oil litres | Deduct seed, add unpackaged oil in litres, and add oil cake in kg in one transaction |
+| Record production lot | Lot ID, production date, seed used in kg, actual oil yield in kg, actual oil cake yield in kg, and converted oil litres | Deduct seed, add unpackaged oil in litres, and add oil cake in kg in one transaction |
 | Pack oil | Count of filled 1 L bottles | Deduct 1 L per bottle and add the same count to shared filled stock |
 | Sell oil | Existing order line with variant and quantity | Deduct order quantity × bottles per variant unit |
 
 The tab shows seed kg, unpackaged oil litres, filled 1 L bottles, and oil cake kg. Oil cake has a balance and movement history. The 1 L, 2 L, and 3 L catalog variants represent bundles of the same filled bottle. An order for two 3 L variants uses six bottles.
 
-- Give each production lot a unique ID and store it as a production entry in `stockMovements`. Let the admin enter the actual production date and time. Store it as a Firestore timestamp and display it in the warehouse's local time. Record a separate server timestamp and the admin identity for when the entry was posted.
-- Show production lots in the Mustard Oil history with the lot ID, production date and time, seed consumed in kg, and both actual yields. Allow filtering by production date so the admin can look up past batches.
+- Give each production lot a unique ID and store it as a production entry in `stockMovements`. Let the admin enter the production date only (IST calendar day). Store `details.productionDate` as YYYY-MM-DD and normalize the existing `details.producedAt` query key to IST midnight for compatibility with historical date filters. Record a separate server timestamp and the admin identity for when the entry was posted.
+- Show production lots in the Mustard Oil history with the lot ID, production date, seed consumed in kg, and both actual yields. Allow filtering by production date so the admin can look up past batches.
 
 **Completion check.** A test lot deducts the recorded seed quantity and saves both actual yields in one transaction. A lot entered later still appears under its actual production date and shows when it was posted. Packing reduces bulk oil and adds to the shared bottle count while the cake balance reflects production.
 

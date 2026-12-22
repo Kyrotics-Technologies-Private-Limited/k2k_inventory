@@ -118,6 +118,9 @@ const currencyFormat = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2
 const dateFormat = new Intl.DateTimeFormat("en-IN", {
   dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata",
 });
+const productionDateFormat = new Intl.DateTimeFormat("en-IN", {
+  dateStyle: "medium", timeZone: "Asia/Kolkata",
+});
 const istCalendarFormat = new Intl.DateTimeFormat("en-IN", {
   timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
 });
@@ -159,6 +162,21 @@ function parseTimestamp(timestamp: StockMovement["postedAt"]) {
 function formatDate(timestamp: StockMovement["postedAt"]) {
   const date = parseTimestamp(timestamp);
   return Number.isNaN(date.getTime()) ? "Unavailable" : dateFormat.format(date);
+}
+
+function formatDateOnly(timestamp: StockMovement["postedAt"]) {
+  const date = parseTimestamp(timestamp);
+  return Number.isNaN(date.getTime()) ? "Unavailable" : productionDateFormat.format(date);
+}
+
+function productionDay(movement: StockMovement) {
+  if (movement.details.productionDate) return movement.details.productionDate;
+  const date = parseTimestamp(movement.details.producedAt ?? movement.postedAt);
+  return Number.isNaN(date.getTime()) ? "" : istTodayString(date);
+}
+
+function formatProductionDay(movement: StockMovement) {
+  return formatDateOnly(`${productionDay(movement)}T00:00:00+05:30`);
 }
 
 function timestampMs(timestamp?: StockMovement["postedAt"]) {
@@ -298,8 +316,8 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
   return (
     <tr className="align-top transition-colors hover:bg-slate-50/80">
       <td className="whitespace-nowrap px-5 py-3.5 text-slate-600">
-        {formatDate(movement.postedAt)}
-        {details.producedAt && <span className="block text-xs text-slate-500">Produced {formatDate(details.producedAt)}</span>}
+        {movement.type === "production" ? formatDateOnly(movement.postedAt) : formatDate(movement.postedAt)}
+        {(details.productionDate || details.producedAt) && <span className="block text-xs text-slate-500">Produced {formatProductionDay(movement)}</span>}
       </td>
       <td className="px-5 py-3.5">
         <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badgeStyle}`}>
@@ -325,7 +343,8 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
                   ₹{currencyFormat.format(details.pricePerKg)}/kg · Total ₹{currencyFormat.format(details.totalPrice)}
                 </span>
               )}
-              {details.notes && <span className="block text-xs text-slate-600">{details.notes}</span>}
+              {(details.buyerName || details.notes) && <span className="block text-xs text-slate-600">{details.buyerName ? `Buyer: ${details.buyerName}` : details.notes}</span>}
+              <span className="block text-xs text-slate-600">Payment: {details.paymentStatus || "Not recorded"}</span>
             </>
           )}
           {details.reason && <span className="block text-xs text-slate-600">{details.reason}</span>}
@@ -459,9 +478,9 @@ export default function StockManagement() {
     .filter(movement => movement.type === "production" && movement.details.seedGrams !== undefined)
     .reduce<StockMovement | null>((latest, movement) => {
       if (!latest) return movement;
-      const movementTime = timestampMs(movement.details.producedAt) || timestampMs(movement.postedAt);
-      const latestTime = timestampMs(latest.details.producedAt) || timestampMs(latest.postedAt);
-      return movementTime > latestTime ? movement : latest;
+      const movementDay = productionDay(movement);
+      const latestDay = productionDay(latest);
+      return movementDay > latestDay || (movementDay === latestDay && timestampMs(movement.postedAt) > timestampMs(latest.postedAt)) ? movement : latest;
     }, null);
   const latestLotOilMillilitres = latestProductionLot
     ? (latestProductionLot.details.conversion?.millilitres
@@ -813,9 +832,9 @@ export default function StockManagement() {
                   <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
                     Latest Lot
                   </span>
-                  {latestProductionLot?.details.producedAt && (
+                  {latestProductionLot && (latestProductionLot.details.productionDate || latestProductionLot.details.producedAt) && (
                     <span className="text-xs font-medium text-slate-500">
-                      Produced {formatDate(latestProductionLot.details.producedAt)}
+                      Produced {formatProductionDay(latestProductionLot)}
                     </span>
                   )}
                 </div>

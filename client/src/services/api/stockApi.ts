@@ -6,6 +6,7 @@ export type StockItem =
   | "mustardSeed" | "mustardOilBulk" | "mustardOil1L" | "mustardOilCake";
 export type BottleItem = Extract<StockItem, "ghee100" | "ghee250" | "ghee500" | "mustardOil1L">;
 export type StockUnit = "g" | "mL" | "bottles" | "units";
+export type OilCakePaymentStatus = "Paid" | "Non Paid";
 
 export interface StockBalance {
   item: StockItem;
@@ -31,6 +32,7 @@ export interface StockMovement {
   postedAt: StockTimestamp;
   source: { procurementId?: string; lotId?: string; movementId?: string; orderId?: string } | null;
   details: {
+    productionDate?: string;
     producedAt?: StockTimestamp;
     seedGrams?: number;
     oilGrams?: number;
@@ -38,6 +40,8 @@ export interface StockMovement {
     saleDate?: string;
     pricePerKg?: number;
     totalPrice?: number;
+    buyerName?: string;
+    paymentStatus?: OilCakePaymentStatus;
     notes?: string;
     receivedKg?: number;
     conversion?: StockConversion & { millilitres: number };
@@ -117,7 +121,7 @@ export async function postStockPacking(operationId: string, counts: Partial<Reco
 export async function postOilProduction(lot: {
   operationId?: string;
   lotId?: string;
-  producedAt: string;
+  productionDate: string;
   seedGrams: number;
   oilGrams: number;
   cakeGrams: number;
@@ -135,7 +139,8 @@ export async function postOilCakeSale(sale: {
   cakeGrams: number;
   pricePerKg: number;
   totalPrice: number;
-  notes?: string;
+  buyerName: string;
+  paymentStatus: OilCakePaymentStatus;
 }) {
   const { data } = await api.post<{ replayed: boolean }>(`${endpoint}/movements`, {
     type: "oilCakeSale",

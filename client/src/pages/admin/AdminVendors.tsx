@@ -1677,8 +1677,8 @@ export function ProcurementDirectory() {
                         )}
                       </td>
                       <td className="px-3 py-3.5 whitespace-nowrap">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={procurementPath(entry.id)}>
+                        <div className="flex w-max flex-nowrap items-center gap-1.5">
+                          <Link className={`${secondary} shrink-0 !px-3 !py-1.5 !text-xs`} to={procurementPath(entry.id)}>
                             <Eye className="h-3.5 w-3.5 text-blue-600" />
                             View
                           </Link>
@@ -1686,7 +1686,7 @@ export function ProcurementDirectory() {
                             <button
                               type="button"
                               onClick={() => setPaymentTarget(entry)}
-                              className={`${primary} !px-2.5 !py-1.5 !text-xs`}
+                              className={`${primary} shrink-0 !px-2.5 !py-1.5 !text-xs`}
                             >
                               <CreditCard className="h-3.5 w-3.5" />
                               Record Payment
@@ -1800,6 +1800,11 @@ export function ProcurementDetails() {
       icon={<ClipboardList className="h-4 w-4" />}
       actions={entry && (
         <>
+          {hasCost && (entry.items?.length ?? 0) <= 1 && (
+            <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={`${procurementPath(entry.id)}/edit`}>
+              <Pencil className="h-3.5 w-3.5 text-blue-600" /> Edit Procurement
+            </Link>
+          )}
           {entry.paymentStatus && (
             <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${paymentBadgeClasses(entry.paymentStatus)}`}>
               {entry.paymentStatus}
@@ -2058,17 +2063,37 @@ export function VendorReceiptEditor() {
   );
 }
 
-export const ProcurementEditor = VendorReceiptEditor;
+export function ProcurementEditor() {
+  const { procurementId } = useParams();
+  const path = procurementId ? procurementPath(procurementId) : undefined;
+  const result = useVendorData<VendorReceipt>(path);
+  const vendors = useVendorData<VendorSummary[]>(path ? vendorApiPath : undefined);
+  if (!path) return <VendorReceiptEditor />;
+  const entry = result?.data;
+  return (
+    <Page back={path} backLabel="Procurement details" title="Edit Procurement"
+      subtitle="Update the existing procurement entry" icon={<Pencil className="h-5 w-5" />}>
+      {entry && vendors?.data ? (
+        entry.totalCost == null || (entry.items?.length ?? 0) > 1 ? (
+          <Message loading="" error="This legacy or multi-item receipt cannot be edited using the single-item procurement form." />
+        ) : (
+          <ReceiptForm key={entry.id} entry={entry} vendors={vendors.data} returnTo={path} />
+        )
+      ) : <Message loading="Loading procurement details and vendors." error={result?.error || vendors?.error} />}
+    </Page>
+  );
+}
 
-function RadioCards<T extends string>({ legend, name, options, value, onChange }: {
+function RadioCards<T extends string>({ legend, name, options, value, onChange, disabled }: {
   legend: string;
   name: string;
   options: readonly T[];
   value: T;
   onChange: (next: T) => void;
+  disabled?: boolean;
 }) {
   return (
-    <fieldset className="space-y-2 sm:col-span-2">
+    <fieldset disabled={disabled} className="space-y-2 sm:col-span-2">
       <legend className="text-sm font-medium text-slate-700">{legend}</legend>
       <div className="grid gap-3 sm:grid-cols-3">
         {options.map(option => {
@@ -2099,7 +2124,11 @@ function RadioCards<T extends string>({ legend, name, options, value, onChange }
   );
 }
 
-const mustardSeedOption = "raw:mustard-seed";
+const legacyMustardSeedOption = "raw:mustard-seed";
+const mustardSeedOptions = [
+  { id: "raw:black-mustard-seed", name: "Black Mustard Seed" },
+  { id: "raw:yellow-mustard-seed", name: "Yellow Mustard Seed" },
+] as const;
 const invoiceLimitBytes = 512 * 1024;
 const invoiceMimeTypes = new Set(["application/pdf", "image/png", "image/jpeg"]);
 
@@ -2530,31 +2559,39 @@ function RecordPaymentForm({ entry, onClose, onSaved }: {
   );
 }
 
-function ReceiptForm({ vendor, vendors, returnTo }: {
+function ReceiptForm({ vendor, vendors, returnTo, entry }: {
   vendor?: Vendor;
   vendors?: VendorSummary[];
   returnTo: string;
+  entry?: VendorReceipt;
 }) {
   const navigate = useNavigate();
   const requestId = useRef("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [procurementDate, setProcurementDate] = useState(localTodayDate);
-  const [selectedVendorId, setSelectedVendorId] = useState(vendor?.id ?? "");
+  const originalItem = entry?.items?.[0];
+  const originalProduct = entry?.product || originalItem?.product || "";
+  const originalSeedOption = mustardSeedOptions.find(option => originalProduct.trim().toLowerCase().replace(/s$/, "") === option.name.toLowerCase());
+  const originalProductId = originalSeedOption?.id || (/\bmustard[\s-]+seeds?\s*$/i.test(originalProduct) ? legacyMustardSeedOption : entry?.productId || originalItem?.productId || (entry ? "existing:product" : ""));
+  const hasInstallments = Boolean(entry?.payments?.some(payment => !payment.isInitial && payment.id !== "initial"));
+  const [procurementDate, setProcurementDate] = useState(entry?.receivedDate || localTodayDate());
+  const [selectedVendorId, setSelectedVendorId] = useState(entry?.vendorId ?? vendor?.id ?? "");
   const [products, setProducts] = useState<Product[]>([]);
   const [productsLoading, setProductsLoading] = useState(true);
   const [productsError, setProductsError] = useState("");
-  const [selectedProductId, setSelectedProductId] = useState("");
-  const [quantity, setQuantity] = useState("");
-  const [unit, setUnit] = useState<string>("kg");
-  const [ratePerUnit, setRatePerUnit] = useState("");
-  const [transportationCost, setTransportationCost] = useState("0");
-  const [gstMode, setGstMode] = useState<GstMode>("GST Not Applicable");
-  const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>("Pending");
-  const [paymentMode, setPaymentMode] = useState<PaymentMode | "">("");
-  const [transactionId, setTransactionId] = useState("");
+  const [selectedProductId, setSelectedProductId] = useState(originalProductId);
+  const [quantity, setQuantity] = useState(String(entry?.quantity ?? originalItem?.quantity ?? ""));
+  const [unit, setUnit] = useState<string>(entry?.unit || originalItem?.unit || "kg");
+  const [ratePerUnit, setRatePerUnit] = useState(String(entry?.ratePerUnit ?? originalItem?.ratePerUnit ?? ""));
+  const [transportationCost, setTransportationCost] = useState(String(entry?.transportationCost ?? 0));
+  const [gstMode, setGstMode] = useState<GstMode>(entry?.gstMode ?? "GST Not Applicable");
+  const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>(entry?.paymentStatus ?? "Pending");
+  const [paymentMode, setPaymentMode] = useState<PaymentMode | "">(entry?.paymentMode ?? "");
+  const [transactionId, setTransactionId] = useState(entry?.transactionId ?? "");
+  const [reference, setReference] = useState(entry?.reference ?? "");
+  const [notes, setNotes] = useState(entry?.notes ?? "");
   const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
-  const [paidAmount, setPaidAmount] = useState("");
+  const [paidAmount, setPaidAmount] = useState(String(entry?.paidAmount ?? ""));
 
   useEffect(() => {
     let active = true;
@@ -2574,7 +2611,7 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
     return () => { active = false; };
   }, []);
 
-  const activeVendors = vendors?.filter(v => !v.disabled) ?? [];
+  const activeVendors = vendors?.filter(v => !v.disabled || v.id === entry?.vendorId) ?? [];
   const vendorOptions: { id: string; label: string }[] = activeVendors.length
     ? activeVendors.map(v => ({ id: v.id, label: `${v.name} – ${categoryLabel(v.category)}` }))
     : vendor && !vendor.disabled
@@ -2599,14 +2636,16 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
   }
   const { cgst: cgstAmount, sgst: sgstAmount } = splitGST(gstAmount, true);
   const totalCost = Math.round((purchaseAmount + Math.max(0, transportNum)) * 100) / 100;
-  const paidNum = paymentStatus === "Paid"
+  const paidNum = hasInstallments ? computePaymentSummary(entry).paidAmount : paymentStatus === "Paid"
     ? totalCost
     : paymentStatus === "Partial"
       ? Math.round(Math.max(0, Number(paidAmount) || 0) * 100) / 100
       : 0;
   const balanceDue = Math.round(Math.max(0, totalCost - paidNum) * 100) / 100;
+  const effectivePaymentStatus = hasInstallments ? (balanceDue === 0 ? "Paid" : paidNum > 0 ? "Partial" : "Pending") : paymentStatus;
   const fieldControl = `${input} h-11`;
-  const isMustardSeed = selectedProductId === mustardSeedOption;
+  const selectedSeed = mustardSeedOptions.find(option => option.id === selectedProductId);
+  const isMustardSeed = Boolean(selectedSeed) || (selectedProductId === legacyMustardSeedOption && originalProductId === legacyMustardSeedOption);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -2616,7 +2655,8 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
       return;
     }
     const chosenProduct = products.find(item => item.id === selectedProductId);
-    if (!isMustardSeed && !chosenProduct) {
+    const keepOriginal = Boolean(entry && selectedProductId === originalProductId);
+    if (!isMustardSeed && !chosenProduct && !keepOriginal) {
       setError("Select a procurement item.");
       return;
     }
@@ -2625,11 +2665,11 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
     try {
       const attachment = await readVendorAttachment(invoiceFile);
       requestId.current ||= crypto.randomUUID();
-      await api.post(procurementApiPath, {
+      const payload = {
         vendorId: selectedVendorId,
         receivedDate: procurementDate,
-        product: isMustardSeed ? "Mustard Seed" : chosenProduct?.name,
-        productId: chosenProduct?.id,
+        product: keepOriginal ? originalProduct : selectedSeed?.name || chosenProduct?.name,
+        productId: keepOriginal ? (entry?.productId || originalItem?.productId || "") : chosenProduct?.id,
         quantity: Number(quantity),
         unit: isMustardSeed ? "kg" : unit,
         ratePerUnit: Number(ratePerUnit),
@@ -2639,11 +2679,16 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
         paymentMode,
         paidAmount: paymentStatus === "Partial" ? Number(paidAmount) : undefined,
         transactionId: paymentMode === "Online" ? transactionId.trim() : "",
+        reference,
+        notes,
         attachment,
         requestId: requestId.current,
-      });
-      toast.success("Procurement saved.");
-      navigate(procurementApiPath, { replace: true });
+        revision: entry?.revision ?? 0,
+      };
+      if (entry) await api.put(procurementPath(entry.id), payload);
+      else await api.post(procurementApiPath, payload);
+      toast.success(entry ? "Procurement updated." : "Procurement saved.");
+      navigate(entry ? returnTo : procurementApiPath, { replace: true });
     } catch (err) {
       setError(vendorError(err, "Could not save the procurement entry."));
     } finally {
@@ -2697,11 +2742,16 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
               <option value="" disabled>
                 Select an item
               </option>
-              <option value={mustardSeedOption}>Mustard Seed</option>
+              {mustardSeedOptions.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+              {entry && originalProductId === legacyMustardSeedOption && <option value={legacyMustardSeedOption}>{originalProduct} (existing item)</option>}
+              {entry && originalProductId !== legacyMustardSeedOption && !originalSeedOption && !products.some(product => product.id === originalProductId) && (
+                <option value={originalProductId}>{originalProduct} (existing item)</option>
+              )}
               {products.map(product => (
                 <option key={product.id} value={product.id}>{product.name}</option>
               ))}
             </select>
+            {isMustardSeed && <p className="mt-1 text-xs text-slate-500">Both mustard seed types are added to the same Mustard Seed stock.</p>}
             {productsLoading && <p className="mt-1 text-xs text-slate-500">Loading catalog products…</p>}
             {productsError && <p className="mt-1 text-xs text-rose-600">{productsError}</p>}
           </Field>
@@ -2778,12 +2828,14 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
             legend="Payment Status"
             name="paymentStatus"
             options={paymentStatuses}
-            value={paymentStatus}
+            value={effectivePaymentStatus}
             onChange={setPaymentStatus}
+            disabled={hasInstallments}
           />
+          {hasInstallments && <p className="text-xs text-slate-500 sm:col-span-2">Recorded installments are preserved. Payment status is recalculated from total cost and recorded payments.</p>}
 
           <Field label="Payment Mode">
-            <select className={fieldControl} name="paymentMode" value={paymentMode}
+            <select className={fieldControl} name="paymentMode" value={paymentMode} disabled={hasInstallments}
               onChange={event => setPaymentMode(event.target.value as PaymentMode | "")}>
               <option value="">Select payment mode</option>
               <option value="Online">Online</option>
@@ -2796,15 +2848,19 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
                 className={fieldControl}
                 name="transactionId"
                 value={transactionId}
+                readOnly={hasInstallments}
                 onChange={event => setTransactionId(event.target.value)}
                 maxLength={160}
                 placeholder="Enter transaction ID or UTR"
               />
             </Field>
           )}
+          {entry?.attachmentName && <div className="sm:col-span-2 text-sm text-slate-600">Current invoice: <Attachment name={entry.attachmentName} path={`${procurementPath(entry.id)}/attachment`} />. Upload a replacement below if needed.</div>}
           <InvoiceDropzone file={invoiceFile} onChange={setInvoiceFile} disabled={busy} />
+          <Field label="Reference" span><input className={fieldControl} value={reference} onChange={event => setReference(event.target.value)} maxLength={160} /></Field>
+          <Field label="Notes" span><textarea className={input} value={notes} onChange={event => setNotes(event.target.value)} maxLength={1000} rows={3} /></Field>
 
-          {paymentStatus === "Partial" && (
+          {!hasInstallments && paymentStatus === "Partial" && (
             <Field label="Paid Amount (₹) *" span>
               <input
                 className={fieldControl}
@@ -2870,7 +2926,7 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
                 <span className="text-sm font-semibold text-slate-800">Total Procurement Cost</span>
                 <span className="text-lg font-bold tabular-nums text-slate-900">{formatInr(totalCost)}</span>
               </div>
-              {paymentStatus === "Partial" && (
+              {(effectivePaymentStatus === "Partial" || hasInstallments) && (
                 <div className="mt-2.5 space-y-1 border-t border-slate-200/70 pt-2 text-xs">
                   <div className="flex items-center justify-between text-slate-600">
                     <span>Paid Amount</span>
@@ -2887,12 +2943,13 @@ function ReceiptForm({ vendor, vendors, returnTo }: {
             {error && <Message error={error} loading="" />}
 
             <div className="space-y-2.5 pt-1">
+              {hasInstallments && totalCost < paidNum && <Message error="Total cost cannot be less than recorded payments." loading="" />}
               <button
                 className={`${primary} h-11 w-full`}
-                disabled={busy || productsLoading || products.length === 0}
+                disabled={busy || (!entry && productsLoading) || (hasInstallments && totalCost < paidNum)}
                 type="submit"
               >
-                {busy ? "Saving…" : "Save Procurement"}
+                {busy ? "Saving…" : entry ? "Save Changes" : "Save Procurement"}
               </button>
               <Link className={`${secondary} h-11 w-full`} to={vendor ? vendorPath(selectedVendorId) : returnTo}>
                 Cancel
