@@ -41,6 +41,7 @@ export interface StockMovement {
     pricePerKg?: number;
     totalPrice?: number;
     buyerName?: string;
+    buyerPhone?: string;
     paymentStatus?: OilCakePaymentStatus;
     notes?: string;
     receivedKg?: number;
@@ -140,6 +141,7 @@ export async function postOilCakeSale(sale: {
   pricePerKg: number;
   totalPrice: number;
   buyerName: string;
+  buyerPhone?: string;
   paymentStatus: OilCakePaymentStatus;
 }) {
   const { data } = await api.post<{ replayed: boolean }>(`${endpoint}/movements`, {

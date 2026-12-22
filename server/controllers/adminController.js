@@ -185,6 +185,18 @@ exports.getComboStockHistory = async (req, res) => {
 };
 
 // Fetch all users from Firestore 'users' collection
+function storedPhoneFallback(data) {
+  const raw = data?.phone ?? data?.phoneNumber;
+  if (raw === undefined || raw === null) return null;
+  const normalized = indianPhone(raw);
+  if (normalized) return normalized;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\+?[0-9\s()-]{7,20}$/.test(trimmed)) return trimmed;
+  }
+  return null;
+}
+
 exports.getAllUsers = async (req, res) => {
   try {
     const view = req.query?.view;
@@ -212,11 +224,13 @@ exports.getAllUsers = async (req, res) => {
       } else {
         joinDate = null;
       }
+      const identity = account(data, phones.get(doc.id));
       return {
         ...data,
         id: doc.id,
         uid: doc.id,
-        ...account(data, phones.get(doc.id)),
+        ...identity,
+        contactPhone: identity.phone || storedPhoneFallback(data),
         membershipEndISO: toISO(data.membershipEnd),
         joinDate, // always a string or null
       };

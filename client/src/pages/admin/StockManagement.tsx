@@ -12,6 +12,7 @@ import {
   PackageCheck,
   RefreshCw,
   Scale,
+  ShoppingBag,
   Sprout,
   X,
 } from "lucide-react";
@@ -343,7 +344,13 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
                   ₹{currencyFormat.format(details.pricePerKg)}/kg · Total ₹{currencyFormat.format(details.totalPrice)}
                 </span>
               )}
-              {(details.buyerName || details.notes) && <span className="block text-xs text-slate-600">{details.buyerName ? `Buyer: ${details.buyerName}` : details.notes}</span>}
+              {(details.buyerName || details.notes) && (
+                <span className="block text-xs text-slate-600">
+                  {details.buyerName
+                    ? `Buyer: ${details.buyerName}${details.buyerPhone ? ` (${details.buyerPhone})` : ""}`
+                    : details.notes}
+                </span>
+              )}
               <span className="block text-xs text-slate-600">Payment: {details.paymentStatus || "Not recorded"}</span>
             </>
           )}
@@ -367,8 +374,14 @@ function MovementRow({ movement, pipelineItems }: { movement: StockMovement; pip
 
 export default function StockManagement() {
   const [params] = useSearchParams();
-  const selected: "ghee" | "mustard-oil" = params.get("pipeline") === "mustard-oil" ? "mustard-oil" : "ghee";
-  const pipeline = pipelines[selected];
+  const rawPipeline = params.get("pipeline");
+  const selected: "ghee" | "mustard-oil" | "oil-cake" =
+    rawPipeline === "mustard-oil"
+      ? "mustard-oil"
+      : rawPipeline === "oil-cake"
+        ? "oil-cake"
+        : "ghee";
+  const pipeline = selected === "oil-cake" ? null : pipelines[selected];
   const [balances, setBalances] = useState<StockBalance[] | null>(null);
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -402,6 +415,24 @@ export default function StockManagement() {
     setLoadingPage(true);
     setError("");
     setHistoryError("");
+
+    if (selected === "oil-cake") {
+      getStockBalances(controller.signal)
+        .then(nextBalances => {
+          if (controller.signal.aborted) return;
+          setBalances(nextBalances);
+        })
+        .catch(err => {
+          if (!controller.signal.aborted) setError(stockError(err, "Unable to load warehouse stock."));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setLoading(false);
+            setLoadingPage(false);
+          }
+        });
+      return () => controller.abort();
+    }
 
     const movementRequest = getStockMovements(controller.signal, {
       after: currentAfter,
@@ -468,12 +499,14 @@ export default function StockManagement() {
 
   const isOrderMovement = (movement: StockMovement) =>
     movement.type === "sale" || movement.type === "saleReversal";
-  const visibleMovements = movements.filter(
-    movement =>
-      movement.type !== "receipt" &&
-      !isOrderMovement(movement) &&
-      movement.changes.some(change => pipeline.items.includes(change.item as StockItem)),
-  );
+  const visibleMovements = pipeline
+    ? movements.filter(
+        movement =>
+          movement.type !== "receipt" &&
+          !isOrderMovement(movement) &&
+          movement.changes.some(change => pipeline.items.includes(change.item as StockItem)),
+      )
+    : [];
   const latestProductionLot = visibleMovements
     .filter(movement => movement.type === "production" && movement.details.seedGrams !== undefined)
     .reduce<StockMovement | null>((latest, movement) => {
@@ -544,6 +577,18 @@ export default function StockManagement() {
             </Link>
           );
         })}
+        <Link
+          to="?pipeline=oil-cake"
+          aria-current={selected === "oil-cake" ? "page" : undefined}
+          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition-all ${
+            selected === "oil-cake"
+              ? "bg-orange-600 text-white shadow-sm"
+              : "text-slate-600 hover:bg-orange-50 hover:text-orange-800"
+          }`}
+        >
+          <ShoppingBag size={15} />
+          Oil Cake
+        </Link>
       </nav>
 
       {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}</p>}
@@ -661,8 +706,8 @@ export default function StockManagement() {
                 </div>
               </section>
             </div>
-          ) : (
-            <div aria-label={`${pipeline.name} warehouse balances`} className="space-y-4">
+          ) : selected === "mustard-oil" ? (
+            <div aria-label={`${pipeline?.name ?? "Mustard Oil"} warehouse balances`} className="space-y-4">
               <section aria-labelledby="oil-balances-heading" className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -798,7 +843,7 @@ export default function StockManagement() {
                 </p>
               </section>
             </div>
-          )}
+          ) : null}
 
           <div className="flex flex-wrap items-start gap-3">
             <div hidden={selected !== "mustard-oil"} className="has-[form]:w-full">
@@ -811,7 +856,7 @@ export default function StockManagement() {
                 <PackingForm pipeline={option} available={quantities.get(option.bulk) ?? 0} refreshing={loading} onPosted={refreshData} />
               </div>
             ))}
-            <div hidden={selected !== "mustard-oil"} className="has-[form]:w-full">
+            <div hidden={selected !== "oil-cake"} className="has-[form]:w-full">
               <OilCakeSaleForm cakeAvailable={oilCakeQty} refreshing={loading} onPosted={refreshData} />
             </div>
           </div>
@@ -861,10 +906,11 @@ export default function StockManagement() {
             </section>
           )}
 
-          {selected === "mustard-oil" && (
+          {selected === "oil-cake" && (
             <OilCakeSalesList refreshKey={refresh} />
           )}
 
+          {pipeline && (
           <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
             <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-blue-50/50 px-5 py-4">
               <h2 className="flex items-center gap-2.5 font-semibold text-slate-900">
@@ -1040,6 +1086,7 @@ export default function StockManagement() {
               </div>
             </footer>
           </section>
+          )}
         </>
       )}
     </div>

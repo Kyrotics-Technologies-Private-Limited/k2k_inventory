@@ -14,9 +14,10 @@ const TERMINAL_LINK_STATES = new Set(['cancelled', 'canceled', 'expired', 'close
 class AssistedOrderError extends StockError {
   constructor(status, code, message, extras = {}) {
     super(message, status);
-    this.name = 'AssistedOrderError';
-    this.code = code;
     Object.assign(this, extras);
+    this.name = 'AssistedOrderError';
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -746,7 +747,7 @@ function createAssistedOrderService({
           orderId,
           orderNumber: currentOrder?.orderNumber || orderNumber,
           intentId,
-          status: currentOrder?.status || 'Awaiting Payment',
+          orderStatus: currentOrder?.status || 'Awaiting Payment',
           payment_status: currentOrder?.payment_status || 'Pending',
           stockDeductionStatus: currentOrder?.stockDeductionStatus || 'pending',
           recoverable: true,

@@ -175,6 +175,13 @@ function oilCakeSale(input) {
   if (typeof input.buyerName !== 'string' || !input.buyerName.trim() || input.buyerName.length > 500) {
     throw new StockError('Enter a buyer name of up to 500 characters.');
   }
+  let buyerPhone = null;
+  if (input.buyerPhone !== undefined && input.buyerPhone !== null && String(input.buyerPhone).trim() !== '') {
+    if (typeof input.buyerPhone !== 'string' || input.buyerPhone.trim().length > 30) {
+      throw new StockError('Enter a valid buyer phone number of up to 30 characters.');
+    }
+    buyerPhone = input.buyerPhone.trim();
+  }
   if (!['Paid', 'Non Paid'].includes(input.paymentStatus)) {
     throw new StockError('Select Paid or Non Paid for the payment status.');
   }
@@ -185,6 +192,7 @@ function oilCakeSale(input) {
       pricePerKg,
       totalPrice,
       buyerName: input.buyerName.trim(),
+      ...(buyerPhone ? { buyerPhone } : {}),
       paymentStatus: input.paymentStatus,
     },
     deltas: { mustardOilCake: -cakeGrams },

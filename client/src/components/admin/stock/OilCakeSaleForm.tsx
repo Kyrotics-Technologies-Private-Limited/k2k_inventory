@@ -35,6 +35,7 @@ export default function OilCakeSaleForm({
   const [totalPrice, setTotalPrice] = useState("");
   const [totalEditedManually, setTotalEditedManually] = useState(false);
   const [buyerName, setBuyerName] = useState("");
+  const [buyerPhone, setBuyerPhone] = useState("");
   const [paymentStatus, setPaymentStatus] = useState<OilCakePaymentStatus | "">("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -74,6 +75,7 @@ export default function OilCakeSaleForm({
         pricePerKg: Math.round(parsedRate * 100) / 100,
         totalPrice: Math.round(parsedTotal * 100) / 100,
         buyerName: buyerName.trim(),
+        ...(buyerPhone.trim() ? { buyerPhone: buyerPhone.trim() } : {}),
         paymentStatus,
       });
       operationId.current = null;
@@ -83,6 +85,7 @@ export default function OilCakeSaleForm({
       setTotalPrice("");
       setTotalEditedManually(false);
       setBuyerName("");
+      setBuyerPhone("");
       setPaymentStatus("");
       onPosted();
     } catch (err) {
@@ -209,7 +212,7 @@ export default function OilCakeSaleForm({
             </label>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             <label className="block space-y-1.5 text-sm font-medium text-slate-700">
               <span>Buyer Name</span>
               <input
@@ -219,6 +222,17 @@ export default function OilCakeSaleForm({
                 placeholder="Enter buyer name"
                 value={buyerName}
                 onChange={event => setBuyerName(event.target.value)}
+                className={fieldClass}
+              />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+              <span>Buyer Phone <span className="font-normal text-slate-400">(optional)</span></span>
+              <input
+                type="tel"
+                maxLength={30}
+                placeholder="Enter buyer phone"
+                value={buyerPhone}
+                onChange={event => setBuyerPhone(event.target.value)}
                 className={fieldClass}
               />
             </label>
