@@ -21,7 +21,6 @@
 process.env.APP_ENV = 'testing';
 require('../env');
 
-const { v4: uuidv4 } = require('uuid');
 const {
   db,
   bucket,
@@ -69,10 +68,13 @@ function shouldIncludeOrder(data, { includeAllEligible }) {
   return includeAllEligible && ELIGIBLE_STATUSES.has(status);
 }
 
-function buildUpdatePayload(order, { invoiceNumber, invoiceUrl, publishUrl }) {
+function buildUpdatePayload(order, { invoiceNumber, fileName, bucketName, publishUrl }) {
   const update = {};
   if (publishUrl) {
-    update.invoiceUrl = invoiceUrl;
+    update.invoiceStoragePath = fileName;
+    update.invoiceStorageBucket = bucketName;
+    update.invoiceStatus = 'issued';
+    update.invoiceUrl = FieldValue.delete();
   }
   if (!order.invoiceNumber) {
     update.invoiceNumber = invoiceNumber;
@@ -109,25 +111,19 @@ async function processOrder(doc, options) {
     throw new Error('Firebase Storage bucket is not initialized.');
   }
 
-  const fileName = `invoices/${order.id}-${Date.now()}.pdf`;
+  const fileName = `invoices/issued/${order.id}-${Date.now()}.pdf`;
   const file = bucket.file(fileName);
-  const token = uuidv4();
 
   await file.save(pdfBuffer, {
-    contentType: 'application/pdf',
+    resumable: false,
     metadata: {
-      metadata: {
-        firebaseStorageDownloadTokens: token,
-      },
+      contentType: 'application/pdf',
+      cacheControl: 'private, no-store',
     },
   });
 
-  const invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(
-    fileName
-  )}?alt=media&token=${token}`;
-
   const publishUrl = status === DELIVERED_STATUS || Boolean(order.invoiceUrl) || options.publishEarly;
-  const update = buildUpdatePayload(order, { invoiceNumber, invoiceUrl, publishUrl });
+  const update = buildUpdatePayload(order, { invoiceNumber, fileName, bucketName: bucket.name, publishUrl });
 
   if (Object.keys(update).length > 0) {
     await doc.ref.update(update);
@@ -138,7 +134,7 @@ async function processOrder(doc, options) {
     orderNumber: order.orderNumber || null,
     invoiceNumber,
     bytes: pdfBuffer.length,
-    invoiceUrl: publishUrl ? invoiceUrl : '(skipped URL publish for non-delivered order)',
+    invoiceStoragePath: publishUrl ? fileName : '(not published for non-delivered order)',
     status: 'regenerated',
   };
 }

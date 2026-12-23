@@ -1,0 +1,26 @@
+# Replace the image and service account before deploying. This job is not deployed automatically.
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: inventory-invoice-issuer
+  labels:
+    cloud.googleapis.com/location: us-central1
+spec:
+  template:
+    spec:
+      template:
+        spec:
+          serviceAccountName: REPLACE_WITH_INVENTORY_RUNTIME_SERVICE_ACCOUNT
+          maxRetries: 3
+          timeoutSeconds: 900
+          containers:
+            - image: REPLACE_WITH_INVENTORY_IMAGE_DIGEST
+              command: ['node']
+              args: ['scripts/issuePendingInvoices.js', '--apply']
+              env:
+                - name: APP_ENV
+                  value: REPLACE_WITH_TESTING_OR_PRODUCTION
+                - name: FIREBASE_PROJECT_ID
+                  value: REPLACE_WITH_MATCHING_PROJECT_ID
+                - name: FIREBASE_STORAGE_BUCKET
+                  value: REPLACE_WITH_MATCHING_BUCKET

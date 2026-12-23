@@ -89,7 +89,7 @@ beforeEach(() => {
   });
 });
 
-test('admin invoices enforce status even with a cached URL and stream privately', async () => {
+test('admin previews enforce status and delivered invoices require valid storage references', async () => {
   const { getOrGenerateInvoice } = require('../controllers/orderController');
   const params = { orderId: 'order_12345678' };
   const order = {
@@ -101,7 +101,7 @@ test('admin invoices enforce status even with a cached URL and stream privately'
     order.status = status;
     assert.equal((await request(getOrGenerateInvoice, {}, params)).code, 409);
   }
-  for (const status of ['Processing', 'shipped', 'out for delivery', 'delivered']) {
+  for (const status of ['Processing', 'shipped', 'out for delivery']) {
     order.status = status;
     const headers = {};
     let pdf;
@@ -114,6 +114,9 @@ test('admin invoices enforce status even with a cached URL and stream privately'
     assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
     assert.equal(order.invoiceUrl, 'legacy');
   }
+  order.status = 'delivered';
+  assert.equal((await request(getOrGenerateInvoice, {}, params)).code, 500);
+  assert.equal(order.invoiceUrl, 'legacy');
 });
 
 async function request(controller, body, params = {}) {

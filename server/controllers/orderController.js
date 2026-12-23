@@ -3,13 +3,13 @@
 const { account, ownerId, profilesForOrders, verifiedPhones } = require('../services/customerIdentity');
 const { createRequestDocumentReader } = require('../services/requestDocumentReader');
 const admin = require('firebase-admin');
-const { generateInvoicePdf, formatInvoiceNumber } = require('../services/invoicePdf');
+const { generateInvoicePdf } = require('../services/invoicePdf');
 const { ensureOrderInvoiceNumber } = require('../services/invoiceNumber');
+const { issueInvoice, readIssuedInvoice } = require('../services/issuedInvoice');
 const { availableOrderNumber } = require('../services/orderNumber');
 const { processOrder, bookingPending, refreshTracking, cancelAssistedPaymentLink, checkPincodeServiceabilityOnStorefront } = require('../services/processingShipment');
 const { isShadowfaxManaged, isCarrierStage, requiresShadowfaxForwardUpdates, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
 const { bucket, auth } = require('../firebase/firebase-config');
-const { v4: uuidv4 } = require('uuid');
 const db = admin.firestore();
 const ordersCollection = db.collection('orders');
 const usersCollection = db.collection('users');
@@ -109,34 +109,7 @@ function resolveOfflineBuyer(data) {
 }
 
 async function saveOrderInvoice(orderRef, updatedOrder) {
-  const ensured = await ensureOrderInvoiceNumber(db, updatedOrder.id, {
-    serverTimestamp: getTimestamp,
-  });
-  const orderWithInvoice = ensured.orderData;
-  const invoiceNumber = ensured.invoiceNumber;
-
-  // Preserve previously issued historical invoices without regenerating or overwriting Storage URL.
-  if (orderWithInvoice.invoiceUrl) {
-    return { invoiceUrl: orderWithInvoice.invoiceUrl, invoiceNumber };
-  }
-
-  const pdfBuffer = await generateInvoicePdf(orderWithInvoice);
-  const fileName = `invoices/${orderWithInvoice.id}-${Date.now()}.pdf`;
-  const file = bucket.file(fileName);
-  const uuid = uuidv4();
-  await file.save(pdfBuffer, {
-    contentType: 'application/pdf',
-    metadata: {
-      metadata: {
-        firebaseStorageDownloadTokens: uuid,
-      },
-    },
-  });
-  const invoiceUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(fileName)}?alt=media&token=${uuid}`;
-  await orderRef.update({
-    invoiceUrl,
-  });
-  return { invoiceUrl, invoiceNumber };
+  return issueInvoice({ db, bucket, orderId: updatedOrder.id, serverTimestamp: getTimestamp });
 }
 
 // Helper
@@ -1007,7 +980,19 @@ exports.getOrGenerateInvoice = async (req, res) => {
       return res.status(409).json({ message: 'Invoices are available from processing through delivery.' });
     }
 
-    // Ensure permanent sequential invoice number (preserving any historical invoice)
+    // Issued invoices are always served from Storage. Delivered orders can retry issuance.
+    if (status === 'delivered') {
+      await issueInvoice({ db, bucket, orderId, serverTimestamp: getTimestamp });
+      const fresh = await ordersCollection.doc(orderId).get();
+      const pdf = await readIssuedInvoice(fresh.data(), bucket);
+      if (!pdf) return res.status(503).json({ message: 'Invoice is not available yet.' });
+      const safeFilename = String(fresh.data().invoiceNumber || orderId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'attachment; filename="Invoice-' + safeFilename + '.pdf"');
+      return res.end(pdf);
+    }
+    // Processing and shipping downloads remain private previews until delivery.
     const ensured = await ensureOrderInvoiceNumber(db, orderId, {
       serverTimestamp: getTimestamp,
     });

@@ -1125,16 +1125,16 @@ async function generateInvoicePdf(order) {
       const totalPages = range.count;
       for (let i = 0; i < totalPages; i++) {
         doc.switchToPage(range.start + i);
-        doc.moveTo(startX, 800).lineTo(rightMargin, 800).lineWidth(0.5).strokeColor(BRAND_COLORS.border).stroke();
+        doc.moveTo(startX, 796).lineTo(rightMargin, 796).lineWidth(0.5).strokeColor(BRAND_COLORS.border).stroke();
         doc.font(FONT_REGULAR).fontSize(7.2).fillColor(BRAND_COLORS.muted)
           .text(
             `Customer Support: ${SELLER_CONFIG.email}  |  ${SELLER_CONFIG.phone}  |  ${SELLER_CONFIG.website}`,
             startX,
-            806,
-            { width: contentWidth - 80, align: 'left' }
+            802,
+            { width: contentWidth - 80, align: 'left', lineBreak: false }
           );
         doc.font(FONT_BOLD).fontSize(7.5).fillColor(BRAND_COLORS.primary)
-          .text(`Page ${i + 1} of ${totalPages}`, rightMargin - 75, 806, { width: 75, align: 'right' });
+          .text(`Page ${i + 1} of ${totalPages}`, rightMargin - 75, 802, { width: 75, align: 'right', lineBreak: false });
       }
 
       doc.end();
