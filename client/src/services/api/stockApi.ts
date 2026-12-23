@@ -151,6 +151,25 @@ export async function postOilCakeSale(sale: {
   return data;
 }
 
+export async function updateOilCakeSale(
+  saleId: string,
+  sale: {
+    saleDate: string;
+    cakeGrams: number;
+    pricePerKg: number;
+    totalPrice: number;
+    buyerName: string;
+    buyerPhone?: string;
+    paymentStatus: OilCakePaymentStatus;
+  },
+) {
+  const { data } = await api.put<{ id: string; details: StockMovement["details"] }>(
+    `${endpoint}/oil-cake-sales/${encodeURIComponent(saleId)}`,
+    sale,
+  );
+  return data;
+}
+
 export function stockError(error: unknown, fallback: string) {
   if (isAxiosError<{ error?: string }>(error) && typeof error.response?.data?.error === "string") {
     return error.response.data.error;

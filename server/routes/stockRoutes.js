@@ -38,6 +38,10 @@ router.get('/oil-cake-sales', async (req, res) => {
   }));
 });
 
+router.put('/oil-cake-sales/:saleId', async (req, res) => {
+  res.json(await stock.updateOilCakeSale(req.params.saleId, req.body, req.user.uid));
+});
+
 router.post('/movements', async (req, res) => {
   const result = await stock.postMovement(req.body, req.user.uid);
   res.status(result.replayed ? 200 : 201).json(result);

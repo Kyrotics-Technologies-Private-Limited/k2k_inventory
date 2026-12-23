@@ -1106,7 +1106,7 @@ export default function CreateAssistedOrder() {
 
   return (
     <div className="mx-auto max-w-7xl space-y-4 pb-8">
-      {/* Header & Fulfillment Hub Pill */}
+      {/* Header */}
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <nav className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
@@ -1140,11 +1140,6 @@ export default function CreateAssistedOrder() {
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">Create Assisted Order</h1>
           </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs shadow-2xs">
-          <span className="text-slate-500">Fulfillment Hub: </span>
-          <strong className="font-semibold text-slate-800">KOL-FC-01 (West Bengal)</strong>
         </div>
       </header>
 

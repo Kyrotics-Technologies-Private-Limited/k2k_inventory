@@ -112,6 +112,7 @@ const CustomerDetailsPage: React.FC = () => {
   const navigate = useNavigate();
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [orders, setOrders] = useState<CustomerOrder[]>([]);
+  const [savedAddresses, setSavedAddresses] = useState<any[]>([]);
   const [membership, setMembership] = useState<MembershipDetails | null>(null);
   const [membershipUnavailable, setMembershipUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -147,13 +148,19 @@ const CustomerDetailsPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.get(`/admin/customers/${customerId}`);
+      const [res, addrRes] = await Promise.all([
+        api.get(`/admin/customers/${customerId}`),
+        orderApi.getAssistedCustomerAddresses(customerId!).catch(() => ({ addresses: [] })),
+      ]);
       const fetchedCustomer: Customer = res.data.customer;
       if (!fetchedCustomer) throw new Error("Customer profile unavailable");
       const fetchedOrders: CustomerOrder[] = res.data.orders ?? [];
+      const fetchedAddresses: any[] = Array.isArray(addrRes?.addresses) ? [...addrRes.addresses] : [];
+      fetchedAddresses.sort((a, b) => Number(Boolean(b?.isDefault)) - Number(Boolean(a?.isDefault)));
 
       setCustomer(fetchedCustomer);
       setOrders(fetchedOrders);
+      setSavedAddresses(fetchedAddresses);
 
     if (res.data.membership !== undefined) {
         setMembership(res.data.membership ?? null);
@@ -560,35 +567,83 @@ const CustomerDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Delivery / Default Address Box */}
+          {/* Saved Addresses Box */}
           <div className="rounded-xl p-4 bg-gray-50/80 border border-gray-200">
             <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200/60">
               <span className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
                 <MapPin className="w-4 h-4 text-gray-500" />
-                <span>Latest Order Recipient</span>
+                <span>
+                  {savedAddresses.length > 0
+                    ? `Saved Addresses (${savedAddresses.length})`
+                    : "Latest Order Recipient"}
+                </span>
               </span>
             </div>
 
-            <div className="text-xs sm:text-sm text-gray-700 space-y-0.5">
-              {orders.length > 0 && orders[0].address ? (
-                <>
-                  <p className="font-semibold text-gray-900">
-                    {[orders[0].address.first_name, orders[0].address.last_name].filter(Boolean).join(" ") || orders[0].address.name || "Recipient unavailable"}
-                  </p>
-                  {orders[0].address.phone && <p>{orders[0].address.phone}</p>}
-                  <p>{orders[0].address.street || orders[0].address.address || ""}</p>
-                  <p>
-                    {[orders[0].address.city, orders[0].address.state].filter(Boolean).join(", ")}
-                    {orders[0].address.postal_code || orders[0].address.pincode
-                      ? ` - ${orders[0].address.postal_code || orders[0].address.pincode}`
-                      : ""}
-                  </p>
-                  <p className="text-xs text-gray-500">{orders[0].address.country || "India"}</p>
-                </>
-              ) : (
-                <p className="text-xs text-gray-400 italic py-2">Delivery address unavailable.</p>
-              )}
-            </div>
+            {savedAddresses.length > 0 ? (
+              <div className="max-h-56 overflow-y-auto space-y-2.5 pr-1">
+                {savedAddresses.map((addr, idx) => {
+                  const recipient =
+                    [addr.first_name, addr.last_name].filter(Boolean).join(" ") ||
+                    addr.name ||
+                    "Recipient";
+                  const line1 = [addr.appartment || addr.apartment, addr.street || addr.address]
+                    .filter(Boolean)
+                    .join(", ");
+                  const pin = addr.postal_code || addr.pincode;
+                  const cityState = [addr.city, addr.state].filter(Boolean).join(", ");
+
+                  return (
+                    <div
+                      key={addr.id || idx}
+                      className="rounded-lg border border-gray-200/80 bg-white p-2.5 text-xs text-gray-700 space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-semibold text-gray-900 truncate">{recipient}</p>
+                        {addr.isDefault && (
+                          <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                            Default
+                          </span>
+                        )}
+                      </div>
+                      {(addr.phone || addr.phoneNumber) && (
+                        <p className="font-mono text-gray-600">{addr.phone || addr.phoneNumber}</p>
+                      )}
+                      {line1 && <p>{line1}</p>}
+                      {addr.landmark && <p className="text-gray-500">Landmark: {addr.landmark}</p>}
+                      {(cityState || pin) && (
+                        <p>
+                          {cityState}
+                          {pin ? ` - ${pin}` : ""}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-gray-500">{addr.country || "India"}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-xs sm:text-sm text-gray-700 space-y-0.5">
+                {orders.length > 0 && orders[0].address ? (
+                  <>
+                    <p className="font-semibold text-gray-900">
+                      {[orders[0].address.first_name, orders[0].address.last_name].filter(Boolean).join(" ") || orders[0].address.name || "Recipient unavailable"}
+                    </p>
+                    {orders[0].address.phone && <p>{orders[0].address.phone}</p>}
+                    <p>{orders[0].address.street || orders[0].address.address || ""}</p>
+                    <p>
+                      {[orders[0].address.city, orders[0].address.state].filter(Boolean).join(", ")}
+                      {orders[0].address.postal_code || orders[0].address.pincode
+                        ? ` - ${orders[0].address.postal_code || orders[0].address.pincode}`
+                        : ""}
+                    </p>
+                    <p className="text-xs text-gray-500">{orders[0].address.country || "India"}</p>
+                  </>
+                ) : (
+                  <p className="text-xs text-gray-400 italic py-2">No saved addresses found.</p>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

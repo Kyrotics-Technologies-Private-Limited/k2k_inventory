@@ -907,7 +907,11 @@ export default function StockManagement() {
           )}
 
           {selected === "oil-cake" && (
-            <OilCakeSalesList refreshKey={refresh} />
+            <OilCakeSalesList
+              refreshKey={refresh}
+              cakeAvailable={oilCakeQty}
+              onUpdated={refreshData}
+            />
           )}
 
           {pipeline && (

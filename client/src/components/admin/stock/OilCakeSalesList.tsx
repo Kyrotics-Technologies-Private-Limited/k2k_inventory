@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, ShoppingBag } from "lucide-react";
-import { getOilCakeSales, stockError } from "../../../services/api/stockApi";
-import type { StockMovement } from "../../../services/api/stockApi";
+import type { FormEvent } from "react";
+import { Download, Pencil, ShoppingBag, X } from "lucide-react";
+import { getOilCakeSales, stockError, updateOilCakeSale } from "../../../services/api/stockApi";
+import type { OilCakePaymentStatus, StockMovement } from "../../../services/api/stockApi";
 
 const numberFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 3 });
 const currencyFormat = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -12,6 +13,7 @@ const istCalendarFormat = new Intl.DateTimeFormat("en-IN", {
   timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
 });
 const outlineButton = "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
+const fieldClass = "block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-200 disabled:bg-slate-50";
 
 function istTodayString(now = new Date()) {
   const parts = istCalendarFormat.formatToParts(now);
@@ -41,13 +43,22 @@ function formatPostedAt(timestamp: StockMovement["postedAt"]) {
   return Number.isNaN(date.getTime()) ? "Unavailable" : dateFormat.format(date);
 }
 
-export default function OilCakeSalesList({ refreshKey }: { refreshKey: number }) {
+export default function OilCakeSalesList({
+  refreshKey,
+  cakeAvailable = 0,
+  onUpdated,
+}: {
+  refreshKey: number;
+  cakeAvailable?: number;
+  onUpdated?: () => void;
+}) {
   const [sales, setSales] = useState<StockMovement[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [pageSize, setPageSize] = useState<number>(10);
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const scopeKey = [startDate, endDate, pageSize, refreshKey].join("::");
+  const [localRefresh, setLocalRefresh] = useState(0);
+  const scopeKey = [startDate, endDate, pageSize, refreshKey, localRefresh].join("::");
   const [pagination, setPagination] = useState<{ scope: string; index: number; cursors: (string | undefined)[] }>({
     scope: scopeKey,
     index: 0,
@@ -58,6 +69,18 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [editingSale, setEditingSale] = useState<StockMovement | null>(null);
+  const [editSaleDate, setEditSaleDate] = useState("");
+  const [editQuantityKg, setEditQuantityKg] = useState("");
+  const [editPricePerKg, setEditPricePerKg] = useState("");
+  const [editTotalPrice, setEditTotalPrice] = useState("");
+  const [editTotalEditedManually, setEditTotalEditedManually] = useState(false);
+  const [editBuyerName, setEditBuyerName] = useState("");
+  const [editBuyerPhone, setEditBuyerPhone] = useState("");
+  const [editPaymentStatus, setEditPaymentStatus] = useState<OilCakePaymentStatus | "">("");
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState("");
   const request = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -145,6 +168,82 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
       setError(stockError(err, "Could not export oil cake sales to Excel."));
     } finally {
       setExporting(false);
+    }
+  }
+
+  function openEditModal(entry: StockMovement) {
+    const kgNum = (entry.details.cakeGrams ?? 0) / 1000;
+    const rateNum = entry.details.pricePerKg ?? 0;
+    const totalNum = entry.details.totalPrice ?? 0;
+    const computedTotal = Math.round(kgNum * rateNum * 100) / 100;
+
+    setEditingSale(entry);
+    setEditSaleDate(entry.details.saleDate || istTodayString());
+    setEditQuantityKg(kgNum > 0 ? String(kgNum) : "");
+    setEditPricePerKg(String(rateNum));
+    setEditTotalPrice(String(totalNum));
+    setEditTotalEditedManually(Math.abs(totalNum - computedTotal) > 0.009);
+    setEditBuyerName(entry.details.buyerName || entry.details.notes || "");
+    setEditBuyerPhone(entry.details.buyerPhone || "");
+    setEditPaymentStatus(entry.details.paymentStatus || "");
+    setEditError("");
+  }
+
+  function closeEditModal() {
+    if (editBusy) return;
+    setEditingSale(null);
+    setEditError("");
+  }
+
+  function recomputeEditTotal(nextKg: string, nextRate: string, manualOverride = editTotalEditedManually) {
+    if (manualOverride) return;
+    const kg = Number(nextKg);
+    const rate = Number(nextRate);
+    if (nextKg.trim() !== "" && nextRate.trim() !== "" && Number.isFinite(kg) && kg >= 0 && Number.isFinite(rate) && rate >= 0) {
+      setEditTotalPrice(String(Math.round(kg * rate * 100) / 100));
+    } else {
+      setEditTotalPrice("");
+    }
+  }
+
+  const editOldCakeGrams = editingSale?.details.cakeGrams ?? 0;
+  const editMaxCakeGrams = cakeAvailable + editOldCakeGrams;
+  const editCakeGrams = editQuantityKg.trim() === "" ? NaN : Math.round(Number(editQuantityKg) * 1000);
+  const editValidWeight = Number.isSafeInteger(editCakeGrams) && editCakeGrams > 0;
+  const editParsedRate = editPricePerKg.trim() === "" ? NaN : Number(editPricePerKg);
+  const editValidRate = Number.isFinite(editParsedRate) && editParsedRate >= 0;
+  const editParsedTotal = editTotalPrice.trim() === "" ? NaN : Number(editTotalPrice);
+  const editValidTotal = Number.isFinite(editParsedTotal) && editParsedTotal >= 0;
+  const canSaveEdit = Boolean(editingSale) && editSaleDate !== "" && editBuyerName.trim() !== "" &&
+    editPaymentStatus !== "" && editValidWeight && editValidRate && editValidTotal && editCakeGrams <= editMaxCakeGrams;
+
+  async function handleSaveEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editingSale || !canSaveEdit || !editPaymentStatus || editBusy) return;
+    setEditBusy(true);
+    setEditError("");
+    setNotice("");
+    try {
+      await updateOilCakeSale(editingSale.id, {
+        saleDate: editSaleDate,
+        cakeGrams: editCakeGrams,
+        pricePerKg: Math.round(editParsedRate * 100) / 100,
+        totalPrice: Math.round(editParsedTotal * 100) / 100,
+        buyerName: editBuyerName.trim(),
+        buyerPhone: editBuyerPhone.trim(),
+        paymentStatus: editPaymentStatus,
+      });
+      setEditingSale(null);
+      setNotice("Oil cake sale updated.");
+      if (onUpdated) {
+        onUpdated();
+      } else {
+        setLocalRefresh(v => v + 1);
+      }
+    } catch (err) {
+      setEditError(stockError(err, "Unable to update oil cake sale."));
+    } finally {
+      setEditBusy(false);
     }
   }
 
@@ -237,6 +336,12 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
         </p>
       )}
 
+      {notice && (
+        <p role="status" className="border-b border-emerald-100 bg-emerald-50 px-5 py-2.5 text-sm font-medium text-emerald-700">
+          {notice}
+        </p>
+      )}
+
       {loading ? (
         <p role="status" className="px-5 py-4 text-sm text-slate-600">Loading oil cake sales…</p>
       ) : sales.length > 0 ? (
@@ -251,6 +356,7 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
                 <th scope="col" className="px-5 py-3">Buyer Name</th>
                 <th scope="col" className="px-5 py-3">Payment Status</th>
                 <th scope="col" className="px-5 py-3">Recorded (IST)</th>
+                <th scope="col" className="px-5 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -281,6 +387,16 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
                   </td>
                   <td className="whitespace-nowrap px-5 py-3.5 text-xs text-slate-500">
                     {formatPostedAt(entry.postedAt)}
+                  </td>
+                  <td className="whitespace-nowrap px-5 py-3.5 text-right">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(entry)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:border-orange-300 hover:bg-orange-50 hover:text-orange-800"
+                    >
+                      <Pencil size={13} />
+                      Edit
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -335,6 +451,173 @@ export default function OilCakeSalesList({ refreshKey }: { refreshKey: number })
           </button>
         </div>
       </footer>
+
+      {editingSale && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-oil-cake-sale-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
+        >
+          <form
+            onSubmit={handleSaveEdit}
+            className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+          >
+            <header className="flex items-center justify-between gap-3 border-b border-orange-100 bg-orange-50/70 px-5 py-4">
+              <div>
+                <h3 id="edit-oil-cake-sale-title" className="font-semibold text-slate-900">
+                  Edit oil cake sale
+                </h3>
+                <p className="text-xs text-slate-600">
+                  Max allowed: {numberFormat.format(editMaxCakeGrams / 1000)} kg
+                  {" "}(available {numberFormat.format(cakeAvailable / 1000)} kg + this sale {numberFormat.format(editOldCakeGrams / 1000)} kg)
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={editBusy}
+                aria-label="Close edit oil cake sale dialog"
+                onClick={closeEditModal}
+                className="cursor-pointer rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-orange-100/70 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <X size={18} />
+              </button>
+            </header>
+
+            <fieldset disabled={editBusy} className="space-y-4 p-5">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Sale date (IST)</span>
+                  <input
+                    required
+                    type="date"
+                    value={editSaleDate}
+                    onChange={event => setEditSaleDate(event.target.value)}
+                    className={fieldClass}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Oil cake sold (kg)</span>
+                  <input
+                    required
+                    type="number"
+                    min="0.001"
+                    step="0.001"
+                    value={editQuantityKg}
+                    onChange={event => {
+                      const next = event.target.value;
+                      setEditQuantityKg(next);
+                      recomputeEditTotal(next, editPricePerKg);
+                    }}
+                    className={fieldClass}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Price per kg (₹)</span>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={editPricePerKg}
+                    onChange={event => {
+                      const next = event.target.value;
+                      setEditPricePerKg(next);
+                      recomputeEditTotal(editQuantityKg, next);
+                    }}
+                    className={fieldClass}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Total price (₹)</span>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={editTotalPrice}
+                    onChange={event => {
+                      setEditTotalEditedManually(event.target.value.trim() !== "");
+                      setEditTotalPrice(event.target.value);
+                      if (event.target.value.trim() === "") {
+                        recomputeEditTotal(editQuantityKg, editPricePerKg, false);
+                      }
+                    }}
+                    className={fieldClass}
+                  />
+                </label>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Buyer Name</span>
+                  <input
+                    required
+                    type="text"
+                    maxLength={500}
+                    value={editBuyerName}
+                    onChange={event => setEditBuyerName(event.target.value)}
+                    className={fieldClass}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Buyer Phone <span className="font-normal text-slate-400">(optional)</span></span>
+                  <input
+                    type="tel"
+                    maxLength={30}
+                    value={editBuyerPhone}
+                    onChange={event => setEditBuyerPhone(event.target.value)}
+                    className={fieldClass}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                  <span>Payment Status</span>
+                  <select
+                    required
+                    value={editPaymentStatus}
+                    onChange={event => setEditPaymentStatus(event.target.value as OilCakePaymentStatus | "")}
+                    className={fieldClass}
+                  >
+                    <option value="" disabled>Select payment status</option>
+                    <option value="Paid">Paid</option>
+                    <option value="Non Paid">Non Paid</option>
+                  </select>
+                </label>
+              </div>
+
+              {editValidWeight && editCakeGrams > editMaxCakeGrams && (
+                <p className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-sm font-medium text-rose-700">
+                  Only {numberFormat.format(editMaxCakeGrams / 1000)} kg of oil cake available (including this sale).
+                </p>
+              )}
+
+              {editError && (
+                <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-sm text-rose-700">
+                  {editError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 border-t border-slate-100 pt-4">
+                <button
+                  type="button"
+                  disabled={editBusy}
+                  onClick={closeEditModal}
+                  className={outlineButton}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!canSaveEdit || editBusy}
+                  className="cursor-pointer rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {editBusy ? "Saving…" : "Save changes"}
+                </button>
+              </div>
+            </fieldset>
+          </form>
+        </div>
+      )}
     </section>
   );
 }

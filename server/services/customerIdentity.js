@@ -37,17 +37,31 @@ async function profilesForOrders(db, orders) {
 
 async function verifiedPhones(auth, ids) {
   const phones = new Map();
-  const valid = ids.filter(id => id && id.length <= 128);
-  for (let i = 0; i < valid.length; i += 100) {
+  const valid = [...new Set(ids.filter(id => id && id.length <= 128))];
+
+  async function lookupChunk(chunk) {
     try {
-      const result = await auth.getUsers(valid.slice(i, i + 100).map(uid => ({ uid })));
+      const result = await auth.getUsers(chunk.map(uid => ({ uid })));
       // null means Firebase explicitly reported a missing UID. An unavailable
       // lookup leaves the key absent so an outage cannot mark accounts as deleted.
       for (const missing of result.notFound || []) phones.set(missing.uid, null);
-      for (const user of result.users) phones.set(user.uid, user.phoneNumber ?? undefined);
-    } catch {
+      for (const user of result.users || []) phones.set(user.uid, user.phoneNumber ?? undefined);
+    } catch (error) {
+      const isMalformedRecord =
+        error?.code === 'auth/internal-error' ||
+        String(error?.message || '').includes('Invalid user info');
+      if (chunk.length > 1 && isMalformedRecord) {
+        const mid = Math.ceil(chunk.length / 2);
+        await lookupChunk(chunk.slice(0, mid));
+        await lookupChunk(chunk.slice(mid));
+        return;
+      }
       console.warn('Account phone verification unavailable');
     }
+  }
+
+  for (let i = 0; i < valid.length; i += 100) {
+    await lookupChunk(valid.slice(i, i + 100));
   }
   return phones;
 }

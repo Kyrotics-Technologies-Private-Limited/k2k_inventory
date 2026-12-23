@@ -6,7 +6,7 @@ process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
 
 const { db } = require('../firebase/firebase-config');
 delete process.env.WAREHOUSE_VARIANTS;
-const { automaticReceiptMaterial, getBalances, getMovements, getOilCakeSales, postMovement } = require('../services/warehouseStockService');
+const { automaticReceiptMaterial, getBalances, getMovements, getOilCakeSales, postMovement, updateOilCakeSale } = require('../services/warehouseStockService');
 
 const records = new Map();
 beforeEach(() => records.clear());
@@ -440,4 +440,90 @@ test('getOilCakeSales filters by saleDate range, paginates, and exports all matc
   assert.equal(exported.nextCursor, null);
 
   await assert.rejects(getOilCakeSales({ startDate: '2026-12-18', endDate: '2026-12-10' }), { status: 400 });
+});
+
+test('updateOilCakeSale edits sale details and adjusts mustardOilCake balance by quantity delta', async () => {
+  records.set('stockBalances/mustardOilCake', { unit: 'g', quantity: 50000 });
+  const created = await postMovement({
+    type: 'oilCakeSale',
+    operationId: 'cake-edit-1',
+    saleDate: '2026-12-15',
+    cakeGrams: 15000,
+    pricePerKg: 30,
+    totalPrice: 450,
+    buyerName: 'Ramesh',
+    buyerPhone: '9876543210',
+    paymentStatus: 'Non Paid',
+  }, 'admin');
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 35000);
+
+  // Edit without changing quantity: balance stays 35000, buyerPhone cleared, status changed to Paid.
+  const sameQty = await updateOilCakeSale(created.id, {
+    saleDate: '2026-12-16',
+    cakeGrams: 15000,
+    pricePerKg: 32,
+    totalPrice: 480,
+    buyerName: 'Ramesh Kumar',
+    buyerPhone: '',
+    paymentStatus: 'Paid',
+  }, 'editor-1');
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 35000);
+  assert.equal(sameQty.details.buyerName, 'Ramesh Kumar');
+  assert.equal(sameQty.details.paymentStatus, 'Paid');
+  assert.equal('buyerPhone' in sameQty.details, false);
+
+  // Increase quantity from 15kg to 25kg: deducts additional 10kg (balance -> 25000).
+  await updateOilCakeSale(created.id, {
+    saleDate: '2026-12-16',
+    cakeGrams: 25000,
+    pricePerKg: 32,
+    totalPrice: 800,
+    buyerName: 'Ramesh Kumar',
+    paymentStatus: 'Paid',
+  }, 'editor-1');
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 25000);
+  assert.equal(records.get(`stockMovements/${created.id}`).changes[0].delta, -25000);
+
+  // Decrease quantity from 25kg to 10kg: restores 15kg (balance -> 40000).
+  await updateOilCakeSale(created.id, {
+    saleDate: '2026-12-16',
+    cakeGrams: 10000,
+    pricePerKg: 32,
+    totalPrice: 320,
+    buyerName: 'Ramesh Kumar',
+    paymentStatus: 'Paid',
+  }, 'editor-1');
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 40000);
+
+  // Overselling beyond available + existing (40kg + 10kg = 50kg) is rejected with 409.
+  await assert.rejects(updateOilCakeSale(created.id, {
+    saleDate: '2026-12-16',
+    cakeGrams: 55000,
+    pricePerKg: 32,
+    totalPrice: 1760,
+    buyerName: 'Ramesh Kumar',
+    paymentStatus: 'Paid',
+  }, 'editor-1'), { status: 409 });
+  assert.equal(records.get('stockBalances/mustardOilCake').quantity, 40000);
+
+  // Non-existent sale throws 404.
+  await assert.rejects(updateOilCakeSale('missing-id', {
+    saleDate: '2026-12-16',
+    cakeGrams: 10000,
+    pricePerKg: 32,
+    totalPrice: 320,
+    buyerName: 'Ramesh Kumar',
+    paymentStatus: 'Paid',
+  }, 'editor-1'), { status: 404 });
+
+  // Reversed sale throws 409.
+  await postMovement({ type: 'reversal', movementId: created.id, reason: 'Cancelled' }, 'admin');
+  await assert.rejects(updateOilCakeSale(created.id, {
+    saleDate: '2026-12-16',
+    cakeGrams: 10000,
+    pricePerKg: 32,
+    totalPrice: 320,
+    buyerName: 'Ramesh Kumar',
+    paymentStatus: 'Paid',
+  }, 'editor-1'), { status: 409 });
 });

@@ -499,3 +499,27 @@ test('Indian local aliases validate against the same verified account only', () 
   }
   assert.equal(account({ name: 'Owner', phone: '9123456780' }, verified).profileStatus, 'incomplete');
 });
+
+test('verifiedPhones isolates malformed auth records without dropping valid users in the batch', async () => {
+  const { verifiedPhones } = require('../services/customerIdentity');
+  const phones = await verifiedPhones({
+    async getUsers(identifiers) {
+      if (identifiers.some(({ uid }) => uid === 'bad')) {
+        throw Object.assign(new Error('INTERNAL ASSERT FAILED: Invalid user info response'), {
+          code: 'auth/internal-error',
+        });
+      }
+      return {
+        users: identifiers
+          .filter(({ uid }) => uid !== 'missing')
+          .map(({ uid }) => ({ uid, phoneNumber: uid === 'u1' ? '+919111111111' : '+919222222222' })),
+        notFound: identifiers.filter(({ uid }) => uid === 'missing'),
+      };
+    },
+  }, ['u1', 'bad', 'u2', 'missing', 'u1']);
+
+  assert.equal(phones.get('u1'), '+919111111111');
+  assert.equal(phones.get('u2'), '+919222222222');
+  assert.equal(phones.get('missing'), null);
+  assert.equal(phones.has('bad'), false);
+});

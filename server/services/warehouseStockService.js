@@ -199,6 +199,73 @@ function oilCakeSale(input) {
   };
 }
 
+async function updateOilCakeSale(saleId, input, actorId) {
+  const id = identifier(saleId, 'oil cake sale ID');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new StockError('Provide oil cake sale details.');
+  }
+  const { details: nextDetails } = oilCakeSale(input);
+  const collection = db.collection('stockMovements');
+  const movementRef = collection.doc(id);
+  const reversalRef = collection.doc(hash(['reversal', id]));
+
+  return db.runTransaction(async transaction => {
+    const [existingSnap, reversalSnap] = await transaction.getAll(movementRef, reversalRef);
+    if (!existingSnap.exists || existingSnap.data()?.type !== 'oilCakeSale') {
+      throw new StockError('Oil cake sale not found.', 404);
+    }
+    if (reversalSnap.exists) {
+      throw new StockError('Reversed oil cake sales cannot be edited.', 409);
+    }
+
+    const existing = existingSnap.data();
+    const existingCakeChange = Array.isArray(existing.changes)
+      ? existing.changes.find(change => change.item === 'mustardOilCake')
+      : null;
+    const oldCakeGrams = Number.isSafeInteger(existing.details?.cakeGrams)
+      ? existing.details.cakeGrams
+      : Math.abs(existingCakeChange?.delta ?? 0);
+    const delta = oldCakeGrams - nextDetails.cakeGrams;
+    const balanceChanges = delta !== 0
+      ? await prepareChanges(transaction, { mustardOilCake: delta })
+      : [];
+
+    const timestamp = FieldValue.serverTimestamp();
+    if (balanceChanges.length > 0) {
+      writeChanges(transaction, balanceChanges, timestamp);
+    }
+
+    const mergedDetails = {
+      ...nextDetails,
+      ...(existing.details?.notes ? { notes: existing.details.notes } : {}),
+    };
+    const nextChanges = Array.isArray(existing.changes) && existing.changes.length > 0
+      ? existing.changes.map(change => (change.item === 'mustardOilCake'
+        ? {
+            ...change,
+            delta: -nextDetails.cakeGrams,
+            after: change.before - nextDetails.cakeGrams,
+          }
+        : change))
+      : [{
+          item: 'mustardOilCake',
+          unit: balances.mustardOilCake,
+          delta: -nextDetails.cakeGrams,
+          before: balanceChanges[0]?.before ?? 0,
+          after: balanceChanges[0]?.after ?? 0,
+        }];
+
+    transaction.update(movementRef, {
+      details: mergedDetails,
+      changes: nextChanges,
+      updatedAt: timestamp,
+      updatedBy: actorId,
+    });
+
+    return { id, details: mergedDetails, changes: nextChanges };
+  });
+}
+
 async function movement(transaction, input, collection, newProcurement) {
   switch (input.type) {
     case 'receipt':
@@ -578,6 +645,7 @@ module.exports = {
   getMovements,
   getOilCakeSales,
   postMovement,
+  updateOilCakeSale,
   correctProcurementReceipt,
   prepareChanges,
   writeChanges,
