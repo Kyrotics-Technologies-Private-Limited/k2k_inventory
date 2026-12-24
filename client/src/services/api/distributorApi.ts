@@ -16,12 +16,17 @@ export {
   vendorError as distributorError,
 };
 
+export type DistributorRole = "Distributor" | "Retailer";
+
 export interface DistributorSummary extends Omit<VendorSummary, "role"> {
+  role?: DistributorRole | "";
   gstin?: string;
   state?: string;
 }
 
-export interface Distributor extends Omit<Vendor, "role"> {}
+export interface Distributor extends Omit<Vendor, "role"> {
+  role?: DistributorRole | "";
+}
 
 export interface DistributorExportRow extends Distributor {
   orderCount: number;
@@ -63,9 +68,10 @@ export function distributorExcelColumns(distributor?: Partial<Distributor> | nul
         : "";
   const business = category === "Business";
   return {
-    "Distributor Status": distributor ? (distributor.disabled ? "Disabled" : "Active") : "",
-    "Distributor Category": category,
-    "Distributor / Legal Business Name": distributor?.name ?? "",
+    "Role": distributor?.role === "Retailer" ? "Retailer" : "Distributor",
+    "Status": distributor ? (distributor.disabled ? "Disabled" : "Active") : "",
+    "Category": category,
+    "Distributor / Retailer Name": distributor?.name ?? "",
     "Business Type": business ? (distributor?.businessType ?? "") : "",
     "Registration No./ CIN": business ? (distributor?.registrationNumber ?? "") : "",
     "Proprietor Name": business ? (distributor?.proprietorName ?? "") : "",

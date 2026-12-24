@@ -8,6 +8,7 @@ import { OrderProgress } from "../../components/admin/OrderProgress";
 import { mergeRefreshedOrder } from "../../utils/shipment";
 import { canManuallySetStatus, isShadowfaxManaged, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { OrderCancellationNotice } from "../../components/admin/OrderCancellationNotice";
+import { OrderRefundNotice } from "../../components/admin/OrderRefundNotice";
 import {
   computeOfflineOrderPaymentSummary,
   offlinePaymentBadgeClasses,
@@ -562,6 +563,7 @@ const AdminOrderDetailsPage: React.FC = () => {
           cancelledDateText={order.cancelledDate ? formatFullDate(order.cancelledDate) : undefined}
         />
       )}
+      <OrderRefundNotice order={order} />
 
       {order.status === "returned" && (
         <div className="bg-purple-50 border border-purple-200 rounded-xl p-4 flex items-center gap-3 shadow-sm">
