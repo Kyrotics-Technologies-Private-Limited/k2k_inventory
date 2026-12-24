@@ -22,7 +22,9 @@
     "backfill:traceability-codes:dry-run": "node --import \"data:text/javascript,process.env.APP_ENV='testing'\" scripts/backfillTraceabilityCodes.js --dry-run",
     "issue:invoices": "node scripts/issuePendingInvoices.js",
     "regenerate:invoices:testing": "node scripts/regenerateTestingInvoices.js --apply",
-    "regenerate:invoices:testing:dry-run": "node scripts/regenerateTestingInvoices.js --dry-run"
+    "regenerate:invoices:testing:dry-run": "node scripts/regenerateTestingInvoices.js --dry-run",
+    "regenerate:invoices:production": "node scripts/regenerateProductionInvoices.js --apply",
+    "regenerate:invoices:production:dry-run": "node scripts/regenerateProductionInvoices.js --dry-run"
   },
   "keywords": [],
   "author": "",

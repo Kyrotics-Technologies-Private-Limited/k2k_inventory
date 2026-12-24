@@ -720,13 +720,6 @@ async function generateInvoicePdf(order) {
         .font(FONT_REGULAR).text(`${SELLER_CONFIG.cin}   |   `, { continued: true })
         .font(FONT_BOLD).text('Website: ', { continued: true })
         .font(FONT_REGULAR).text(SELLER_CONFIG.website);
-      curY += 12;
-
-      doc.font(FONT_BOLD).fontSize(8).fillColor(BRAND_COLORS.ink)
-        .text('Support: ', startX, curY, { continued: true })
-        .font(FONT_REGULAR).text(`${SELLER_CONFIG.email}   |   `, { continued: true })
-        .font(FONT_BOLD).text('Phone: ', { continued: true })
-        .font(FONT_REGULAR).text(SELLER_CONFIG.phone);
 
       curY = Math.max(curY + 16, 94);
 
@@ -1128,7 +1121,7 @@ async function generateInvoicePdf(order) {
         doc.moveTo(startX, 796).lineTo(rightMargin, 796).lineWidth(0.5).strokeColor(BRAND_COLORS.border).stroke();
         doc.font(FONT_REGULAR).fontSize(7.2).fillColor(BRAND_COLORS.muted)
           .text(
-            `Customer Support: ${SELLER_CONFIG.email}  |  ${SELLER_CONFIG.phone}  |  ${SELLER_CONFIG.website}`,
+            `Customer Support: ${SELLER_CONFIG.email}  |  ${SELLER_CONFIG.website}`,
             startX,
             802,
             { width: contentWidth - 80, align: 'left', lineBreak: false }
