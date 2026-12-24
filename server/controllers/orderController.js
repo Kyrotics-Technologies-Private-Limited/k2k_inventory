@@ -226,10 +226,12 @@ exports.cancelOrder = async (req, res) => {
       if (['awaiting payment', 'payment review'].includes(status)) {
         throw new StockError('Unpaid or payment-review orders cannot be cancelled without support.', 409);
       }
-      if (hasActiveShipment(order) || (order.payment_id || order.transaction_id || String(order.payment_status || '').toLowerCase() === 'paid')) {
-        throw new StockError('Contact support to cancel an active shipment.', 409);
+      if (hasActiveShipment(order) || order.payment_id || order.razorpay_payment_id || order.transaction_id ||
+          order.payment?.transaction_id || String(order.payment_status || '').toLowerCase() === 'paid' ||
+          String(order.payment_method || '').toLowerCase() === 'online') {
+        throw new StockError('Use the Storefront to cancel paid orders, or contact support for an active shipment.', 409);
       }
-      if (!['placed', 'processing'].includes(status)) {
+      if (status !== 'placed') {
         throw new StockError(`Order cannot be cancelled. Current status: ${order.status}`);
       }
       const review = !order.restocked && await restoreOrderStock(transaction, docRef, order, userId);

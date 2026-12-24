@@ -123,6 +123,14 @@ export interface Order extends Shipment {
   payment_method?: string;
   paymentMode?: string;
   payment_status?: string;
+  refund_status?: string;
+  refunded_amount_paise?: number;
+  cancellationRefund?: {
+    status: "pending" | "submitted" | "processed" | "needs_review";
+    amountPaise: number | null;
+    currency: string;
+    refundId?: string | null;
+  } | null;
   paidAmount?: number;
   balanceDue?: number;
   payments?: OfflineOrderPayment[];

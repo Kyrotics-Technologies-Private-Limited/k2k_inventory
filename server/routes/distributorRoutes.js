@@ -22,6 +22,8 @@ function distributorFields(body) {
     ? 'Individual/Unregistered'
     : (body.category || 'Individual/Unregistered');
   const category = option(normalizedCategory, 'distributor category', ['Individual/Unregistered', 'Business']);
+  const normalizedRole = body.role ? String(body.role).trim() : 'Distributor';
+  const role = option(normalizedRole, 'role', ['Distributor', 'Retailer']);
   const gstRegistered = option(body.gstRegistered || 'Not provided', 'GST registration status', ['Yes', 'No', 'Not provided']);
   const addressLine = field(body.addressLine, 'street or landmark', { max: 240 });
   const village = field(body.village, 'Village or town', { required: true });
@@ -61,7 +63,7 @@ function distributorFields(body) {
     gstin: gstRegistered === 'Yes'
       ? field(typeof body.gstin === 'string' ? body.gstin.toUpperCase() : body.gstin, 'GSTIN', { required: true, pattern: /^\d{2}[A-Z0-9]{13}$/ })
       : '',
-    role: '',
+    role,
     fssaiNumber: '',
     fssaiExpiry: '',
   };

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import type { Order } from "../../types/order";
+import { refundDisplay } from "../../utils/refundStatus";
 import { deliveryCityFor } from "../../utils/deliveryCity";
 import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
 import { awbOf, shipmentView, trackingUrl } from "../../utils/shipment";
@@ -1024,11 +1025,17 @@ const AdminOrdersPage: React.FC = () => {
                           </span>
                         )}
                       </td>
-                      <td className="px-6 py-4 whitespace-nowrap">{statusBadgeEl}</td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        {statusBadgeEl}
+                        {refundDisplay(order) && <p className="mt-1 text-xs font-medium text-gray-600">{refundDisplay(order)?.label}</p>}
+                      </td>
                     </>
                   ) : (
                     <>
-                      <td className="px-6 py-4 whitespace-nowrap">{statusBadgeEl}</td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        {statusBadgeEl}
+                        {refundDisplay(order) && <p className="mt-1 text-xs font-medium text-gray-600">{refundDisplay(order)?.label}</p>}
+                      </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         <div>₹{order.total_amount.toFixed(2)}</div>
                         {(order.orderChannel === "offline" || Boolean(order.distributorId)) && (() => {

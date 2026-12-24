@@ -39,6 +39,7 @@ import type {
   Distributor,
   DistributorExportRow,
   DistributorOrderSummary,
+  DistributorRole,
   DistributorSummary,
 } from "../../services/api/distributorApi";
 import {
@@ -317,6 +318,27 @@ function categoryLabel(category: DistributorSummary["category"]) {
   return category === "Business" ? "Business" : "Individual/Unregistered";
 }
 
+function roleLabel(role?: DistributorRole | ""): DistributorRole {
+  return role === "Retailer" ? "Retailer" : "Distributor";
+}
+
+function RoleBadge({ role }: { role?: DistributorRole | "" }) {
+  const resolved = roleLabel(role);
+  const isRetailer = resolved === "Retailer";
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
+        isRetailer
+          ? "bg-amber-50 text-amber-700 ring-1 ring-amber-600/20"
+          : "bg-blue-50 text-blue-700 ring-1 ring-blue-600/15"
+      }`}
+    >
+      {isRetailer ? <ShoppingBag className="h-3 w-3" /> : <Store className="h-3 w-3" />}
+      {resolved}
+    </span>
+  );
+}
+
 function CategoryBadge({ category }: { category: DistributorSummary["category"] }) {
   const business = category === "Business";
   return (
@@ -350,22 +372,27 @@ function formatIsoDate(value?: string | null) {
 export function DistributorDirectory() {
   const result = useDistributorData<DistributorSummary[]>(distributorApiPath);
   const [search, setSearch] = useState("");
+  const [roleFilter, setRoleFilter] = useState<"All" | DistributorRole>("All");
   const [filter, setFilter] = useState<"All" | "Individual/Unregistered" | "Business">("All");
   const allDistributors = result?.data ?? [];
 
-  const { businessCount, individualCount, matches } = useMemo(() => {
+  const { distributorCount, retailerCount, matches } = useMemo(() => {
     const query = search.trim().toLowerCase();
     const phoneQuery = /^[+\d() -]+$/.test(query) ? query.replace(/\D/g, "") : "";
-    let business = 0;
+    let distributors = 0;
+    let retailers = 0;
     for (const d of allDistributors) {
-      if (d.category === "Business") business += 1;
+      if (roleLabel(d.role) === "Retailer") retailers += 1;
+      else distributors += 1;
     }
     const filtered = result?.data
       ?.filter(distributor => {
         const label = categoryLabel(distributor.category);
+        const role = roleLabel(distributor.role);
+        if (roleFilter !== "All" && role !== roleFilter) return false;
         if (filter !== "All" && label !== filter) return false;
         return (
-          [distributor.name, distributor.businessType ?? "", distributor.phone, distributor.gstin ?? ""].some(value =>
+          [distributor.name, role, distributor.businessType ?? "", distributor.phone, distributor.gstin ?? ""].some(value =>
             value.toLowerCase().includes(query),
           ) ||
           (phoneQuery && distributor.phone.replace(/\D/g, "").includes(phoneQuery))
@@ -379,11 +406,11 @@ export function DistributorDirectory() {
         return a.name.localeCompare(b.name);
       });
     return {
-      businessCount: business,
-      individualCount: allDistributors.length - business,
+      distributorCount: distributors,
+      retailerCount: retailers,
       matches: filtered,
     };
-  }, [allDistributors, result?.data, search, filter]);
+  }, [allDistributors, result?.data, search, roleFilter, filter]);
 
   const [exporting, setExporting] = useState(false);
 
@@ -403,21 +430,21 @@ export function DistributorDirectory() {
         })
         .map(row => ({
           ...distributorExcelColumns(row),
-          "Total Distributor Orders": row.orderCount,
+          "Total Orders": row.orderCount,
           "Total Order Value (₹)": row.totalOrderValue,
         }));
       if (rows.length === 0) {
-        toast.info("No distributors to export.");
+        toast.info("No distributors / retailers to export.");
         return;
       }
-      await exportExcelRows(rows, "Distributors", "distributors", {
+      await exportExcelRows(rows, "Distributor_Retailer", "distributors_retailers", {
         primaryHeaderRgb: "1E3A8A",
         secondaryHeaderRgb: "0F766E",
-        secondaryHeaderKeys: ["Total Distributor Orders", "Total Order Value (₹)"],
+        secondaryHeaderKeys: ["Total Orders", "Total Order Value (₹)"],
       });
-      toast.success("Distributors exported to Excel.");
+      toast.success("Distributors / Retailers exported to Excel.");
     } catch (err) {
-      toast.error(distributorError(err, "Could not export distributors."));
+      toast.error(distributorError(err, "Could not export distributors / retailers."));
     } finally {
       setExporting(false);
     }
@@ -425,8 +452,8 @@ export function DistributorDirectory() {
 
   return (
     <Page
-      title="Distributors"
-      subtitle="Onboard and manage wholesale, stockist, and bulk sales distribution partners"
+      title="Distributor / Retailer"
+      subtitle="Onboard and manage wholesale distributors, retailers, stockists, and bulk sales partners"
       icon={<Store className="h-5 w-5" />}
       actions={
         <>
@@ -441,7 +468,7 @@ export function DistributorDirectory() {
           </button>
           <Link to={`${distributorApiPath}/new`} className={primary}>
             <Plus className="h-4 w-4" />
-            Add Distributor
+            Add Distributor / Retailer
           </Link>
         </>
       }
@@ -449,78 +476,92 @@ export function DistributorDirectory() {
       {result?.data && (
         <div className="grid gap-3 sm:grid-cols-3">
           <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
               <Users className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-xs font-medium text-slate-500">Total Distributors</p>
+              <p className="text-xs font-medium text-slate-500">Total Partners</p>
               <p className="text-xl font-bold text-slate-900">{allDistributors.length}</p>
             </div>
           </div>
           <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
-              <User className="h-5 w-5" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+              <Store className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-xs font-medium text-slate-500">Individual / Unregistered</p>
-              <p className="text-xl font-bold text-slate-900">{individualCount}</p>
+              <p className="text-xs font-medium text-slate-500">Distributors</p>
+              <p className="text-xl font-bold text-slate-900">{distributorCount}</p>
             </div>
           </div>
           <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
-              <Building2 className="h-5 w-5" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
+              <ShoppingBag className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-xs font-medium text-slate-500">Business Entities</p>
-              <p className="text-xl font-bold text-slate-900">{businessCount}</p>
+              <p className="text-xs font-medium text-slate-500">Retailers</p>
+              <p className="text-xl font-bold text-slate-900">{retailerCount}</p>
             </div>
           </div>
         </div>
       )}
 
       <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
-        <div className="flex flex-col justify-between gap-3 border-b border-slate-100 bg-slate-50/60 p-4 sm:flex-row sm:items-center">
+        <div className="flex flex-col justify-between gap-3 border-b border-slate-100 bg-slate-50/60 p-4 lg:flex-row lg:items-center">
           <div className="relative w-full max-w-md">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
-              aria-label="Search distributors"
+              aria-label="Search distributors and retailers"
               className={`${input} pl-10`}
               type="search"
               value={search}
               onChange={event => setSearch(event.target.value)}
-              placeholder="Search by name, business type, GSTIN, or phone…"
+              placeholder="Search by name, role, business type, GSTIN, or phone…"
             />
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-1">
-            {(["All", "Individual/Unregistered", "Business"] as const).map(opt => (
-              <button
-                key={opt}
-                type="button"
-                onClick={() => setFilter(opt)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  filter === opt ? "bg-blue-600 text-white shadow-2xs" : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                }`}
-              >
-                {opt}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white p-1" role="group" aria-label="Filter by role">
+              {(["All", "Distributor", "Retailer"] as const).map(opt => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => setRoleFilter(opt)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    roleFilter === opt ? "bg-blue-600 text-white shadow-2xs" : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                  }`}
+                >
+                  {opt === "All" ? "All Roles" : opt}
+                </button>
+              ))}
+            </div>
+            <select
+              aria-label="Filter by category"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-2xs focus:border-blue-600 focus:outline-none"
+              value={filter}
+              onChange={event => setFilter(event.target.value as "All" | "Individual/Unregistered" | "Business")}
+            >
+              <option value="All">All Categories</option>
+              <option value="Individual/Unregistered">Individual/Unregistered</option>
+              <option value="Business">Business</option>
+            </select>
           </div>
         </div>
 
         <div className="overflow-x-auto p-4">
-          {!matches && <Message error={result?.error} loading="Loading distributors…" />}
+          {!matches && <Message error={result?.error} loading="Loading distributors / retailers…" />}
           {matches?.length === 0 && (
             <div className="flex flex-col items-center justify-center py-10 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
                 <Store className="h-6 w-6" />
               </div>
               <p className="mt-3 text-sm font-medium text-slate-700">
-                {search.trim() || filter !== "All" ? "No distributors match your filters." : "No distributors added yet."}
+                {search.trim() || roleFilter !== "All" || filter !== "All"
+                  ? "No distributors or retailers match your filters."
+                  : "No distributors or retailers added yet."}
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                {search.trim() || filter !== "All"
-                  ? "Try clearing your search or switching category."
-                  : "Add your first distributor to start creating distributor orders."}
+                {search.trim() || roleFilter !== "All" || filter !== "All"
+                  ? "Try clearing your search or switching role/category filters."
+                  : "Add your first distributor or retailer to start creating offline orders."}
               </p>
             </div>
           )}
@@ -528,7 +569,7 @@ export function DistributorDirectory() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  {["Distributor", "Category", "GSTIN", "Phone", "Actions"].map(label => (
+                  {["Distributor / Retailer", "Role", "Category", "GSTIN", "Phone", "Actions"].map(label => (
                     <th key={label} scope="col" className="px-3 py-3">
                       {label}
                     </th>
@@ -547,9 +588,9 @@ export function DistributorDirectory() {
                           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${
                             distributor.disabled
                               ? "bg-slate-200 text-slate-500"
-                              : distributor.category === "Business"
-                                ? "bg-indigo-100 text-indigo-700"
-                                : "bg-emerald-100 text-emerald-700"
+                              : roleLabel(distributor.role) === "Retailer"
+                                ? "bg-amber-100 text-amber-700"
+                                : "bg-blue-100 text-blue-700"
                           }`}
                         >
                           {distributor.name.trim().charAt(0).toUpperCase() || "D"}
@@ -570,6 +611,9 @@ export function DistributorDirectory() {
                           )}
                         </div>
                       </div>
+                    </td>
+                    <td className="px-3 py-3.5">
+                      <RoleBadge role={distributor.role} />
                     </td>
                     <td className="px-3 py-3.5">
                       <CategoryBadge category={distributor.category} />
@@ -604,7 +648,7 @@ export function DistributorDirectory() {
                             to={`/admin/orders/new-offline?distributorId=${encodeURIComponent(distributor.id)}`}
                           >
                             <ShoppingBag className="h-3.5 w-3.5 text-blue-600" />
-                            Distributor Order
+                            Create Order
                           </Link>
                         )}
                       </div>
@@ -662,19 +706,24 @@ export function DistributorProfile() {
     <Page
       compact
       back={distributorApiPath}
-      backLabel="All distributors"
-      title={distributor?.name || "Distributor"}
+      backLabel="All distributors / retailers"
+      title={distributor?.name || "Distributor / Retailer"}
       titleBadge={
-        distributor?.disabled && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">
-            <Ban className="h-3 w-3" />
-            Disabled
-          </span>
+        distributor && (
+          <>
+            <RoleBadge role={distributor.role} />
+            {distributor.disabled && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">
+                <Ban className="h-3 w-3" />
+                Disabled
+              </span>
+            )}
+          </>
         )
       }
       subtitle={
         distributor
-          ? `${categoryLabel(distributor.category)}${
+          ? `${roleLabel(distributor.role)} · ${categoryLabel(distributor.category)}${
               business && distributor.businessType ? ` · ${distributor.businessType}` : ""
             }`
           : undefined
@@ -696,7 +745,7 @@ export function DistributorProfile() {
             </button>
             <Link className={`${secondary} !px-3 !py-1.5 !text-xs`} to={`${path}/edit`}>
               <Pencil className="h-3.5 w-3.5" />
-              Edit Distributor
+              Edit
             </Link>
             {!distributor.disabled && (
               <Link
@@ -704,21 +753,22 @@ export function DistributorProfile() {
                 to={`/admin/orders/new-offline?distributorId=${encodeURIComponent(distributor.id)}`}
               >
                 <ShoppingBag className="h-3.5 w-3.5" />
-                Create Distributor Order
+                Create Order
               </Link>
             )}
           </>
         )
       }
     >
-      {!distributor && <Message loading="Loading distributor…" error={result?.error} />}
+      {!distributor && <Message loading="Loading…" error={result?.error} />}
       {distributor && (
         <>
           <div className="grid gap-3 lg:grid-cols-3">
-            <CompactPanel title="Distributor details" icon={<User className="h-3.5 w-3.5" />} accent="blue">
+            <CompactPanel title="Partner details" icon={<User className="h-3.5 w-3.5" />} accent="blue">
               <CompactInfoGrid
                 columns="grid-cols-2"
                 items={[
+                  { label: "Role", value: roleLabel(distributor.role) },
                   { label: "Category", value: categoryLabel(distributor.category) },
                   { label: "Business type", value: business ? distributor.businessType || "" : "" },
                   { label: "Reg. No. / CIN", value: business ? distributor.registrationNumber || "" : "" },
@@ -914,17 +964,17 @@ export function DistributorEditor() {
   return (
     <Page
       back={path ?? distributorApiPath}
-      backLabel={path ? "Back to distributor" : "All distributors"}
-      title={path ? "Edit distributor" : "Add distributor"}
+      backLabel={path ? "Back to profile" : "All distributors / retailers"}
+      title={path ? "Edit distributor / retailer" : "Add distributor / retailer"}
       subtitle={
         path
-          ? "Update distributor details, billing address, and compliance records"
-          : "Onboard a new wholesale distributor or business partner"
+          ? "Update role, contact details, address, and compliance records"
+          : "Onboard a new distributor or retailer partner"
       }
       icon={<Store className="h-5 w-5" />}
     >
       {path && !result?.data ? (
-        <Message error={result?.error} loading="Loading distributor…" />
+        <Message error={result?.error} loading="Loading…" />
       ) : (
         <DistributorForm key={distributorId ?? "new"} distributor={result?.data} />
       )}
@@ -934,6 +984,7 @@ export function DistributorEditor() {
 
 function DistributorForm({ distributor }: { distributor?: Distributor }) {
   const navigate = useNavigate();
+  const [role, setRole] = useState<DistributorRole>(roleLabel(distributor?.role));
   const [gstRegistered, setGstRegistered] = useState<Distributor["gstRegistered"]>(
     distributor?.gstRegistered || "Not provided",
   );
@@ -952,19 +1003,19 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
       const values = Object.fromEntries(form);
       if (distributor) {
         await api.put(distributorPath(distributor.id), values);
-        toast.success("Distributor updated.");
+        toast.success(`${role} updated.`);
         navigate(distributorPath(distributor.id), { replace: true });
       } else {
         requestId.current ||= crypto.randomUUID();
         const { data } = await api.post<{ id: string }>(distributorApiPath, { ...values, requestId: requestId.current });
-        toast.success("Distributor added.");
+        toast.success(`${role} added.`);
         navigate(
           saveOnly ? distributorPath(data.id) : `/admin/orders/new-offline?distributorId=${encodeURIComponent(data.id)}`,
           { replace: true },
         );
       }
     } catch (err) {
-      setError(distributorError(err, "Could not save the distributor."));
+      setError(distributorError(err, "Could not save the record."));
     } finally {
       setBusy(false);
     }
@@ -973,11 +1024,23 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
   return (
     <form onSubmit={submit} className="space-y-6">
       <Section
-        title="Distributor details"
-        subtitle="Distributor identity and contact details"
+        title="Partner details"
+        subtitle="Select role (Distributor or Retailer) and enter identity and contact details"
         icon={<User className="h-4 w-4" />}
         accent="blue"
       >
+        <Field label="Role *" span>
+          <select
+            className={input}
+            name="role"
+            value={role}
+            onChange={event => setRole(event.target.value as DistributorRole)}
+            required
+          >
+            <option value="Distributor">Distributor</option>
+            <option value="Retailer">Retailer</option>
+          </select>
+        </Field>
         <Field label="Full name *" span>
           <input
             className={input}
@@ -1141,7 +1204,7 @@ function DistributorForm({ distributor }: { distributor?: Distributor }) {
         <div className="flex flex-wrap items-center gap-2.5">
           {!distributor && (
             <button className={secondary} disabled={busy} type="submit" value="save">
-              Save Distributor
+              Save {role}
             </button>
           )}
           <button className={primary} disabled={busy} type="submit">

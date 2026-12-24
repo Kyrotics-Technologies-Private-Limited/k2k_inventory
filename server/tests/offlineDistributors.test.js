@@ -275,17 +275,18 @@ test('distributorFields validates unified distributor fields with optional PAN/A
   assert.equal(withGst.pan, 'ABCDE1234F');
   assert.equal(withGst.gstRegistered, 'Yes');
   assert.equal(withGst.gstin, '19ABCDE1234F1Z5');
-  assert.equal(withGst.role, '');
+  assert.equal(withGst.role, 'Distributor');
 
   const withoutPanAadhaar = distributorFields({
     name: 'Ramesh Das',
+    role: 'Retailer',
     phone: '+91 9876543210',
     village: 'Hooghly',
     district: 'Hooghly',
     state: 'West Bengal',
     pincode: '712101',
   });
-  assert.equal(withoutPanAadhaar.role, '');
+  assert.equal(withoutPanAadhaar.role, 'Retailer');
   assert.equal(withoutPanAadhaar.pan, '');
   assert.equal(withoutPanAadhaar.aadharNumber, '');
   assert.equal(withoutPanAadhaar.gstRegistered, 'Not provided');
