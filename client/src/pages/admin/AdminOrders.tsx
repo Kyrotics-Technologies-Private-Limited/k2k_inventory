@@ -4,7 +4,7 @@ import { canDownloadInvoice, orderApi } from "../../services/api/orderApi";
 import type { Order } from "../../types/order";
 import { deliveryCityFor } from "../../utils/deliveryCity";
 import { ShipmentSummary } from "../../components/admin/DeliveryTracking";
-import { awbOf, trackingUrl } from "../../utils/shipment";
+import { awbOf, shipmentView, trackingUrl } from "../../utils/shipment";
 import { labelEligibility, labelGenerationError } from "../../utils/shippingLabel";
 import { canManuallySetStatus, isShadowfaxManaged, manualStatusOptions, SHADOWFAX_MANAGED_MESSAGE } from "../../utils/orderProgress";
 import { computeOfflineOrderPaymentSummary, offlinePaymentBadgeClasses } from "../../components/admin/RecordOfflinePaymentModal";
@@ -800,7 +800,10 @@ const AdminOrdersPage: React.FC = () => {
                   {activeTab === "offline" ? "Distributor" : activeTab === "assisted" ? "Customer" : "User"}
                 </th>
                 <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
-                  {activeTab === "assisted" ? "Order Date" : "Date"}
+                  Order Date
+                </th>
+                <th className="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-50 border-b">
+                  Delivery Date
                 </th>
                 {activeTab === "assisted" ? (
                   <>
@@ -833,6 +836,7 @@ const AdminOrdersPage: React.FC = () => {
               {visibleOrders.map((order) => {
                 const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
                 const trackUrl = isOfflineOrder ? null : trackingUrl(order);
+                const delivery = shipmentView(order);
                 const assisted = isAssistedOrder(order);
                 const assistedPay = assisted ? deriveAssistedPaymentBadge(order) : null;
                 const fulfillable = isAssistedFulfillableOrder(order);
@@ -982,6 +986,29 @@ const AdminOrdersPage: React.FC = () => {
                   <td className="px-6 py-4 whitespace-nowrap">
                     <div className="text-sm text-gray-900">
                       {assisted ? formatIstDateTime(order.created_at || order.createdAt) : formatDate(order.created_at)}
+                    </div>
+                  </td>
+                  <td className="px-6 py-4 whitespace-nowrap">
+                    <div>
+                      {delivery.actualDelivery ? (
+                        <>
+                          <div className="text-sm text-gray-900">{delivery.actualDelivery}</div>
+                          <div className="text-xs text-green-700">Delivered</div>
+                        </>
+                      ) : delivery.expectedPending ? (
+                        <div className="text-xs text-gray-500 whitespace-normal max-w-44">
+                          {delivery.expected}
+                        </div>
+                      ) : delivery.expected ? (
+                        <>
+                          <div className="text-sm text-gray-900">{delivery.expected}</div>
+                          <div className="text-xs text-gray-500">
+                            {delivery.isPreliminary ? "Estimated (Preliminary)" : "Expected"}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-sm text-gray-400">-</span>
+                      )}
                     </div>
                   </td>
 
