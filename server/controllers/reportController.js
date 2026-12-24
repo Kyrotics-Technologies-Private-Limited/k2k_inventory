@@ -301,3 +301,32 @@ exports.getInvoiceReports = async (req, res) => {
     res.status(500).json({ message: 'Error fetching invoice reports', error: error.message });
   }
 };
+
+// Read-only GSTR-1 export over existing issued invoice records.
+exports.getGstr1Report = async (req, res) => {
+  const { dateRange, buildGstr1Report, loadIssuedInvoiceRecords } = require('../services/gstr1ReportService');
+  const { startDate, endDate, scope } = req.query;
+  const allHistory = scope === 'all';
+  try {
+    if (allHistory) {
+      // Accept the full-domain compatibility dates sent by clients that may
+      // connect to an older backend requiring a date range. Never silently
+      // ignore an actual selected export period.
+      const noDates = startDate === undefined && endDate === undefined;
+      const compatibilityDates = startDate === '0001-01-01' && endDate === '9999-12-31';
+      if (!noDates && !compatibilityDates) throw new Error('Conflicting date range');
+    } else {
+      if (scope !== undefined) throw new Error('Invalid scope');
+      dateRange(startDate, endDate);
+    }
+  } catch (_) {
+    return res.status(400).json({ message: 'Valid startDate and endDate are required.' });
+  }
+  try {
+    const orders = await loadIssuedInvoiceRecords(ordersCollection);
+    return res.json(allHistory ? buildGstr1Report(orders) : buildGstr1Report(orders, startDate, endDate));
+  } catch (error) {
+    console.error('Error getting GSTR-1 report:', error.message);
+    return res.status(500).json({ message: 'Error fetching GSTR-1 report.' });
+  }
+};

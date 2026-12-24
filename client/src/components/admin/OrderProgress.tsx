@@ -1,11 +1,13 @@
 import { ShoppingCart, Package, Truck, MapPin, CheckCircle2 } from "lucide-react";
 import type { Order } from "../../types/order";
 import { orderProgress } from "../../utils/orderProgress";
+import { isDistributorOrder } from "../../utils/assistedOrder";
 import { shipmentView } from "../../utils/shipment";
 
 const icons = [ShoppingCart, Package, Truck, MapPin, CheckCircle2];
 
 export function OrderProgress({ order }: { order: Order }) {
+  if (isDistributorOrder(order)) return null;
   const progress = orderProgress(order);
   const delivery = shipmentView(order);
   return (

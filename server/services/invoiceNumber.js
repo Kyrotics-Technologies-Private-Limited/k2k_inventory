@@ -131,6 +131,14 @@ async function ensureOrderInvoiceNumber(db, orderId, options = {}) {
 
     // Never modify an order that already has a persisted invoice number.
     if (typeof data.invoiceNumber === 'string' && data.invoiceNumber.trim()) {
+      // A previously reserved number with no date can receive the actual date
+      // of new issuance, but never change a historical issued invoice.
+      if (options.ensureInvoiceDate && !data.invoiceDate && !data.invoiceStoragePath && !data.invoiceUrl &&
+          String(data.invoiceStatus || '').toLowerCase() !== 'issued') {
+        const issueDate = options.now instanceof Date ? options.now : new Date();
+        tx.update(orderRef, { invoiceDate: options.serverTimestamp ? options.serverTimestamp() : issueDate });
+        data.invoiceDate = issueDate;
+      }
       return {
         invoiceNumber: data.invoiceNumber.trim(),
         assigned: false,

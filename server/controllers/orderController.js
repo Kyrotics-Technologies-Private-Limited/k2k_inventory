@@ -5,7 +5,7 @@ const { createRequestDocumentReader } = require('../services/requestDocumentRead
 const admin = require('firebase-admin');
 const { generateInvoicePdf } = require('../services/invoicePdf');
 const { ensureOrderInvoiceNumber } = require('../services/invoiceNumber');
-const { issueInvoice, readIssuedInvoice } = require('../services/issuedInvoice');
+const { issueInvoice, readIssuedInvoice, isDistributorInvoiceOrder, canIssueDistributorInvoice, canIssueOnlineInvoice, testingEarlyInvoicesEnabled } = require('../services/issuedInvoice');
 const { availableOrderNumber } = require('../services/orderNumber');
 const { processOrder, bookingPending, refreshTracking, cancelAssistedPaymentLink, checkPincodeServiceabilityOnStorefront } = require('../services/processingShipment');
 const { isShadowfaxManaged, isCarrierStage, requiresShadowfaxForwardUpdates, carrierReturnConfirmed, carrierCancellationConfirmed, hasActiveShipment, SHADOWFAX_MANAGED_MESSAGE, serializeMilestones, serializeDate } = require('../services/orderMilestones');
@@ -108,8 +108,16 @@ function resolveOfflineBuyer(data) {
   };
 }
 
-async function saveOrderInvoice(orderRef, updatedOrder) {
-  return issueInvoice({ db, bucket, orderId: updatedOrder.id, serverTimestamp: getTimestamp });
+async function tryIssueOrderInvoice(orderId) {
+  try {
+    const invoice = await issueInvoice({ db, bucket, orderId, serverTimestamp: getTimestamp,
+      allowEarlyOnlineIssue: testingEarlyInvoicesEnabled() });
+    return { invoiceStatus: 'issued', invoiceNumber: invoice.invoiceNumber || null };
+  } catch (error) {
+    // The order transaction is already committed. Keep it intact and allow a safe retry.
+    console.error('Invoice issuance failed for order', orderId, error.message);
+    return { invoiceStatus: 'pending' };
+  }
 }
 
 // Helper
@@ -349,10 +357,10 @@ exports.adminCreateOfflineOrder = async (req, res) => {
         const existing = await transaction.get(docRef);
         if (existing.exists) {
           const existingData = existing.data();
-          if (existingData.createdByAdminId !== adminUid) {
+          if (existingData.createdByAdminId !== adminUid || !isDistributorInvoiceOrder(existingData) || existingData.distributorId !== distributorId) {
             throw new StockError('Submission already exists.', 409);
           }
-          return { orderId: docRef.id, orderNumber: existingData.orderNumber || docRef.id, deduplicated: true };
+          return { orderId: docRef.id, orderNumber: existingData.orderNumber || docRef.id, invoiceEligible: canIssueDistributorInvoice(existingData), deduplicated: true };
         }
       }
 
@@ -465,22 +473,21 @@ exports.adminCreateOfflineOrder = async (req, res) => {
         updatedAt: nowTs,
       });
 
-      return { orderId: docRef.id, orderNumber: number.id, deduplicated: false };
+      return { orderId: docRef.id, orderNumber: number.id, invoiceEligible: true, deduplicated: false };
     });
 
-    if (!outcome.deduplicated && normalizedInitialStatus === 'Delivered') {
-      try {
-        const updatedDoc = await docRef.get();
-        await saveOrderInvoice(docRef, { id: updatedDoc.id, ...updatedDoc.data() });
-      } catch (invoiceError) {
-        console.error('Error generating offline order invoice:', invoiceError);
-      }
-    }
+    // Distributor orders are direct sales: issue after the stock/order
+    // transaction commits, independent of delivery or payment status.
+    // The existing invoice service safely retries without another deduction.
+    const invoice = outcome.invoiceEligible
+      ? await tryIssueOrderInvoice(outcome.orderId)
+      : { invoiceStatus: 'not_due' };
 
     res.status(201).json({
       message: 'Offline bulk order created successfully.',
       orderId: outcome.orderId,
       orderNumber: outcome.orderNumber,
+      ...invoice,
     });
   } catch (error) {
     if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
@@ -654,12 +661,13 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       if (isAssistedOrder(snapshotData) && !isAssistedFulfillable(snapshotData)) {
         throw new StockError('Only paid assisted orders with deducted stock can enter fulfillment.', 409);
       }
-      if (snapshotData.orderChannel !== 'offline') {
+      if (!isDistributorInvoiceOrder(snapshotData)) {
         if (!['placed', 'processing'].includes(String(snapshotData.status || '').toLowerCase())) {
           throw new StockError('Only Placed or Processing orders can be booked.', 409);
         }
         const bookingResult = await processOrder(req, res, {
           allowTestingFallback: process.env.APP_ENV === 'testing',
+          ...(testingEarlyInvoicesEnabled() ? { onProcessed: () => tryIssueOrderInvoice(orderId) } : {}),
         });
         if (bookingResult?.handled !== false) return;
       }
@@ -697,7 +705,7 @@ exports.adminUpdateOrderStatus = async (req, res) => {
       }
     }
     const timestampField = nextStatus === 'out for delivery' ? 'outForDeliveryDate' : `${nextStatus}Date`;
-    await db.runTransaction(async transaction => {
+    const issueOnDelivery = await db.runTransaction(async transaction => {
       const orderDoc = await transaction.get(orderRef);
       if (!orderDoc.exists) throw new StockError('Order not found', 404);
       const order = orderDoc.data();
@@ -708,12 +716,12 @@ exports.adminUpdateOrderStatus = async (req, res) => {
         : null;
       const intentRef = intentId ? db.collection('paymentIntents').doc(intentId) : null;
       const intentSnap = intentRef ? await transaction.get(intentRef) : null;
-      const isOffline = order.orderChannel === 'offline';
+      const isOffline = isDistributorInvoiceOrder(order);
       const managed = !isOffline && isShadowfaxManaged(order);
       if (!isOffline && requiresShadowfaxForwardUpdates(order) && isCarrierStage(nextStatus)) {
         throw new StockError(SHADOWFAX_MANAGED_MESSAGE, 409);
       }
-      if (previous === nextStatus) return;
+      if (previous === nextStatus) return !isOffline;
       if (!isOffline && bookingPending(order)) {
         throw new StockError('Check the pending booking in Shadowfax 360 before changing status.', 409);
       }
@@ -808,26 +816,17 @@ exports.adminUpdateOrderStatus = async (req, res) => {
         if (review) update.warehouseRestockReviewRequired = true;
       }
       transaction.update(orderRef, update);
+      return !isOffline;
     });
 
-    // If delivered, generate invoice PDF, upload to Firebase Storage, and save URL
-if (status.toLowerCase() === 'delivered') {
-  try {
-    console.log('Starting invoice generation...');
-    const updatedDoc = await orderRef.get();
-    await saveOrderInvoice(orderRef, { id: updatedDoc.id, ...updatedDoc.data() });
-    console.log('Order updated with invoice information');
-  } catch (invoiceError) {
-    console.error('Error generating invoice:', invoiceError);
-    // Don't throw the error, just log it so the status update still succeeds
-  }
-}
-
+    const invoice = issueOnDelivery && canIssueOnlineInvoice({ status: nextStatus }, testingEarlyInvoicesEnabled())
+      ? await tryIssueOrderInvoice(orderId) : {};
 
     res.status(200).json({ 
       message: "Order status updated successfully",
       statusUpdated: status,
-      timestampField
+      timestampField,
+      ...invoice,
     });
   } catch (error) {
     if (error instanceof StockError) return res.status(error.status).json({ message: error.message });
@@ -976,13 +975,19 @@ exports.getOrGenerateInvoice = async (req, res) => {
       return res.status(409).json({ message: 'Invoices are unavailable until assisted payment and stock deduction are completed.' });
     }
     const status = String(orderData.status || '').toLowerCase();
-    if (!['processing', 'shipped', 'out for delivery', 'delivered'].includes(status)) {
+    const distributor = isDistributorInvoiceOrder(orderData);
+    if (distributor && !canIssueDistributorInvoice(orderData)) {
+      return res.status(409).json({ message: 'This distributor order has no eligible sales invoice.' });
+    }
+    if (!distributor && !['processing', 'shipped', 'out for delivery', 'delivered'].includes(status)) {
       return res.status(409).json({ message: 'Invoices are available from processing through delivery.' });
     }
 
-    // Issued invoices are always served from Storage. Delivered orders can retry issuance.
-    if (status === 'delivered') {
-      await issueInvoice({ db, bucket, orderId, serverTimestamp: getTimestamp });
+    // Testing downloads retry and read the same final PDF from Processing onward.
+    // Production retains its pre-delivery preview behaviour.
+    if (distributor || canIssueOnlineInvoice(orderData, testingEarlyInvoicesEnabled())) {
+      await issueInvoice({ db, bucket, orderId, serverTimestamp: getTimestamp,
+        allowEarlyOnlineIssue: testingEarlyInvoicesEnabled() });
       const fresh = await ordersCollection.doc(orderId).get();
       const pdf = await readIssuedInvoice(fresh.data(), bucket);
       if (!pdf) return res.status(503).json({ message: 'Invoice is not available yet.' });

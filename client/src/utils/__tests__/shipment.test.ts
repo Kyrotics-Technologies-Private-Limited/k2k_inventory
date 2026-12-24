@@ -7,6 +7,7 @@ import { orderApi, canDownloadInvoice } from "../../services/api/orderApi";
 import type { Order, TrackingInfo } from "../../types/order";
 import {
   applyTracking,
+  canSetManualEstimate,
   BOOKED_EDD_UNAVAILABLE,
   formatDeliveryDate,
   mergeRefreshedOrder,
@@ -36,6 +37,19 @@ const normalized: TrackingInfo = {
 };
 
 describe("Admin delivery and tracking", () => {
+  it("displays a manual date and permits editing only for an active booked shipment", () => {
+    const active: Order = { ...booked, carrier: "Shadowfax" };
+    const manual: Order = { ...active, estimated_delivery_date: "2027-03-03", estimated_delivery_source: "admin_manual" };
+    expect(canSetManualEstimate(active)).toBe(true);
+    expect(canSetManualEstimate(booked)).toBe(false);
+    expect(canSetManualEstimate({ ...active, tracking_number: "OTHER" })).toBe(false);
+    expect(canSetManualEstimate(manual)).toBe(true);
+    expect(shipmentView(manual).expected).toBe("Wednesday, 3 March 2027");
+    expect(mergeRefreshedOrder(manual, { ...booked, estimated_delivery_date: null }).estimated_delivery_source).toBe("admin_manual");
+    expect(canSetManualEstimate({ ...manual, estimated_delivery_source: "shadowfax_tracking" })).toBe(false);
+    expect(canSetManualEstimate({ ...manual, status: "delivered" })).toBe(false);
+    expect(canSetManualEstimate(base)).toBe(false);
+  });
   it.each([
     ["Cancelled", "cancelled_by_customer", "cancelledDate"],
     ["Returned", "rto_d", "returnedDate"],

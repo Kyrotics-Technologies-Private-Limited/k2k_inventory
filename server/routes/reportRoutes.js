@@ -9,5 +9,6 @@ router.use([firebaseAuth, requireAdmin]);
 
 // Get all invoice reports
 router.get('/invoices', reportController.getInvoiceReports);
+router.get('/gstr1', reportController.getGstr1Report);
 
 module.exports = router;

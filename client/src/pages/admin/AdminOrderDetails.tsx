@@ -261,6 +261,8 @@ const AdminOrderDetailsPage: React.FC = () => {
       });
 
       if (booking?.awb) {
+        if (booking.invoiceStatus === "pending") toast.warning("Invoice pending - use Download Invoice to retry.");
+        if (booking.invoiceStatus === "issued") toast.success("Invoice ready in Sales Reports.");
         setOrder((prev) =>
           prev && prev.id === currentOrderId
             ? {
@@ -295,7 +297,11 @@ const AdminOrderDetailsPage: React.FC = () => {
         );
         // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
       } else {
-        toast.success(`Order status updated to ${newStatus}`);
+        if (booking?.invoiceStatus === "pending") {
+          toast.warning("Order status updated. Invoice pending — use Download Invoice to retry.");
+        } else {
+          toast.success(`Order status updated to ${newStatus}${booking?.invoiceStatus === "issued" ? ". Invoice ready." : ""}`);
+        }
       }
 
       setIsStatusModalOpen(false);
@@ -524,7 +530,7 @@ const AdminOrderDetailsPage: React.FC = () => {
             </button>
 
             <button
-              disabled={assistedOrder && !assistedFulfillable && !["awaiting payment", "payment review"].includes(order.status)}
+              disabled={(isOfflineOrder && ["cancelled", "returned", "lost"].includes(order.status)) || (assistedOrder && !assistedFulfillable && !["awaiting payment", "payment review"].includes(order.status))}
               onClick={() => {
                 setNewStatus(canManuallySetStatus(order, order.status) ? order.status : null);
                 setDeliveryCity(deliveryCityFor(order));
@@ -533,7 +539,7 @@ const AdminOrderDetailsPage: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 shadow-sm transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Edit3 className="w-4 h-4" />
-              <span>Update Status</span>
+              <span>{isOfflineOrder ? "Manage Sale" : "Update Status"}</span>
             </button>
           </div>
         }
@@ -571,7 +577,7 @@ const AdminOrderDetailsPage: React.FC = () => {
         </div>
       )}
 
-      <OrderProgress order={order} />
+      {!isOfflineOrder && <OrderProgress order={order} />}
 
       {/* Main Content Layout: Two Columns matching the design */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -820,7 +826,7 @@ const AdminOrderDetailsPage: React.FC = () => {
             </div>
           </div>
 
-          {assistedOrder && !assistedFulfillable ? (
+          {!isOfflineOrder && (assistedOrder && !assistedFulfillable ? (
             <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm space-y-2">
               <div className="flex items-center justify-between">
                 <h3 className="text-base sm:text-lg font-bold text-gray-900 flex items-center gap-2">
@@ -834,8 +840,11 @@ const AdminOrderDetailsPage: React.FC = () => {
               </p>
             </div>
           ) : (
-            <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)} />
-          )}
+            <DeliveryTracking key={order.id} order={order} showShippingLabel={order.id === (params.orderId || params.id)}
+              onEstimateSaved={order.id === (params.orderId || params.id) ? patch => {
+                setOrder(prev => prev?.id === order.id ? { ...prev, ...patch } : prev);
+              } : undefined} />
+          ))}
         </div>
 
         {/* Right Column (Order Summary, Payment & Actions) - 5 cols on large screens */}
@@ -856,7 +865,7 @@ const AdminOrderDetailsPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <span className="text-gray-500">Order Status</span>
                 <div className="flex items-center gap-2">
-                  {getStatusBadge(order.status)}
+                  {isOfflineOrder && !["cancelled", "returned", "lost"].includes(order.status) ? <span className="rounded-full bg-green-100 px-2 py-1 text-xs font-semibold text-green-800">Recorded</span> : getStatusBadge(order.status)}
                 </div>
               </div>
 
@@ -1092,7 +1101,7 @@ const AdminOrderDetailsPage: React.FC = () => {
                 <Download className="w-4 h-4" />
                 <span>{downloadingInvoice ? "Downloading Invoice PDF..." : "Download Invoice"}</span>
               </button>
-              {!invoiceAvailable && <p className="mt-2 text-xs text-gray-500">Available for processing, shipped or delivered orders.</p>}
+              {!invoiceAvailable && <p className="mt-2 text-xs text-gray-500">{isOfflineOrder ? "No issued invoice is available for this sale." : "Available for processing, shipped or delivered orders."}</p>}
             </div>
           </div>
 

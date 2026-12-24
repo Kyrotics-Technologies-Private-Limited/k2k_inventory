@@ -177,6 +177,8 @@ export interface Order extends Shipment {
   };
   notes?: string;
   invoiceUrl?: string;
+  invoiceStoragePath?: string;
+  invoiceStatus?: string;
   invoiceNumber?: string;
   invoiceDate?: any;
 }
@@ -220,6 +222,7 @@ export interface TrackingInfo {
   status_code: string | null;
   customer_track_url: string | null;
   estimated_delivery_date: string | null;
+  estimated_delivery_source?: string | null;
   last_tracking_event: TrackingEvent | null;
   pickup_confirmed: boolean;
   picked_at: string | null;
@@ -291,6 +294,8 @@ export interface CreateOfflineOrderResponse {
   message: string;
   orderId: string;
   orderNumber: string;
+  invoiceStatus?: "issued" | "pending" | "not_due";
+  invoiceNumber?: string | null;
 }
 
 export interface OrderListResponse {

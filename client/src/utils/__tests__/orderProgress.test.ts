@@ -182,3 +182,16 @@ describe("Five-stage Inventory progress", () => {
     expect(html).toContain("grid-cols-5");
   });
 });
+
+describe("Distributor orders do not have shipping progress", () => {
+  it("does not render delivery milestones or carrier actions and only permits cancellation/return", () => {
+    const order: Order = {...base, orderChannel:"offline", distributorId:"dist-1"};
+    expect(renderToStaticMarkup(createElement(OrderProgress, {order}))).toBe("");
+    expect(canManuallySetStatus(order,"processing")).toBe(false);
+    expect(canManuallySetStatus(order,"shipped")).toBe(false);
+    expect(canManuallySetStatus(order,"delivered")).toBe(false);
+    expect(canManuallySetStatus(order,"cancelled")).toBe(true);
+    expect(canManuallySetStatus(order,"returned")).toBe(true);
+    expect(canManuallySetStatus({...order,status:"returned"},"cancelled")).toBe(false);
+  });
+});

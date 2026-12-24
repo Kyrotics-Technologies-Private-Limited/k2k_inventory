@@ -184,6 +184,10 @@ export function isAssistedOnlineWorkflowOrder(order?: Partial<Order> | null): bo
   );
 }
 
+export function isDistributorOrder(order?: Partial<Order> | null): boolean {
+  return order?.orderSource !== "admin_assisted" &&
+    (order?.orderChannel === "offline" || Boolean(order?.distributorId));
+}
 export function canDownloadInvoice(status?: string, order?: Partial<Order> | null): boolean {
   if (
     order?.orderSource === "admin_assisted" &&
@@ -191,6 +195,10 @@ export function canDownloadInvoice(status?: string, order?: Partial<Order> | nul
       String(order?.payment_status || "").trim().toLowerCase() !== "paid")
   ) {
     return false;
+  }
+  if (isDistributorOrder(order)) {
+    return Boolean(order?.invoiceStoragePath || order?.invoiceUrl) ||
+      ["placed", "processing", "shipped", "out for delivery", "delivered"].includes(status?.toLowerCase() || "");
   }
   return ["processing", "shipped", "out for delivery", "delivered"].includes(status?.toLowerCase() || "");
 }

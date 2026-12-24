@@ -14,6 +14,7 @@ const VALID_MAPPING = {
 process.env.WAREHOUSE_VARIANTS = JSON.stringify(VALID_MAPPING);
 
 const records = new Map();
+const invoiceObjects = new Map();
 let revision = 0;
 let autoSeq = 0;
 const clone = (v) => structuredClone(v);
@@ -37,6 +38,7 @@ const db = {
       const docId = id || `auto_${++autoSeq}`;
       const r = makeRef(`${name}/${docId}`);
       r.get = async () => readRecord(r);
+      r.update = async patch => putRecord(r.path, { ...getRecord(r.path), ...patch });
       return r;
     },
   }),
@@ -102,7 +104,11 @@ require.cache[firebasePath] = {
   exports: {
     db,
     auth: mockAuth,
-    bucket: {},
+    bucket: { name:'k2k-testing-bucket', file:path=>({
+      exists:async()=>[invoiceObjects.has(path)],
+      save:async pdf=>invoiceObjects.set(path,pdf),
+      download:async()=>[invoiceObjects.get(path)],
+    }) },
     admin: {
       firestore: Object.assign(() => db, { FieldValue: { serverTimestamp: () => 'server-time' } }),
       auth: () => mockAuth,
@@ -129,6 +135,15 @@ const { adminUpdateOrderStatus, getOrGenerateInvoice } = require('../controllers
 const { FORBIDDEN_PLAIN_SECRETS } = require('../scripts/cloudRunEnv');
 
 const packedStockService = createInventoryAssistedPackedStockService();
+
+// The real Storefront version-2 quote contains immutable effective GST fields.
+// Keep this mocked quote complete, rather than allowing an invalid snapshot.
+function mockEffectiveTax(price, quantity) {
+  const line = Math.round(price * quantity * 100) / 100;
+  const taxable = Math.round(line / 1.05 * 100) / 100;
+  return { effective_unit_price:price, effective_line_value:line,
+    effective_taxable_line_value:taxable, effective_tax_amount:Math.round((line-taxable)*100)/100 };
+}
 
 function buildService({ total = 2290 } = {}) {
   return createAssistedOrderService({
@@ -161,6 +176,7 @@ function buildService({ total = 2290 } = {}) {
             gstPercentage: 5,
             componentsSnapshot: combo.items,
             tax_snapshot_version: 2,
+            ...mockEffectiveTax(combo.pricing.comboPrice, item.quantity),
           };
         }
         const vPath = `products/${item.productId}/variants/${item.variantId}`;
@@ -184,6 +200,7 @@ function buildService({ total = 2290 } = {}) {
           original_price: v.originalPrice,
           gstPercentage: 5,
           tax_snapshot_version: 2,
+          ...mockEffectiveTax(v.price, item.quantity),
         };
       });
       return {
@@ -259,6 +276,7 @@ function seedWorld({ ghee250 = 12, mustardOil1L = 20 } = {}) {
 }
 
 beforeEach(() => {
+  invoiceObjects.clear();
   records.clear();
   revision = 0;
   autoSeq = 0;
@@ -401,6 +419,7 @@ test('deductAssistedOrderOnVerifiedPayment reuses Phase 2A deduction, freezes co
   await getOrGenerateInvoice({ params: { orderId: created.orderId }, user: { uid: 'admin-1', isAdmin: true } }, invRes);
   assert.equal(invRes.statusCode, 200);
   assert.ok(Buffer.isBuffer(invRes.buf) && invRes.buf.length > 500);
+  assert.equal(getRecord(`orders/${created.orderId}`).invoiceStatus,'issued');
 });
 
 test('deductAssistedOrderOnVerifiedPayment routes shortage to Payment Review and records reconciliation on cancellation/conflict without deducting stock', async () => {

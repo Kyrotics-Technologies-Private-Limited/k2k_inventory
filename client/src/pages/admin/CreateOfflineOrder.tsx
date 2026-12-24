@@ -72,7 +72,6 @@ export default function CreateOfflineOrder() {
   const [paidAmount, setPaidAmount] = useState("");
   const [paymentDate, setPaymentDate] = useState(localTodayDate);
   const [transactionId, setTransactionId] = useState("");
-  const [initialStatus, setInitialStatus] = useState<"Placed" | "Delivered">("Placed");
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
@@ -288,9 +287,14 @@ export default function CreateOfflineOrder() {
         payment_date: paymentStatus !== "Pending" ? paymentDate : undefined,
         transaction_id: paymentStatus !== "Pending" ? transactionId.trim() || undefined : undefined,
         notes: notes.trim() || undefined,
-        initialStatus,
       });
-      toast.success(`Distributor order #${result.orderNumber} created.`);
+      if (result.invoiceStatus === "pending") {
+        toast.warning(`Distributor order #${result.orderNumber} created. Invoice pending — retry using Download Invoice in the order details.`);
+      } else if (result.invoiceStatus === "issued") {
+        toast.success(`Distributor order #${result.orderNumber} created. Invoice ready.`);
+      } else {
+        toast.success(`Distributor order #${result.orderNumber} created.`);
+      }
       navigate(`/admin/orders/${result.orderId}`, { replace: true });
     } catch (err: unknown) {
       setSubmitError(distributorError(err, "Could not create the distributor order."));
@@ -609,17 +613,7 @@ export default function CreateOfflineOrder() {
                   </select>
                 </label>
 
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-medium text-slate-600">Initial Order Status</span>
-                  <select
-                    className={inputClass}
-                    value={initialStatus}
-                    onChange={e => setInitialStatus(e.target.value as "Placed" | "Delivered")}
-                  >
-                    <option value="Placed">Placed (Dispatch pending)</option>
-                    <option value="Delivered">Delivered (Invoice ready)</option>
-                  </select>
-                </label>
+
               </div>
 
               {paymentStatus === "Partial" && (

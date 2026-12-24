@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { Check, Copy, ExternalLink, Truck } from "lucide-react";
 import { toast } from "react-toastify";
 import type { Order, Shipment } from "../../types/order";
-import { SHADOWFAX_TRACKING_PORTAL, shipmentView } from "../../utils/shipment";
+import { canSetManualEstimate, MANUAL_EDD_SOURCE, SHADOWFAX_TRACKING_PORTAL, shipmentView } from "../../utils/shipment";
 import { ShippingLabelPanel } from "./ShippingLabelPanel";
+import { orderApi } from "../../services/api/orderApi";
 
 export function ShipmentSummary({ order, history = false }: {
   order: Shipment & { id: string; status: string }; history?: boolean;
@@ -28,11 +29,27 @@ export function ShipmentSummary({ order, history = false }: {
   );
 }
 
-export function DeliveryTracking({ order, showShippingLabel = true }: {
-  order: Order; showShippingLabel?: boolean;
+export function DeliveryTracking({ order, showShippingLabel = true, onEstimateSaved }: {
+  order: Order; showShippingLabel?: boolean; onEstimateSaved?: (patch: { estimated_delivery_date: string; estimated_delivery_source: string }) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [date, setDate] = useState("");
+  const [saving, setSaving] = useState(false);
   const view = shipmentView(order);
+  const manualDate = order.estimated_delivery_source === MANUAL_EDD_SOURCE ? order.estimated_delivery_date || "" : "";
+  useEffect(() => { setDate(manualDate); }, [order.id, view.awb, manualDate]);
+
+  const saveDate = async () => {
+    if (!onEstimateSaved || saving || !date || !canSetManualEstimate(order)) return;
+    setSaving(true);
+    try {
+      const patch = await orderApi.setDeliveryEstimate(order.id, view.awb, date);
+      onEstimateSaved(patch);
+      toast.success("Expected delivery date saved.");
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || "Could not save delivery date.");
+    } finally { setSaving(false); }
+  };
 
   useEffect(() => {
     if (window.location.hash === "#delivery-tracking") {
@@ -88,6 +105,21 @@ export function DeliveryTracking({ order, showShippingLabel = true }: {
           </div>
         ))}
       </dl>
+      {manualDate && view.expected && !view.terminal && <p className="mt-2 text-xs text-gray-500">EDD entered by admin from Shadowfax.</p>}
+      {onEstimateSaved && canSetManualEstimate(order) && (
+        <div className="mt-4 border-t border-gray-100 pt-3">
+          <label htmlFor={`edd-${order.id}`} className="block text-sm font-semibold text-gray-900">{manualDate ? "Edit expected delivery date" : "Set expected delivery date"}</label>
+          <p className="mt-1 text-xs text-gray-500">Enter the date shown in Shadowfax. A future API-provided date takes priority.</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input id={`edd-${order.id}`} type="date" value={date} onChange={e => setDate(e.target.value)} disabled={saving}
+              className="min-h-10 min-w-0 rounded-lg border border-gray-300 px-3 text-sm" />
+            <button type="button" onClick={saveDate} disabled={saving || !date || date === manualDate}
+              className="min-h-10 rounded-lg bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50">
+              {saving ? "Saving…" : "Save EDD"}
+            </button>
+          </div>
+        </div>
+      )}
       {order.shipmentBooking?.state === "review" && <p className="mt-3 text-sm text-amber-700">Verify this booking in Shadowfax 360 before retrying.</p>}
       {view.awb && (view.url || !view.terminal) && <div className="mt-3 border-t border-gray-100 pt-3">
         <div className="flex flex-wrap items-center gap-2">

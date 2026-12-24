@@ -373,3 +373,14 @@ describe("Assisted Order UI state & safety helpers", () => {
     ).toBe(false);
   });
 });
+
+describe("Distributor invoice download", () => {
+  it("allows invoice on recorded offline orders independent of payment and retains issued historical invoices", () => {
+    const order: Partial<Order> = {orderChannel:"offline",distributorId:"d1",payment_status:"Pending"};
+    expect(canDownloadInvoice("placed",order)).toBe(true);
+    expect(canDownloadInvoice("cancelled",order)).toBe(false);
+    expect(canDownloadInvoice("cancelled",{...order,invoiceStoragePath:"invoices/issued/a.pdf"})).toBe(true);
+    expect(canDownloadInvoice("placed",{orderChannel:"online"})).toBe(false);
+    expect(canDownloadInvoice("placed",{...order,orderSource:"admin_assisted"})).toBe(false);
+  });
+});

@@ -1,5 +1,6 @@
 const { generateInvoicePdf } = require('./invoicePdf');
 const { ensureOrderInvoiceNumber } = require('./invoiceNumber');
+const { validateInvoiceSnapshot, parseDate } = require('./gstr1ReportService');
 
 // Only accept invoice objects in the configured bucket. Never fetch a URL from an order.
 function invoiceStoragePath(order, bucketName) {
@@ -37,13 +38,49 @@ async function readIssuedInvoice(order, bucket) {
   return pdf;
 }
 
-async function issueInvoice({ db, bucket, orderId, serverTimestamp, generatePdf = generateInvoicePdf }) {
+function isDistributorInvoiceOrder(order) {
+  return order?.orderSource !== 'admin_assisted' &&
+    (order?.orderChannel === 'offline' || Boolean(order?.distributorId));
+}
+
+function canIssueDistributorInvoice(order) {
+  if (!isDistributorInvoiceOrder(order)) return false;
+  // Preserve access to an already-issued invoice after a return/cancellation,
+  // but never issue a new sales invoice for a cancelled or returned sale.
+  if (order.invoiceStoragePath || order.invoiceUrl) return true;
+  return ['placed', 'processing', 'shipped', 'out for delivery', 'delivered']
+    .includes(String(order.status || '').toLowerCase());
+}
+// The earlier issuance policy is intentionally isolated to the testing project.
+function testingEarlyInvoicesEnabled() {
+  return process.env.APP_ENV === 'testing' && process.env.FIREBASE_PROJECT_ID === 'univillage-testing-a640c';
+}
+
+function canIssueOnlineInvoice(order, allowEarlyOnlineIssue = false) {
+  const status = String(order?.status || '').toLowerCase();
+  return status === 'delivered' || (allowEarlyOnlineIssue && testingEarlyInvoicesEnabled() &&
+    ['processing', 'shipped', 'out for delivery'].includes(status));
+}
+
+function testingIssuanceReviewReason(order) {
+  if (String(order.invoiceStatus || '').toLowerCase() === 'issued' && !order.invoiceStoragePath && !order.invoiceUrl) {
+    return 'Issued status without verified PDF reference';
+  }
+  if (order.invoiceDate && !parseDate(order.invoiceDate)) return 'Invalid stored invoice date';
+  return validateInvoiceSnapshot(order).reason;
+}
+
+async function issueInvoice({ db, bucket, orderId, serverTimestamp, generatePdf = generateInvoicePdf, allowEarlyOnlineIssue = false }) {
   if (!bucket) throw new Error('Invoice storage is unavailable.');
   const ref = db.collection('orders').doc(orderId);
   const snap = await ref.get();
   if (!snap.exists) throw new Error('Order not found.');
   const order = snap.data();
-  if (String(order.status).toLowerCase() !== 'delivered') throw new Error('Order is not delivered.');
+  if (isDistributorInvoiceOrder(order)) {
+    if (!canIssueDistributorInvoice(order)) throw new Error('Distributor sale is not eligible for invoicing.');
+  } else if (!canIssueOnlineInvoice(order, allowEarlyOnlineIssue)) {
+    throw new Error('Order is not delivered or eligible for testing early invoice issuance.');
+  }
   if (order.orderSource === 'admin_assisted' && (order.stockDeductionStatus !== 'deducted' ||
       String(order.payment_status || '').trim().toLowerCase() !== 'paid')) {
     throw new Error('Assisted order is not ready for invoicing.');
@@ -52,7 +89,12 @@ async function issueInvoice({ db, bucket, orderId, serverTimestamp, generatePdf 
   if (order.invoiceStoragePath || order.invoiceUrl) {
     return { path: invoiceStoragePath(order, bucket.name), invoiceNumber: order.invoiceNumber };
   }
-  const ensured = await ensureOrderInvoiceNumber(db, orderId, { serverTimestamp });
+  const ensureInvoiceDate = allowEarlyOnlineIssue && testingEarlyInvoicesEnabled();
+  if (ensureInvoiceDate && !isDistributorInvoiceOrder(order)) {
+    const reason = testingIssuanceReviewReason(order);
+    if (reason) throw new Error(reason);
+  }
+  const ensured = await ensureOrderInvoiceNumber(db, orderId, { serverTimestamp, ensureInvoiceDate });
   const path = `invoices/issued/${orderId}.pdf`;
   const file = bucket.file(path);
   // A retry can recover an upload that succeeded before the Firestore update.
@@ -79,4 +121,4 @@ async function issueInvoice({ db, bucket, orderId, serverTimestamp, generatePdf 
   return { path, invoiceNumber: ensured.invoiceNumber };
 }
 
-module.exports = { invoiceStoragePath, readIssuedInvoice, issueInvoice };
+module.exports = { invoiceStoragePath, readIssuedInvoice, issueInvoice, isDistributorInvoiceOrder, canIssueDistributorInvoice, canIssueOnlineInvoice, testingEarlyInvoicesEnabled, testingIssuanceReviewReason };

@@ -1154,6 +1154,7 @@ module.exports = {
   amountInWords,
   isOrderIntraState,
   SELLER_CONFIG,
+  STATE_GST_CODES,
   BRAND_COLORS,
   INVOICE_TEMPLATE_VERSION,
 };

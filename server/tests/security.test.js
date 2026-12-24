@@ -72,6 +72,7 @@ db.collection = (colName) => ({
   get: async () => ({ docs: [] }),
   where: () => ({
     get: async () => ({ docs: [] }),
+    select: () => ({ get: async () => ({ docs: [] }) }),
   }),
   orderBy: () => ({
     get: async () => ({ docs: [] }),
@@ -803,6 +804,25 @@ describe('PHASE 2A: Advanced Authorization and Privilege Escalation Prevention T
     }
   });
 
+  it('protects GSTR-1 report and validates dates before reading invoices', async () => {
+    const url = '/api/admin/reports/gstr1';
+    assert.equal((await dispatch(app, { url })).status, 401);
+    const customer = await dispatch(app, { url, headers: { authorization: 'Bearer valid.customer.token' } });
+    assert.equal(customer.status, 403);
+    const admin = await dispatch(app, { url, headers: { authorization: 'Bearer valid.admin.token' } });
+    assert.equal(admin.status, 400);
+    const allUrl = url + '?scope=all';
+    assert.equal((await dispatch(app, {url:allUrl})).status,401);
+    assert.equal((await dispatch(app, {url:allUrl,headers:{authorization:'Bearer valid.customer.token'}})).status,403);
+    assert.equal((await dispatch(app, {url:allUrl + '&startDate=2026-12-01',headers:{authorization:'Bearer valid.admin.token'}})).status,400);
+    const all = await dispatch(app, {url:allUrl,headers:{authorization:'Bearer valid.admin.token'}});
+    assert.equal(all.status,200);
+    assert.deepEqual(all.body.rows,[]);
+    const compatible = await dispatch(app, {url:allUrl + '&startDate=0001-01-01&endDate=9999-12-31',headers:{authorization:'Bearer valid.admin.token'}});
+    assert.equal(compatible.status,200);
+    assert.deepEqual(compatible.body,all.body);
+    assert.equal((await dispatch(app, {url:allUrl + '&startDate=2026-12-01&endDate=2026-12-31',headers:{authorization:'Bearer valid.admin.token'}})).status,400);
+  });
   it('serves Inventory combos only to admins', async () => {
     const url = '/api/admin/combos';
     assert.equal((await dispatch(app, { url })).status, 401);
@@ -1033,6 +1053,12 @@ describe('PHASE 5: Order Lifecycle, Restocking Idempotency, and Commerce Securit
     });
     assert.equal(res.status, 403);
     assert.match(res.body.error, /Administrator privileges required/i);
+  });
+
+  it('manual EDD requires authentication and administrator privileges', async () => {
+    const request = { method: 'PATCH', url: '/api/orders/order_test_123/delivery-estimate', body: { date: '2026-12-28', awb: 'SF123' } };
+    assert.equal((await dispatch(app, request)).status, 401);
+    assert.equal((await dispatch(app, { ...request, headers: { authorization: 'Bearer valid.customer.token' } })).status, 403);
   });
 
   it('POST /api/orders/create requires authentication and returns 401 when unauthenticated', async () => {

@@ -42,6 +42,11 @@ async function fetchInvoicePdf(orderId: string): Promise<Blob> {
 }
 
 export const orderApi = {
+  setDeliveryEstimate: async (orderId: string, awb: string, date: string): Promise<{ estimated_delivery_date: string; estimated_delivery_source: string }> => {
+    const config = { skipRemoteFallback: true, timeout: 15000 };
+    const { data } = await api.patch(`/orders/${encodeURIComponent(orderId)}/delivery-estimate`, { awb, date }, config);
+    return data;
+  },
   generateShippingLabel: async (orderId: string, expectedAwb: string, signal?: AbortSignal): Promise<ShippingLabel> => {
     // The AWB is used only for response matching, never sent to the backend.
     // Avoid automatically falling back to a remote environment for this POST.
@@ -229,7 +234,7 @@ export const orderApi = {
   updateOrderStatus: async (
     orderId: string,
     payload: UpdateOrderStatusPayload
-  ): Promise<{ awb?: string; existing?: boolean; estimated_delivery_date?: string | null; estimated_delivery_source?: string | null }> => {
+  ): Promise<{ awb?: string; existing?: boolean; estimated_delivery_date?: string | null; estimated_delivery_source?: string | null; invoiceStatus?: "issued" | "pending"; invoiceNumber?: string | null }> => {
     const response = await api.patch(`/orders/${orderId}/status`, payload);
     return response.data;
   },

@@ -49,11 +49,12 @@ async function refreshTracking(req, res) {
   }
 }
 
-async function processOrder(req, res, { allowTestingFallback = false } = {}) {
+async function processOrder(req, res, { allowTestingFallback = false, onProcessed } = {}) {
   const origin = storefrontOrigin();
   const id = encodeURIComponent(req.params.orderId);
+  let data;
   try {
-    const { data } = await axios.post(
+    ({ data } = await axios.post(
       `${origin}/api/logistics/orders/${id}/process-shipment`,
       { deliveryCity: req.body.deliveryCity },
       {
@@ -63,10 +64,8 @@ async function processOrder(req, res, { allowTestingFallback = false } = {}) {
         httpAgent: keepAliveHttpAgent,
         httpsAgent: keepAliveHttpsAgent,
       }
-    );
+    ));
     if (!data?.awb) throw new Error('Missing AWB');
-    res.json({ statusUpdated: 'processing', awb: data.awb, existing: data.existing });
-    return { handled: true };
   } catch (error) {
     const response = error.response;
     const isUpstreamUnavailable = !response || [502, 503, 504].includes(response.status);
@@ -82,6 +81,11 @@ async function processOrder(req, res, { allowTestingFallback = false } = {}) {
     });
     return { handled: true };
   }
+  // Booking has already committed. Run the optional Inventory-only step outside
+  // the courier error path, so an invoice failure cannot trigger a rebooking.
+  const invoice = onProcessed ? await onProcessed() : {};
+  res.json({ statusUpdated: 'processing', awb: data.awb, existing: data.existing, ...invoice });
+  return { handled: true };
 }
 
 const LABEL_ERRORS = {

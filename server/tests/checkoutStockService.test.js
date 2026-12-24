@@ -89,7 +89,12 @@ beforeEach(() => {
   });
 });
 
-test('admin previews enforce status and delivered invoices require valid storage references', async () => {
+test('production admin previews enforce status and delivered invoices require valid storage references', async t => {
+  const appEnv = process.env.APP_ENV;
+  const projectId = process.env.FIREBASE_PROJECT_ID;
+  process.env.APP_ENV = 'production';
+  process.env.FIREBASE_PROJECT_ID = 'univillage-503009';
+  t.after(() => { process.env.APP_ENV = appEnv; process.env.FIREBASE_PROJECT_ID = projectId; });
   const { getOrGenerateInvoice } = require('../controllers/orderController');
   const params = { orderId: 'order_12345678' };
   const order = {

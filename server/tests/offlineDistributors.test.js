@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 process.env.APP_ENV = 'testing';
 process.env.FIREBASE_PROJECT_ID = 'univillage-testing-a640c';
 
-const { db } = require('../firebase/firebase-config');
+const { db, bucket } = require('../firebase/firebase-config');
 
 const records = new Map();
 let sequence = 0;
@@ -91,6 +91,7 @@ const {
   adminUpdateOrderStatus,
   getAllOrdersForAdmin,
   adminGetOrderById,
+  getOrGenerateInvoice,
 } = require('../controllers/orderController');
 const { deductOrderStock } = require('../services/checkoutStockService');
 const { recordedRevenueLines, generateInvoicePdf } = require('../services/invoicePdf');
@@ -112,7 +113,8 @@ function makeRes() {
 
 const distributorId = 'dist0000000000000001';
 
-beforeEach(() => {
+beforeEach(t => {
+  mockInvoiceBucket(t);
   records.clear();
   sequence = 0;
   records.set(`distributors/${distributorId}`, {
@@ -157,6 +159,106 @@ beforeEach(() => {
   });
 });
 
+function mockInvoiceBucket(t, failFirst = false) {
+  const objects = new Map();
+  let saves = 0;
+  t.mock.method(bucket, 'file', path => ({
+    exists: async () => [objects.has(path)],
+    save: async (bytes, options) => {
+      saves++;
+      if (failFirst && saves === 1) throw new Error('Simulated invoice upload failure');
+      assert.equal(options.preconditionOpts.ifGenerationMatch, 0);
+      assert.equal(bytes.subarray(0,4).toString(), '%PDF');
+      objects.set(path, bytes);
+    },
+    download: async () => [objects.get(path)],
+  }));
+  return { objects, get saves() { return saves; } };
+}
+
+function distributorOrderRequest(status = 'Placed') {
+  return { user: { uid: 'admin-1' }, body: {
+    requestId: '99999999-9999-9999-9999-999999999999', distributorId,
+    items: [{ productId: 'prod-honey', variantId: 'var-500g', quantity: 2, unit_price: 210 }],
+    payment_status: 'Pending', initialStatus: status,
+  }};
+}
+
+test('distributor order created Placed issues private invoice using the existing OF series and GSTR-1 data', async t => {
+  const storage = mockInvoiceBucket(t);
+  const req = distributorOrderRequest();
+  const res = makeRes();
+  await adminCreateOfflineOrder(req, res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(res.payload.invoiceStatus, 'issued');
+  const id = res.payload.orderId;
+  const order = records.get('orders/' + id);
+  assert.match(order.invoiceNumber, /^UV\/OF\/\d{4}\/\d{5}$/);
+  assert.equal(res.payload.invoiceNumber, order.invoiceNumber);
+  assert.equal(order.invoiceStatus, 'issued');
+  assert.equal(order.status, 'Placed');
+  assert.ok(order.invoiceDate instanceof Date);
+  assert.equal(order.invoiceStoragePath, 'invoices/issued/' + id + '.pdf');
+  assert.equal(order.invoiceUrl, undefined);
+  assert.equal(order.total_amount, 420);
+  assert.equal(storage.saves, 1);
+  const report = require('../services/gstr1ReportService').buildGstr1Report([{...order,id}], '2020-01-01', '2099-12-31');
+  assert.equal(report.rows.length,1);
+  assert.equal(report.rows[0].invoiceNo, order.invoiceNumber);
+  assert.equal(report.rows[0].invoiceValue,420);
+  assert.equal(report.rows[0].buyerGstin,'19ABCDE1234F1Z5');
+  const retry = makeRes();
+  await adminCreateOfflineOrder(req, retry);
+  assert.equal(retry.payload.invoiceStatus, 'issued');
+  assert.equal(retry.payload.invoiceNumber, order.invoiceNumber);
+  assert.equal(storage.saves,1);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity,48);
+});
+
+test('failed invoice upload is retryable without re-creating distributor order, changing invoice number or deducting stock twice', async t => {
+  const storage = mockInvoiceBucket(t,true);
+  const req = distributorOrderRequest();
+  const first = makeRes();
+  await adminCreateOfflineOrder(req, first);
+  assert.equal(first.statusCode,201);
+  assert.equal(first.payload.invoiceStatus,'pending');
+  const id = first.payload.orderId;
+  const reserved = records.get('orders/' + id).invoiceNumber;
+  assert.ok(reserved);
+  assert.equal(records.get('orders/' + id).invoiceStoragePath,undefined);
+  const retry = makeRes();
+  await adminCreateOfflineOrder({...req,body:{...req.body,initialStatus:'Placed'}},retry);
+  assert.equal(retry.payload.invoiceStatus,'issued');
+  assert.equal(retry.payload.invoiceNumber,reserved);
+  assert.equal(storage.saves,2);
+  assert.equal(records.get('stockBalances/variant__prod-honey__var-500g').quantity,48);
+});
+
+test('Placed distributor order issues immediately; legacy status updates and download reuse the same PDF', async t => {
+  const storage = mockInvoiceBucket(t);
+  const req = distributorOrderRequest('Placed');
+  const first = makeRes();
+  await adminCreateOfflineOrder(req,first);
+  assert.equal(first.payload.invoiceStatus,'issued');
+  const id = first.payload.orderId;
+  const retry = makeRes();
+  await adminCreateOfflineOrder({...req,body:{...req.body,initialStatus:'Delivered'}},retry);
+  assert.equal(retry.payload.invoiceStatus,'issued');
+  assert.equal(storage.saves,1);
+  const delivered = makeRes();
+  await adminUpdateOrderStatus({params:{orderId:id},body:{status:'delivered'},user:req.user},delivered);
+  assert.equal(delivered.statusCode,200);
+  assert.equal(delivered.payload.invoiceStatus,undefined);
+  const invoice = records.get('orders/' + id);
+  assert.equal(storage.saves,1);
+  const headers = {};
+  const download = {...makeRes(), setHeader: (name,value) => {headers[name]=value;}, end(pdf) {this.payload=pdf;}};
+  await getOrGenerateInvoice({params:{orderId:id}},download);
+  assert.equal(download.statusCode,200);
+  assert.equal(headers['Content-Type'],'application/pdf');
+  assert.deepEqual(download.payload,storage.objects.get(invoice.invoiceStoragePath));
+  assert.equal(storage.saves,1);
+});
 test('distributorFields validates unified distributor fields with optional PAN/Aadhaar and GST fields, and setDistributorStatus toggles status', async () => {
   const withGst = distributorFields({
     name: 'Eastern Agro Trade',

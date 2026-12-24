@@ -22,6 +22,7 @@ const fullDeliveryDay = new Intl.DateTimeFormat("en-IN", {
 
 export const BOOKED_EDD_UNAVAILABLE = "Delivery date will be updated soon";
 const VERIFIED_EDD_SOURCES = new Set(["shadowfax_booking", "shadowfax_tracking", "shadowfax_webhook", "shadowfax"]);
+export const MANUAL_EDD_SOURCE = "admin_manual";
 const EXCEPTION_CARRIER_CODES = new Set([
   "lost", "cancelled", "cancelled_by_customer", "rto", "rts",
   "in_transit_return", "rts_in_process", "rto_nd", "rts_nd", "rto_d", "rts_d", "returned_to_client",
@@ -149,6 +150,7 @@ function getVerifiedCarrierEstimateRaw(order: Shipment): unknown {
   const awb = awbOf(order);
   const booked = order.shipmentBooking?.state === "booked" || Boolean(awb);
   if (source) {
+    if (source === MANUAL_EDD_SOURCE) return booked && awb ? order.estimated_delivery_date : null;
     if (VERIFIED_EDD_SOURCES.has(source)) {
       if (parseDeliveryDate(order.estimated_delivery_date)) return order.estimated_delivery_date;
       if (parseDeliveryDate(order.logistics?.estimated_delivery_date)) return order.logistics?.estimated_delivery_date;
@@ -159,6 +161,20 @@ function getVerifiedCarrierEstimateRaw(order: Shipment): unknown {
     return order.logistics?.estimated_delivery_date;
   }
   return null;
+}
+
+export function canSetManualEstimate(order: Order): boolean {
+  const carriers = [order.carrier, order.logistics?.carrier].filter(Boolean);
+  const awb = awbOf(order);
+  const state = order.shipmentBooking?.state;
+  const source = order.estimated_delivery_source;
+  return Boolean(/^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/.test(awb) && (!order.tracking_number || order.tracking_number === awb) &&
+    isShadowfaxManaged(order) && carriers.length && carriers.every(value => value?.trim().toLowerCase() === "shadowfax") &&
+    (!state || state === "booked") && !order.distributorId && order.orderChannel !== "offline" &&
+    ["processing", "shipped", "out for delivery"].includes(order.status.toLowerCase()) &&
+    !EXCEPTION_CARRIER_CODES.has(order.logistics?.status?.toLowerCase() || "") &&
+    order.logistics?.status?.toLowerCase() !== "delivered" &&
+    (source === MANUAL_EDD_SOURCE || !getVerifiedCarrierEstimateRaw(order)));
 }
 
 function incomingTrackingEstimateRaw(data?: TrackingInfo): unknown {
@@ -201,8 +217,8 @@ export function applyTracking(order: Order, data: TrackingInfo): Order {
   let changedEdd = false;
   if (incomingEdd && (acceptScan || !existingEdd)) {
     patch.estimated_delivery_date = typeof incomingEddRaw === "string" ? incomingEddRaw : incomingEdd.toISOString();
-    patch.estimated_delivery_source = "shadowfax_tracking";
-    changedEdd = !existingEdd || incomingEdd.getTime() !== existingEdd.getTime();
+    patch.estimated_delivery_source = data.estimated_delivery_source || "shadowfax_tracking";
+    changedEdd = !existingEdd || incomingEdd.getTime() !== existingEdd.getTime() || patch.estimated_delivery_source !== order.estimated_delivery_source;
   }
   let changedMilestone = false;
   for (const key of CARRIER_MILESTONES) {

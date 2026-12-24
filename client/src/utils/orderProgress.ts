@@ -1,4 +1,5 @@
 import type { CarrierMilestone, Order, OrderStatus, Shipment } from "../types/order";
+import { isDistributorOrder } from "./assistedOrder";
 
 export const CARRIER_MILESTONES = ["shippedDate", "outForDeliveryDate", "deliveredDate"] as const;
 const CARRIER_STAGES = ["shipped", "out for delivery", "delivered"];
@@ -35,6 +36,10 @@ export function requiresShadowfaxForwardUpdates(order: Shipment): boolean {
 
 export function canManuallySetStatus(order: Shipment & Partial<Order>, status: OrderStatus): boolean {
   const orderStage = String(order.status || "").toLowerCase();
+  if (isDistributorOrder(order)) {
+    return !["cancelled", "returned", "lost"].includes(orderStage) &&
+      (status === "cancelled" || status === "returned");
+  }
   if (order.orderSource === "admin_assisted") {
     const deducted = order.stockDeductionStatus === "deducted" && String(order.payment_status || "").toLowerCase() === "paid";
     if (!deducted) {
@@ -56,7 +61,7 @@ export function canManuallySetStatus(order: Shipment & Partial<Order>, status: O
   return false;
 }
 
-export function manualStatusOptions(order: Shipment, statuses: readonly OrderStatus[]): OrderStatus[] {
+export function manualStatusOptions(order: Shipment & Partial<Order>, statuses: readonly OrderStatus[]): OrderStatus[] {
   return statuses.filter(status => canManuallySetStatus(order, status));
 }
 

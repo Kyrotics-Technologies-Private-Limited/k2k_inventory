@@ -16,6 +16,7 @@ const VALID_MAPPING = {
 process.env.WAREHOUSE_VARIANTS = JSON.stringify(VALID_MAPPING);
 
 const records = new Map();
+const invoiceObjects = new Map();
 let autoSeq = 0;
 const clone = (v) => structuredClone(v);
 const putRecord = (path, data) => records.set(path, clone(data));
@@ -119,7 +120,9 @@ require.cache[firebasePath] = {
     auth: mockAuth,
     bucket: {
       name: 'k2k-testing-bucket',
-      file: () => ({ save: async () => {} }),
+      file: path => ({ exists: async () => [invoiceObjects.has(path)],
+        save: async pdf => { invoiceObjects.set(path, pdf); },
+        download: async () => [invoiceObjects.get(path)] }),
     },
     admin: {
       firestore: Object.assign(() => db, { FieldValue: { serverTimestamp: () => '2026-12-19T11:00:00.000Z' } }),
@@ -198,6 +201,7 @@ function mockRes() {
 
 beforeEach(() => {
   records.clear();
+  invoiceObjects.clear();
   autoSeq = 0;
   putRecord('users/cust-uid-101', {
     name: 'Debarati Chatterjee',
@@ -529,6 +533,12 @@ test('Phase 4 Inventory: Assisted Order binds to customer UID, blocks unpaid/rev
   );
   assert.equal(procRes.statusCode, 200);
   assert.equal(procRes.body.awb, 'SF900700045');
+  assert.equal(procRes.body.invoiceStatus, 'issued');
+  assert.equal(getRecord(`orders/${orderId}`).invoiceStoragePath, `invoices/issued/${orderId}.pdf`);
+  const { buildGstr1Report } = require('../services/gstr1ReportService');
+  const gstr1 = buildGstr1Report([{id:orderId,...getRecord(`orders/${orderId}`)}]);
+  assert.equal(gstr1.summary.invoiceCount,1);
+  assert.equal(gstr1.summary.invoiceValue,900);
   assert.equal(storefrontBookingCalls, 1);
   // Stock must NEVER be deducted again during Processing / Shadowfax booking!
   assert.equal(getRecord('stockBalances/ghee250').quantity, 7);
@@ -563,6 +573,7 @@ test('Phase 4 Inventory: Assisted Order binds to customer UID, blocks unpaid/rev
   const invRes = mockRes();
   await getOrGenerateInvoice({ params: { orderId } }, invRes);
   assert.equal(invRes.statusCode, 200);
+  assert.deepEqual(invRes.rawBuffer, invoiceObjects.get(`invoices/issued/${orderId}.pdf`));
   assert.equal(invRes.rawBuffer.subarray(0, 5).toString('ascii'), '%PDF-');
   const pdfText = extractPdfText(invRes.rawBuffer);
   assert.equal(pdfText.includes('INTERNAL_PHONE_DISCOUNT_REASON'), false);

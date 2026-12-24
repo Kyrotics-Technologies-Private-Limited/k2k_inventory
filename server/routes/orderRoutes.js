@@ -28,6 +28,8 @@ const firebaseAuth = require('../middleware/firebaseAuth');
 const requireAdmin = require('../middleware/requireAdmin');
 const { requireAssistedServiceAuth } = require('../services/assistedInternalAuth');
 const { refreshTracking, generateShippingLabel } = require('../services/processingShipment');
+const { createManualEstimateHandler } = require('../services/manualDeliveryEstimate');
+const { db, FieldValue } = require('../firebase/firebase-config');
 
 // Storefront -> Inventory internal backend integration (HMAC-SHA256 service auth, no Firebase user token).
 router.post('/internal/assisted/:orderId/deduct-payment', requireAssistedServiceAuth, internalDeductAssistedPayment);
@@ -59,6 +61,7 @@ router.get('/my-orders', getAllOrders);
 router.get('/:orderId/invoice', requireAdmin, getOrGenerateInvoice);
 router.get('/:orderId', requireAdmin, adminGetOrderById);
 router.patch('/:orderId/status', requireAdmin, adminUpdateOrderStatus);
+router.patch('/:orderId/delivery-estimate', requireAdmin, createManualEstimateHandler(db, () => FieldValue.serverTimestamp()));
 router.post('/:orderId/track/refresh', requireAdmin, refreshTracking);
 
 // User routes - authenticated customer operations

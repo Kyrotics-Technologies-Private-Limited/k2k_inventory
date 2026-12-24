@@ -250,12 +250,18 @@ const AdminOrdersPage: React.FC = () => {
       
       // Show specific message for cancellation and refresh inventory
       if (booking?.awb) {
+        if (booking.invoiceStatus === "pending") toast.warning("Invoice pending - use Download Invoice in order details to retry.");
+        if (booking.invoiceStatus === "issued") toast.success("Invoice ready in Sales Reports.");
         toast.success(`${booking.existing ? "Already booked" : "Shadowfax booked"} · AWB ${booking.awb}`);
       } else if (status.toLowerCase() === 'cancelled') {
         toast.success("Order cancelled successfully. Inventory has been restocked.");
         // Stock is restored atomically by the status endpoint; stock pages read fresh data when opened.
       } else {
-        toast.success("Order status updated successfully");
+        if (booking?.invoiceStatus === "pending") {
+          toast.warning("Order status updated. Invoice pending — use Download Invoice in order details to retry.");
+        } else {
+          toast.success(booking?.invoiceStatus === "issued" ? "Order status updated. Invoice ready." : "Order status updated successfully");
+        }
       }
     } catch (err: any) {
       console.error("Failed to update order status:", err);
@@ -291,7 +297,7 @@ const AdminOrdersPage: React.FC = () => {
 
     return orders.filter((order) => {
       const revenueMatch = !revenueFilter || (order.status !== 'cancelled' && order.status !== 'returned');
-      const statusMatch = statusFilter === "all" || order.status === statusFilter;
+      const statusMatch = statusFilter === "all" || (activeTab === "offline" && statusFilter === "recorded" ? !["cancelled", "returned", "lost"].includes(order.status) : order.status === statusFilter);
       const isOffline = order.orderChannel === "offline" || Boolean(order.distributorId);
       const assisted = isAssistedOrder(order);
       const channelMatch =
@@ -510,7 +516,7 @@ const AdminOrdersPage: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={activeTab === "online"}
-          onClick={() => setActiveTab("online")}
+          onClick={() => { setActiveTab("online"); setStatusFilter("all"); }}
           className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
             activeTab === "online"
               ? "border-blue-600 text-blue-600"
@@ -530,7 +536,7 @@ const AdminOrdersPage: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={activeTab === "offline"}
-          onClick={() => setActiveTab("offline")}
+          onClick={() => { setActiveTab("offline"); setStatusFilter("all"); }}
           className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
             activeTab === "offline"
               ? "border-blue-600 text-blue-600"
@@ -550,7 +556,7 @@ const AdminOrdersPage: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={activeTab === "assisted"}
-          onClick={() => setActiveTab("assisted")}
+          onClick={() => { setActiveTab("assisted"); setStatusFilter("all"); }}
           className={`pb-3 text-sm font-semibold border-b-2 transition cursor-pointer flex items-center gap-2 ${
             activeTab === "assisted"
               ? "border-blue-600 text-blue-600"
@@ -614,10 +620,14 @@ const AdminOrdersPage: React.FC = () => {
               className="button appearance-none border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white pr-8 min-w-[110px]"
             >
               <option value="all">All</option>
-              {ORDER_STATUSES.filter(
-                (status) =>
-                  activeTab === "assisted" ||
-                  (status !== "awaiting payment" && status !== "payment review")
+              {activeTab === "offline" ? (
+                <>
+                  <option value="recorded">Recorded</option>
+                  <option value="cancelled">Cancelled</option>
+                  <option value="returned">Returned</option>
+                </>
+              ) : ORDER_STATUSES.filter(
+                (status) => activeTab === "assisted" || (status !== "awaiting payment" && status !== "payment review")
               ).map((status) => (
                 <option key={status} value={status}>
                   {status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
@@ -821,7 +831,8 @@ const AdminOrdersPage: React.FC = () => {
             </thead>
             <tbody className="bg-white divide-y divide-gray-100">
               {visibleOrders.map((order) => {
-                const trackUrl = trackingUrl(order);
+                const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
+                const trackUrl = isOfflineOrder ? null : trackingUrl(order);
                 const assisted = isAssistedOrder(order);
                 const assistedPay = assisted ? deriveAssistedPaymentBadge(order) : null;
                 const fulfillable = isAssistedFulfillableOrder(order);
@@ -849,7 +860,7 @@ const AdminOrdersPage: React.FC = () => {
                     : "bg-gray-100 text-gray-800";
 
                 const canEditStatus =
-                  order.status !== "delivered" &&
+                  (isOfflineOrder || order.status !== "delivered") &&
                   order.status !== "cancelled" &&
                   order.status !== "returned" &&
                   (!assisted || fulfillable);
@@ -879,8 +890,12 @@ const AdminOrdersPage: React.FC = () => {
                       break;
                   }
                 }
+                if (isOfflineOrder) availableStatuses = ["cancelled", "returned"];
                 const options = [order.status, ...manualStatusOptions(order, availableStatuses).filter((s) => s !== order.status)];
-                const isOfflineOrder = order.orderChannel === "offline" || Boolean(order.distributorId);
+                const displayOrderStatus = (status: Order["status"]) =>
+                  isOfflineOrder && !["cancelled", "returned", "lost"].includes(status)
+                    ? "Recorded"
+                    : status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
                 const needsCity = !isOfflineOrder && order.status === "placed" && !order.address?.city?.trim()
                   && !order.tracking_number && !order.logistics?.awb_number;
                 const rowCity = deliveryCities[order.id] ?? deliveryCityFor(order);
@@ -916,7 +931,7 @@ const AdminOrdersPage: React.FC = () => {
                             ? "Updating..."
                             : s === "processing" && order.status === "placed" && !isOfflineOrder
                               ? "Processing · Book Shadowfax"
-                              : s.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
+                              : displayOrderStatus(s)}
                         </option>
                       ))}
                     </select>
@@ -924,7 +939,7 @@ const AdminOrdersPage: React.FC = () => {
                   </div>
                 ) : (
                   <span className={`px-2 py-1 inline-flex text-xs leading-5 font-semibold rounded-full ${statusColorClass}`}>
-                    {order.status.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")}
+                    {displayOrderStatus(order.status)}
                   </span>
                 );
 
@@ -952,7 +967,7 @@ const AdminOrdersPage: React.FC = () => {
                         </span>
                       )}
                     </div>
-                    <ShipmentSummary order={order} />
+                    {!isOfflineOrder && <ShipmentSummary order={order} />}
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
                     <div className="text-sm font-medium text-gray-900">
@@ -1053,7 +1068,7 @@ const AdminOrdersPage: React.FC = () => {
                       {(() => {
                         const awb = awbOf(order);
                         const hasShadowfaxShipment = Boolean(awb) && (order.shipmentBooking?.state === "booked" || isShadowfaxManaged(order));
-                        if (!hasShadowfaxShipment) return null;
+                        if (isOfflineOrder || !hasShadowfaxShipment) return null;
                         const labelReason = labelEligibility(order);
                         const isGenerating = printingLabelId === order.id;
                         return (
